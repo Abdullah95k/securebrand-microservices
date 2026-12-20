@@ -377,6 +377,38 @@ Pages registered without `schedule.interval_hours` are scheduled adaptively. Eve
 - **Turning it off:** a page registered or patched with `interval_hours` keeps that interval (`adaptive: false`). `PATCH /v1/pages/{page}` with `{"adaptive": true}` hands it back to the tiers.
 - **Inspect:** `GET /v1/pages/{page}` shows `tier`, `posts_per_day`, `last_post_at` and `adaptive`.
 
+**Account score (the owner, 20 Dec):** after every job each page also gets a score from 0 to 1, the mean of three parts, and a score tier. The planner takes due pages best first, with lateness counted in intervals: a page late by a whole interval goes before any page on time, so a low score waits at most about one interval behind the best. Nothing is dropped.
+
+| Part | 0 | 1 |
+|---|---|---|
+| Reach | no followers | 10 million followers (log scale) |
+| Iraq relevance | nothing Iraqi on the page | relevance 10; a page on the main list counts as 1; never read counts as 0.5 |
+| Activity | no posts | 10 posts a day or more (log scale) |
+
+| Score tier | When |
+|---|---|
+| hot | score ≥ 0.6 |
+| warm | score ≥ 0.35 |
+| long_tail | lower |
+| dormant | no post for 90 days, whatever the score |
+
+- **Signals:** `fbs_scheduled_pages_by_score{score_tier}` and `fbs_schedule_lag_by_score_seconds{score_tier}` (how late the most overdue page of each tier is).
+- **Budget:** `scheduler.budget.stretch_tiers` takes score tiers as well as posting-rate tiers; the default stretches `dormant` and `long_tail` first.
+
+**Iraq relevance (the owner, 20 Dec):** every page read, post and comment is checked for signs of Iraq. Each sign adds to a score up to 10; 3 or more is relevant.
+
+| Rule | Sign | Adds |
+|---|---|---|
+| `phone-964` | an Iraqi phone number (+964, 00964, or a mobile 07[5-9]x xxx xxxx) | 3 |
+| `region-IQ` | Iraq named (the seed's `iraq` group), in a name, intro, address or text | 3 |
+| `tld-iq` | a link to an `.iq` site | 2 |
+| `place-<group>` | a governorate, city or the Kurdistan Region from the Iraq seed (`configs/discovery/iraq.yaml`, enabled spellings) | 2, then 1 more per extra place, up to 4 |
+| `lang-ckb` | Sorani text | 1.5 |
+| `dialect-iq` | Iraqi Arabic words | 1.5 |
+
+- **Where it goes:** a page's relevance is stored (`pages.relevance_score`, `relevance_rules`) and published on `content.account.v1` and in every discovery candidate's `relevance`, with the matched seed keywords' ids. A candidate found in a post or comment carries that item's relevance.
+- **Low relevance is kept, crawled last:** nothing is skipped for it. It lowers the account score above, and in the mentions queue an account's highest relevance seen adds half its value to its priority.
+
 ## Comment refresh of older posts
 
 The timeline scan re-reads posts younger than `scheduler.incremental_overlap` (24h). Older posts are registered in `post_refresh` after each job and ride on the page's next scheduled job as extra post tasks, at most `post_refresh.max_per_job` (50) per job.
@@ -432,7 +464,7 @@ The timeline scan re-reads posts younger than `scheduler.incremental_overlap` (2
 **Every minute the leader:**
 1. Adds today's use (`fbs_budget_used`) to the last hour's rate extrapolated to midnight (`fbs_budget_projected`).
 2. If that exceeds the budget, backfill (p2) pauses (`fbs_budget_backfill_paused` = 1). Crawlers close the p2 lane within 15s; queued backfill waits in Kafka.
-3. If on-demand plus scheduled traffic alone would exceed it, the `stretch_tiers` (T4, T3, T2) intervals are multiplied by `stretch` (2) for the runs planned next (`fbs_budget_stretch`).
+3. If on-demand plus scheduled traffic alone would exceed it, the intervals of pages in the `stretch_tiers` (T4, T3, T2, and the score tiers dormant and long_tail) are multiplied by `stretch` (2) for the runs planned next (`fbs_budget_stretch`).
 4. On-demand (p0) traffic is never held back.
 
 Backfill resumes, and the stretch lifts, only when the projection is 5% under the budget. Each new day starts from zero.
@@ -470,7 +502,7 @@ The mentions flow finds every account (page or profile) our posts and comments m
 2. **Counting.** Every 10 seconds the scheduler leader moves the events into the checked-accounts list (`checked_accounts`): mentions, distinct pages of ours (`mention_pages`), first and last mention. A new account already on the main list (`page_schedule`, by reference, id or a stored page's vanity) is `listed` and only counted.
 3. **Queueing.** Every minute the leader queues checks (`fbs.task.check.p1`): rechecks asked for through the API first, then by rank (`mention_rank`, the master's note of 13 November under D-054), then by priority within each rank:
    - ranks: **page** (an account Facebook typed Page, or that a check found a page), then **mentioned** (tagged, linked or the owner of a shared post in a post or comment of ours, or a candidate), then **author** (only seen as a comment's author). So pages are never stuck behind the commenters, who are most of the queue;
-   - priority: `ln(1+mentions) + 2·ln(1+pages) + weeks since 1970 of the latest mention` (+ `candidate_weight` for candidates from other tools). So within a rank an account mentioned often, by many of our pages and recently goes first; each week of age weighs as much as e (2.7) times the mentions.
+   - priority: `ln(1+mentions) + 2·ln(1+pages) + weeks since 1970 of the latest mention` (+ `candidate_weight` for candidates from other tools, + half the highest Iraq relevance of the items it was seen in). So within a rank an account mentioned often, by many of our pages and recently goes first; each week of age weighs as much as e (2.7) times the mentions.
    - **Daily check cap** (`max_checks_per_day`, 300 by default; **0 means no limit**, as in production): a hard cap on page loads, per day in `time_zone` (Iraq time). The crawler takes one from `mention_check_days` right before each page load (counted with or without a cap); a check whose exit could not load a page gives it back. With a cap, the leader also spreads the day's checks over the day (by any hour, the share of the cap the day has run plus an hour's worth), so they never come in one burst.
    - **Page-load share** (`page_load_share`, 20%; 30% in production on 13 November from 14:11Z until walls on page loads rose that evening; in `share_window`s of 10 minutes): checks use at most that share of the page-load capacity of the check tier's exits, so collection always keeps the rest. Each static exit loads one page per `fb.proxy.page_loads.interval` (2m), so ten exits give 50 page loads a window and checks may start 10 of them at 20% (15 at 30%: at most 2,160 a day). The crawlers count the window's checks together in Valkey; a check past the share takes no identity and its account waits for a later window. The leader keeps no more than one window's checks in flight (`fbs_mention_checks_in_flight`). A check that gets no page load within 15 minutes of being queued gives its account back to the queue and ends (`outcome="no_page_load"`): before 13 Nov it waited up to 4 hours and, dead-lettered, held its place for 6, so no other check was queued. With a gateway or direct tier (no paced exits) there is no share to hold. Checks move to their own IPs by routing `check` to a tier of their own.
    - While the traffic budget pauses backfill (`scheduler.budget`), no checks are queued.

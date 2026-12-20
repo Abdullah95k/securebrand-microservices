@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/relevance"
 )
 
 // Platform is Facebook's code in the contract's registry.
@@ -518,6 +519,7 @@ func Account(p *fbv1.Page, m Meta) []Event {
 	if p.Intro != "" {
 		ca.Bio = &contentv1.Text{Text: p.Intro}
 	}
+	ca.Relevance = relevance.Page(p).Proto() // the Iraq filter; nil when nothing matched
 	for _, w := range p.Websites {
 		ca.Links = append(ca.Links, &contentv1.Link{Url: w, Source: contentv1.LinkSource_LINK_SOURCE_WEBSITE_FIELD})
 	}

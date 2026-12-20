@@ -14,6 +14,7 @@ import (
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/parse"
+	"github.com/abdullah95k/securebrand-microservices/internal/relevance"
 )
 
 // TopicCandidate is the contract's one hand-off for accounts any discovery
@@ -52,7 +53,7 @@ func Candidates(b Batch, m Meta) []Event {
 			links = append(links, l.Url)
 		}
 		out = append(out, candidates(m, links, discoveryv1.Source_SOURCE_PROFILE_LINK, pageAccount(pg.PageId), pg.Url,
-			"profile_links", nil, pg.Obs)...)
+			"profile_links", nil, pg.Obs, func() *contentv1.Relevance { return relevance.Page(pg).Proto() })...)
 	}
 	for _, p := range b.Posts {
 		links := rangeLinks(p.TextRanges)
@@ -61,7 +62,7 @@ func Candidates(b Batch, m Meta) []Event {
 		}
 		links = append(links, textLink.FindAllString(p.Text, -1)...)
 		out = append(out, candidates(m, links, discoveryv1.Source_SOURCE_LINK_IN_CONTENT, PostID(p.PostId), p.Permalink,
-			"post", exactTime(p.CreatedAt), p.Obs)...)
+			"post", exactTime(p.CreatedAt), p.Obs, func() *contentv1.Relevance { return relevance.Text(p.Text).Proto() })...)
 	}
 	for _, c := range b.Comments {
 		if c.Redacted || c.Status == fbv1.CommentStatus_COMMENT_STATUS_DELETED {
@@ -73,7 +74,7 @@ func Candidates(b Batch, m Meta) []Event {
 		}
 		links = append(links, textLink.FindAllString(c.Text, -1)...)
 		out = append(out, candidates(m, links, discoveryv1.Source_SOURCE_LINK_IN_CONTENT, CommentID(c.CommentId), c.Url,
-			"comment", exactTime(c.CreatedAt), c.Obs)...)
+			"comment", exactTime(c.CreatedAt), c.Obs, func() *contentv1.Relevance { return relevance.Text(c.Text).Proto() })...)
 	}
 	return out
 }
@@ -88,11 +89,16 @@ func rangeLinks(rs []*fbv1.TextRange) []string {
 	return out
 }
 
-// candidates maps the links one item holds, each account once.
+// candidates maps the links one item holds, each account once. Their
+// relevance is the item's (the page that links to its own account
+// elsewhere, the post or comment that links to one), worked out only when
+// the item holds a candidate.
 func candidates(m Meta, links []string, src discoveryv1.Source, contentID, itemURL, via string, at *contentv1.Time,
-	o *fbv1.Observation) []Event {
+	o *fbv1.Observation, rel func() *contentv1.Relevance) []Event {
 	var out []Event
 	seen := map[string]bool{}
+	var itemRel *contentv1.Relevance
+	relDone := false
 	for _, raw := range links {
 		network, handle, norm := parse.SocialAccount(raw)
 		target := candidatePlatforms[network]
@@ -117,6 +123,10 @@ func candidates(m Meta, links []string, src discoveryv1.Source, contentID, itemU
 			Evidence:       []*discoveryv1.Evidence{{ContentId: contentID, Url: itemURL, Via: via, ContentTime: at}},
 			Outcome:        discoveryv1.Outcome_OUTCOME_PENDING,
 		}
+		if !relDone {
+			itemRel, relDone = rel(), true
+		}
+		c.Relevance = itemRel
 		h := hashOf(c) // what was seen, not when: a repeat sighting is unchanged
 		id := "candidate:" + key + "|" + contentID
 		c.EventId = CandidateEventID(id)

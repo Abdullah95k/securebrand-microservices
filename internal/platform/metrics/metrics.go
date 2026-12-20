@@ -42,7 +42,7 @@ func counter(name, help string) prometheus.Counter {
 // 13 Nov). Series go; plain gauges read 0, as on every non-leader.
 func ResetLeaderGauges() {
 	for _, v := range []*prometheus.GaugeVec{ConsumerLag, MentionAccounts, MentionQueue, ScheduledKinds,
-		ScheduleLag, PageTier, BudgetUsed, BudgetProjected, BudgetLimit} {
+		ScheduleLag, PageTier, PageScoreTier, ScoreScheduleLag, BudgetUsed, BudgetProjected, BudgetLimit} {
 		v.Reset()
 	}
 	for _, g := range []prometheus.Gauge{MentionChecksUsed, MentionInFlight, MentionEvents, AIMDCeiling, FleetRPS,
@@ -161,13 +161,18 @@ var (
 	// result: new (taken in), counted (one more sighting of an account in
 	// the list), ignored (erased), invalid (no Facebook account in it),
 	// skipped (for another platform, or fbs's own).
-	CandidatesIn         = counterVec("candidates_in_total", "Candidates read from discovery.candidate.v1, by result.", "result")
-	CommentChanges       = counterVec("comment_changes_total", "Stored comments edited, marked deleted or seen again after a deletion, by kind (edited, deleted, restored).", "kind")
-	DeletionChecks       = counterVec("deletion_checks_total", "Full comment reads of a post checked for deleted comments, by outcome (checked, skipped_partial).", "outcome")
-	PersistBatch         = histVec("persist_batch_seconds", "Persister batch flush duration.", prometheus.ExponentialBuckets(0.005, 2, 12), "entity")
-	Jobs                 = counterVec("jobs_total", "Jobs reaching a terminal state.", "status", "lane")
-	ScheduleLag          = gaugeVec("schedule_lag_seconds", "Age of the oldest due page in the schedule.", "tier")
-	PageTier             = gaugeVec("scheduled_pages", "Scheduled pages per adaptive tier.", "tier")
+	CandidatesIn   = counterVec("candidates_in_total", "Candidates read from discovery.candidate.v1, by result.", "result")
+	CommentChanges = counterVec("comment_changes_total", "Stored comments edited, marked deleted or seen again after a deletion, by kind (edited, deleted, restored).", "kind")
+	DeletionChecks = counterVec("deletion_checks_total", "Full comment reads of a post checked for deleted comments, by outcome (checked, skipped_partial).", "outcome")
+	PersistBatch   = histVec("persist_batch_seconds", "Persister batch flush duration.", prometheus.ExponentialBuckets(0.005, 2, 12), "entity")
+	Jobs           = counterVec("jobs_total", "Jobs reaching a terminal state.", "status", "lane")
+	ScheduleLag    = gaugeVec("schedule_lag_seconds", "Age of the oldest due page in the schedule.", "tier")
+	PageTier       = gaugeVec("scheduled_pages", "Scheduled pages per adaptive tier.", "tier")
+	// PageScoreTier and ScoreScheduleLag are the same by account-score tier
+	// (hot, warm, long_tail, dormant): the long tail waits longest when the
+	// crawl can't keep up.
+	PageScoreTier        = gaugeVec("scheduled_pages_by_score", "Scheduled pages per account-score tier.", "score_tier")
+	ScoreScheduleLag     = gaugeVec("schedule_lag_by_score_seconds", "Age of the oldest due page per account-score tier.", "score_tier")
 	PostRefreshes        = counterVec("post_refreshes_total", "Post comment refreshes dispatched, by kind (refresh, recrawl).", "kind")
 	BreakerState         = gaugeVec("breaker_state", "Circuit breaker state (0 closed, 1 half-open, 2 open).", "name")
 	QueryShortCircuit    = counterVec("fb_query_short_circuit_total", "Requests not sent because the query's breaker is open.", "query")

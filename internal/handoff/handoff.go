@@ -25,6 +25,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/contract"
 	"github.com/abdullah95k/securebrand-microservices/internal/mentions"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
+	"github.com/abdullah95k/securebrand-microservices/internal/relevance"
 )
 
 // Intake takes the candidates other collectors aim at Facebook into the
@@ -160,7 +161,8 @@ func (o *Outcomes) Work(ctx context.Context) (bool, error) {
 		SELECT a.account_ref, coalesce(a.account_id, 0), a.kind, a.source, a.status, coalesce(a.reason, ''), a.vias,
 		       a.mentions, a.pages, a.added_at IS NOT NULL, coalesce(a.first_post_id, 0), coalesce(a.first_comment_id, 0),
 		       coalesce(a.keyword, ''), coalesce(a.evidence_url, ''), coalesce(a.found_source, ''), a.first_seen_at,
-		       a.decided_at, coalesce(p.name, ''), p.verified, coalesce(p.profile_pic_url, '')
+		       a.decided_at, coalesce(p.name, ''), p.verified, coalesce(p.profile_pic_url, ''), p.relevance_score,
+		       p.relevance_rules
 		FROM checked_accounts a LEFT JOIN pages p ON p.page_id = a.account_id
 		WHERE a.decided_at IS NOT NULL AND (a.outcome_sent_at IS NULL OR a.outcome_sent_at < a.decided_at)
 		ORDER BY a.decided_at LIMIT $1`, n)
@@ -172,7 +174,7 @@ func (o *Outcomes) Work(ctx context.Context) (bool, error) {
 		var d Decision
 		if err := rows.Scan(&d.Ref, &d.ID, &d.Kind, &d.Source, &d.Status, &d.Reason, &d.Vias, &d.Mentions, &d.Pages, &d.Added,
 			&d.FirstPost, &d.FirstComment, &d.Keyword, &d.EvidenceURL, &d.Found, &d.FirstSeen, &d.DecidedAt, &d.Name,
-			&d.Verified, &d.Picture); err != nil {
+			&d.Verified, &d.Picture, &d.RelevanceScore, &d.RelevanceRules); err != nil {
 			rows.Close()
 			return false, err
 		}
@@ -215,6 +217,9 @@ type Decision struct {
 	Name     string
 	Verified *bool
 	Picture  string
+	// The Iraq relevance of its page (pages.relevance_*), once read.
+	RelevanceScore *float32
+	RelevanceRules []string
 }
 
 // viaSources map how fbs's own data named an account to the contract's
@@ -276,6 +281,17 @@ func Result(d Decision) (discoveryv1.Outcome, contentv1.CollectionScope, *bool) 
 	return discoveryv1.Outcome_OUTCOME_PENDING, contentv1.CollectionScope_COLLECTION_SCOPE_UNSPECIFIED, nil
 }
 
+// pageRelevance is the relevance the persister stored for the account's
+// page: nil when it was never read, or nothing matched.
+func pageRelevance(d Decision) *contentv1.Relevance {
+	if d.RelevanceScore == nil || len(d.RelevanceRules) == 0 {
+		return nil
+	}
+	s := float64(*d.RelevanceScore)
+	rel := s >= relevance.Threshold
+	return &contentv1.Relevance{Relevant: &rel, MatchedRules: d.RelevanceRules, Score: &s}
+}
+
 // Outcome is the candidate that carries fbs's decision on an account, with
 // everything fbs knows of it. Its ID names the decision, so a repeat send
 // has the same event ID.
@@ -311,6 +327,7 @@ func Outcome(d Decision, m contract.Meta) contract.Event {
 		OutcomeReason:  d.Reason,
 		Scope:          scope,
 		DecidedAt:      timestamppb.New(d.DecidedAt),
+		Relevance:      pageRelevance(d),
 		Provenance: &contentv1.Provenance{Collector: m.Collector, CollectorVersion: m.CollectorVersion,
 			Acquisition: m.Acquisition},
 	}

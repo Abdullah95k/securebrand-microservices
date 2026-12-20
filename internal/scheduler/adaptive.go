@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"math"
 	"time"
 
@@ -76,8 +77,9 @@ func maxRefreshAge(c config.PostRefresh) time.Duration {
 }
 
 // AfterJob runs once a job on pageID has finished and its data is stored:
-// it re-tiers the page from its posting rate and registers its recent posts
-// for comment refresh. Pages that are not scheduled are left alone.
+// it re-tiers the page from its posting rate, scores it (Score: reach,
+// relevance, activity) and registers its recent posts for comment
+// refresh. Pages that are not scheduled are left alone.
 func (a *Adaptive) AfterJob(ctx context.Context, pageID int64) error {
 	sc := a.Cfg.Scheduler
 	now := a.now()
@@ -106,13 +108,25 @@ func (a *Adaptive) AfterJob(ctx context.Context, pageID int64) error {
 		interval = max(sc.DefaultInterval, time.Hour)
 	}
 	secs := int(interval.Seconds())
+	var followers int64
+	var rel *float64
+	var listed bool
+	if err := a.DB.QueryRow(ctx, `SELECT coalesce(p.followers_count, 0), p.relevance_score, bool_or(s.source = 'api')
+		FROM page_schedule s LEFT JOIN pages p ON p.page_id = s.page_id WHERE s.page_id = $1
+		GROUP BY p.followers_count, p.relevance_score`, pageID).Scan(&followers, &rel, &listed); errors.Is(err, pgx.ErrNoRows) {
+		return nil // unscheduled since the check above
+	} else if err != nil {
+		return err
+	}
+	score, scoreTier := Score(followers, rel, listed, rate, tier == DormantTier)
 	if _, err := a.DB.Exec(ctx, `UPDATE page_schedule SET posts_per_day = $2, last_post_at = $3,
+			score = $7, score_tier = $8,
 			tier_changed_at = CASE WHEN tier IS DISTINCT FROM $4 THEN $6 ELSE tier_changed_at END,
 			tier = $4,
 			next_run_at = CASE WHEN adaptive AND $5 < interval_seconds
 				THEN LEAST(next_run_at, $6 + make_interval(secs => $5)) ELSE next_run_at END,
 			interval_seconds = CASE WHEN adaptive THEN $5 ELSE interval_seconds END
-		WHERE page_id = $1`, pageID, rate, last, tier, secs, now); err != nil {
+		WHERE page_id = $1`, pageID, rate, last, tier, secs, now, score, scoreTier); err != nil {
 		return err
 	}
 	if !sc.PostRefresh.Enabled {

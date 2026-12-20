@@ -321,13 +321,16 @@ scheduler:
   # the stretch_tiers' intervals are multiplied by stretch. p0 is never held.
   # With a budget set, that is the one case where pages wait longer than 3h;
   # stretch_tiers: [] keeps them at 3h and lets the budget pause backfill only.
+  # stretch_tiers names posting-rate tiers (T0-T4) or account-score tiers
+  # (hot, warm, long_tail, dormant: reach, Iraq relevance, activity), so the
+  # budget goes to the best accounts first.
   budget:
     enabled: true
     requests_per_day: 0
     bytes_per_day: 0
     interval: 1m
     stretch: 2
-    stretch_tiers: [T4, T3, T2]
+    stretch_tiers: [T4, T3, T2, dormant, long_tail]
     projection_span: 1h
 
 media:

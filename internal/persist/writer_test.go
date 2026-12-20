@@ -790,3 +790,32 @@ func TestCaptionsAreKept(t *testing.T) {
 		t.Fatalf("after a read without captions: %q %q", state, text)
 	}
 }
+
+// A page's Iraq relevance is stored with it and follows each new read.
+// Synthetic numbers only.
+func TestPageRelevanceStored(t *testing.T) {
+	db := testenv.Postgres(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	w := &Writer{DB: db}
+	const id = 100064000000778
+	read := func(at time.Time, p *fbv1.Page) (score *float64, rules []string) {
+		t.Helper()
+		p.Obs, p.PageId = obs(at, p.Name), id
+		if err := w.Pages(ctx, []*fbv1.Page{p}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow(ctx, `SELECT relevance_score, relevance_rules FROM pages WHERE page_id = $1`, id).Scan(&score, &rules); err != nil {
+			t.Fatal(err)
+		}
+		return score, rules
+	}
+	s, r := read(now, &fbv1.Page{Name: "Shop Basra", Contact: map[string]string{"phone": "07701234567"}})
+	if s == nil || *s < 3 || len(r) != 2 {
+		t.Fatalf("Iraqi page: %v %v", s, r)
+	}
+	s, r = read(now.Add(time.Minute), &fbv1.Page{Name: "Shop"})
+	if s == nil || *s != 0 || len(r) != 0 {
+		t.Fatalf("after a read with nothing Iraqi: %v %v", s, r)
+	}
+}

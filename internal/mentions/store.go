@@ -34,7 +34,12 @@ const (
 // Source of the accounts our own data mentions.
 const SourceMention = "mention"
 
-var eventCols = []string{"account_ref", "account_id", "kind", "via", "page_id", "post_id", "comment_id", "seen_at"}
+// RelevanceWeight is how much of an account's relevance (the highest Iraq
+// relevance score, 0 to 10, of the items naming it) adds to its priority:
+// at most 5, as much as five weeks' recency.
+const RelevanceWeight = "0.5"
+
+var eventCols = []string{"account_ref", "account_id", "kind", "via", "page_id", "post_id", "comment_id", "seen_at", "relevance"}
 
 // CopyEvents writes mention events in tx, the transaction that stores their
 // posts and comments.
@@ -51,7 +56,7 @@ func CopyEvents(ctx context.Context, tx pgx.Tx, evs []Event) error {
 		if e.CommentID != 0 {
 			comment = &e.CommentID
 		}
-		rows[i] = []any{e.Ref, id, e.Kind, e.Via, e.PageID, e.PostID, comment, e.At}
+		rows[i] = []any{e.Ref, id, e.Kind, e.Via, e.PageID, e.PostID, comment, e.At, e.Relevance}
 	}
 	_, err := tx.CopyFrom(ctx, pgx.Identifier{"mention_events"}, eventCols, pgx.CopyFromRows(rows))
 	return err
@@ -83,7 +88,7 @@ func Aggregate(ctx context.Context, db DB, n int) (int64, error) {
 	err := db.QueryRow(ctx, `
 		WITH batch AS (
 			DELETE FROM mention_events WHERE id IN (SELECT id FROM mention_events ORDER BY id LIMIT $1)
-			RETURNING id, account_ref, account_id, kind, via, page_id, post_id, comment_id, seen_at
+			RETURNING id, account_ref, account_id, kind, via, page_id, post_id, comment_id, seen_at, relevance
 		), firsts AS (
 			SELECT DISTINCT ON (account_ref) account_ref, page_id, post_id, comment_id FROM batch ORDER BY account_ref, seen_at, id
 		), per_page AS (
@@ -97,15 +102,16 @@ func Aggregate(ctx context.Context, db DB, n int) (int64, error) {
 		), agg AS (
 			SELECT account_ref, max(account_id) AS account_id,
 				CASE WHEN bool_or(kind = 'page') THEN 'page' WHEN bool_or(kind = 'profile') THEN 'profile' ELSE 'unknown' END AS kind,
-				array_agg(DISTINCT via ORDER BY via) AS vias, count(*) AS n, min(seen_at) AS first_seen, max(seen_at) AS last_seen
+				array_agg(DISTINCT via ORDER BY via) AS vias, count(*) AS n, min(seen_at) AS first_seen, max(seen_at) AS last_seen,
+				max(relevance) AS rel
 			FROM batch GROUP BY account_ref
 		), up AS (
 			INSERT INTO checked_accounts AS a (account_ref, account_id, kind, source, status, in_queue, page_ref, vias, mentions, pages,
-				priority, first_seen_at, last_seen_at, first_page_id, first_post_id, first_comment_id)
+				priority, first_seen_at, last_seen_at, first_page_id, first_post_id, first_comment_id, relevance)
 			SELECT g.account_ref, g.account_id, g.kind, 'mention', CASE WHEN l.page_ref IS NULL THEN 'unchecked' ELSE 'listed' END,
 				l.page_ref IS NULL, l.page_ref, g.vias, g.n, coalesce(np.n, 0),
-				mention_priority(g.n, coalesce(np.n, 0), g.last_seen, 0), g.first_seen, g.last_seen,
-				f.page_id, f.post_id, f.comment_id
+				mention_priority(g.n, coalesce(np.n, 0), g.last_seen, `+RelevanceWeight+` * g.rel), g.first_seen, g.last_seen,
+				f.page_id, f.post_id, f.comment_id, g.rel
 			FROM agg g JOIN firsts f USING (account_ref) LEFT JOIN new_pages np USING (account_ref)
 			`+listedJoinIf("g", "NOT EXISTS (SELECT 1 FROM checked_accounts c WHERE c.account_ref = g.account_ref)")+`
 			ON CONFLICT (account_ref) DO UPDATE SET
@@ -116,8 +122,9 @@ func Aggregate(ctx context.Context, db DB, n int) (int64, error) {
 				first_seen_at = LEAST(a.first_seen_at, EXCLUDED.first_seen_at),
 				`+earlierFirst("first_page_id")+`, `+earlierFirst("first_post_id")+`, `+earlierFirst("first_comment_id")+`,
 				last_seen_at = GREATEST(a.last_seen_at, EXCLUDED.last_seen_at),
+				relevance = GREATEST(a.relevance, EXCLUDED.relevance),
 				priority = mention_priority(a.mentions + EXCLUDED.mentions, a.pages + EXCLUDED.pages,
-					GREATEST(a.last_seen_at, EXCLUDED.last_seen_at), a.boost),
+					GREATEST(a.last_seen_at, EXCLUDED.last_seen_at), a.boost + `+RelevanceWeight+` * GREATEST(a.relevance, EXCLUDED.relevance)),
 				`+rearm+`
 		)
 		SELECT count(*) FROM batch`, n).Scan(&drained)

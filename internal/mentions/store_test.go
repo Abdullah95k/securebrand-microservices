@@ -124,6 +124,30 @@ func TestAggregate(t *testing.T) {
 	}
 }
 
+// An account seen in Iraqi content ranks higher than one seen as often
+// elsewhere: half its highest relevance is added to the priority, and the
+// highest relevance is kept.
+func TestRelevanceRaisesPriority(t *testing.T) {
+	db := testenv.Postgres(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	iraqi := ev("v:iraqi.one", 1, 10, 0, ViaTag, now)
+	iraqi.Relevance = 5
+	copyEvents(t, db, iraqi, ev("v:other.one", 1, 10, 0, ViaTag, now))
+	aggregate(t, db)
+	a, b := get(t, db, "v:iraqi.one"), get(t, db, "v:other.one")
+	if math.Abs(a.Priority-b.Priority-2.5) > 1e-6 {
+		t.Fatalf("priority %v vs %v, want 2.5 apart", a.Priority, b.Priority)
+	}
+	later := ev("v:iraqi.one", 2, 20, 0, ViaTag, now)
+	later.Relevance = 1
+	copyEvents(t, db, later)
+	aggregate(t, db)
+	var rel float64
+	if err := db.QueryRow(context.Background(), `SELECT relevance FROM checked_accounts WHERE account_ref = 'v:iraqi.one'`).Scan(&rel); err != nil || rel != 5 {
+		t.Fatalf("relevance %v %v, want the highest kept", rel, err)
+	}
+}
+
 // Rule 2: an account checked not public within recheck_after only counts a
 // new mention; once that has passed, a mention brings a new check.
 func TestRecheckOnlyAfterExpiry(t *testing.T) {
