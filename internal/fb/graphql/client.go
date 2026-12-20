@@ -172,7 +172,7 @@ func (c *Client) Do(ctx context.Context, id *session.Identity, req Request) (*Re
 }
 
 func (c *Client) do(ctx context.Context, id *session.Identity, q registry.Query, req Request) (*Response, error) {
-	vars, err := registry.Render(q.Variables, req.Vars)
+	vars, err := registry.RenderScale(q.Variables, req.Vars, id.DPR())
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +293,7 @@ func (c *Client) form(id *session.Identity, tok htmlTokens, params map[string]st
 		{"__a", params["__a"]},
 		{"__req", id.NextReq()},
 		{"__hs", tok.HasteSession},
-		{"dpr", params["dpr"]},
+		{"dpr", dpr(id, params)},
 		{"__ccg", params["__ccg"]},
 		{"__rev", tok.Rev},
 		{"__s", id.SessionParam()},
@@ -319,6 +319,15 @@ func (c *Client) form(id *session.Identity, tok htmlTokens, params map[string]st
 		kv{"doc_id", q.DocID},
 	)
 	return f
+}
+
+// dpr is the identity's screen pixel ratio as the browser sends it ("1",
+// "1.5", "2"), or the configured one when its fingerprint lists none.
+func dpr(id *session.Identity, params map[string]string) string {
+	if r := id.DPR(); r > 0 {
+		return strconv.FormatFloat(r, 'f', -1, 64)
+	}
+	return params["dpr"]
 }
 
 func encodeForm(f []kv) []byte {

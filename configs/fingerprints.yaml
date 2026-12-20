@@ -3,19 +3,29 @@
 # TLS fingerprint is a strong bot signal. Only deploy profiles tls-client
 # implements (see profiles.MappedTLSClients). Verify the GREASE brand strings
 # against a real Chrome of the same major version before production.
+#
+# device_pixel_ratios are the screens of real devices with that system
+# (window.devicePixelRatio: Windows display scaling 100%, 150% and 200%;
+# Macs have Retina screens). Each identity keeps one, chosen from its id,
+# and sends it as the dpr parameter and the scale variable of its queries,
+# as Chrome on that screen does. Pictures in responses (commenters'
+# avatars) come at that many pixels per CSS pixel.
 profiles:
   chrome_146:
     user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
     sec_ch_ua: '"Chromium";v="146", "Not-A.Brand";v="24", "Google Chrome";v="146"'
     sec_ch_ua_mobile: "?0"
     sec_ch_ua_platform: '"Windows"'
+    device_pixel_ratios: [1, 1.5, 2]
   chrome_144:
     user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36"
     sec_ch_ua: '"Not(A:Brand";v="8", "Chromium";v="144", "Google Chrome";v="144"'
     sec_ch_ua_mobile: "?0"
     sec_ch_ua_platform: '"Windows"'
+    device_pixel_ratios: [1, 1.5, 2]
   chrome_133:
     user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
     sec_ch_ua: '"Not(A:Brand";v="99", "Google Chrome";v="133", "Chromium";v="133"'
     sec_ch_ua_mobile: "?0"
     sec_ch_ua_platform: '"macOS"'
+    device_pixel_ratios: [2]

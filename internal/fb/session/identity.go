@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"hash/fnv"
 	"math/big"
 	"net/url"
 	"strconv"
@@ -49,6 +50,7 @@ type Identity struct {
 	req       atomic.Uint64
 	limiter   *rate.Limiter
 	sessionID string // __s
+	dpr       float64
 
 	// observe reports outcomes to the exit's breaker or, for page loads, its
 	// page-load gate (set by the pool).
@@ -97,7 +99,22 @@ func newIdentity(id string, ep proxy.Endpoint, fp Fingerprint, d transport.Doer,
 		health: 1, maxRequests: maxReq, born: time.Now(),
 		limiter:   rate.NewLimiter(rate.Limit(rps), burst),
 		sessionID: randAlnum(6) + ":" + randAlnum(6) + ":" + randAlnum(6),
+		dpr:       pickDPR(id, fp.DevicePixelRatios),
 	}
+}
+
+// DPR is the identity's screen pixel ratio: one of its fingerprint's,
+// chosen from its id, so an identity restored after a restart keeps its
+// screen. 0 when the fingerprint lists none.
+func (id *Identity) DPR() float64 { return id.dpr }
+
+func pickDPR(id string, ratios []float64) float64 {
+	if len(ratios) == 0 {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id)) // never fails
+	return ratios[h.Sum32()%uint32(len(ratios))] //nolint:gosec // len is small
 }
 
 // Tokens returns the current token bundle.

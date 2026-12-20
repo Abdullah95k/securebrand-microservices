@@ -109,3 +109,23 @@ func TestNotReady(t *testing.T) {
 		t.Fatalf("not ready: %v, want none", got)
 	}
 }
+
+// RenderScale sends the identity's screen in a template's top-level scale
+// variable, and leaves templates without one (and nested scales) alone.
+func TestRenderScale(t *testing.T) {
+	for _, c := range []struct {
+		tmpl  string
+		scale float64
+		want  string
+	}{
+		{`{"scale":1,"id":"{{id}}"}`, 1.5, `{"id":"7","scale":1.5}`},
+		{`{"scale":1,"id":"{{id}}"}`, 2, `{"id":"7","scale":2}`},
+		{`{"scale":1,"id":"{{id}}"}`, 0, `{"id":"7","scale":1}`},
+		{`{"id":"{{id}}","inner":{"scale":1}}`, 2, `{"id":"7","inner":{"scale":1}}`},
+	} {
+		b, err := RenderScale(json.RawMessage(c.tmpl), map[string]any{"id": "7"}, c.scale)
+		if err != nil || string(b) != c.want {
+			t.Fatalf("%s at %v: %s %v, want %s", c.tmpl, c.scale, b, err, c.want)
+		}
+	}
+}
