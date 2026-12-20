@@ -22,7 +22,8 @@ func TestProductionValues(t *testing.T) {
 	var values struct {
 		Config map[string]any `yaml:"config"`
 		Hooks  struct {
-			SeedPages bool `yaml:"seedPages"`
+			SeedPages    bool `yaml:"seedPages"`
+			SeedKeywords bool `yaml:"seedKeywords"`
 		} `yaml:"hooks"`
 	}
 	if err := yaml.Unmarshal(b, &values); err != nil {
@@ -42,6 +43,13 @@ func TestProductionValues(t *testing.T) {
 	}
 	if !values.Hooks.SeedPages || len(cfg.Pages.Seed) == 0 {
 		t.Fatal("production seeds no pages")
+	}
+	// Every kind of discovery always on (the owner, 20 Dec), with no caps
+	// (D-008). Candidates follow contract.enabled.
+	if !cfg.Discovery.Enabled || !values.Hooks.SeedKeywords || cfg.Discovery.MaxNewPerDay != 0 ||
+		!cfg.Mentions.Enabled || cfg.Mentions.MaxNewPerDay != 0 || cfg.Mentions.MaxChecksPerDay != 0 || !cfg.Contract.Candidates {
+		t.Fatalf("production discovery: discovery %+v, seed keywords %v, mentions %+v, candidates %v",
+			cfg.Discovery, values.Hooks.SeedKeywords, cfg.Mentions, cfg.Contract.Candidates)
 	}
 	if len(cfg.RegistrySync.CanaryPages) < 3 {
 		t.Fatalf("production has %d canary pages, want at least 3", len(cfg.RegistrySync.CanaryPages))

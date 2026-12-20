@@ -59,7 +59,11 @@ config:
   # content.post.v1, content.comment.v1, content.metrics.v1). Off until the
   # platform confirms the five topics exist and fbs's user may write them:
   # fbs never creates them.
-  contract: {enabled: false}
+  #
+  # Cross-platform candidates (discovery.candidate.v1, the owner, 20 Dec:
+  # every kind of discovery always on) go out and come in with the rest once
+  # contract.enabled is on; they also need that topic and its subject.
+  contract: {enabled: false, candidates: true}
   # No daily caps in production (D-008; the owner, 7 November): 0 means no
   # limit. Mention checks are held to 20% of the exits' page loads instead
   # (mentions.page_load_share), so collection keeps the rest. It was 0.3
@@ -71,7 +75,13 @@ config:
     max_checks_per_day: 0
     max_new_per_day: 0
     page_load_share: 0.2
+  # Keyword discovery, always on (the owner, 20 Dec). The Iraq keywords and
+  # their variants come from the hook hooks.seedKeywords. Until the search
+  # probe shows that logged-out Facebook search returns results, every
+  # search ends at once without a request
+  # (fbs_discovery_searches_total{outcome="unavailable"}).
   discovery:
+    enabled: true
     max_new_per_day: 0
   # fbs-registry-sync finds the real query ids on these public pages, which
   # post daily and get reply threads, and follows them when they rotate. A
@@ -247,6 +257,7 @@ hooks:
   topics: false
   schemas: false
   seedPages: true
+  seedKeywords: true
 
 # No KEDA on the platform cluster: fixed replicas, sized for the first
 # collection (a few hundred pages through about ten ISP exits, where the
@@ -300,6 +311,12 @@ components:
     resources: {requests: {cpu: 250m, memory: 256Mi}}
   crawler-retry:
     resources: {requests: {cpu: 50m, memory: 64Mi}}
+  # Keyword searches (config.discovery), through the proxies like the
+  # crawlers.
+  crawler-search:
+    enabled: true
+    replicas: 1
+    resources: {requests: {cpu: 50m, memory: 128Mi}}
   # Mention checks, through the proxies like the crawlers (it is in
   # secretFiles.components and networkPolicy.egress.proxyComponents).
   crawler-check:
