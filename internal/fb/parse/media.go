@@ -3,6 +3,7 @@ package parse
 import (
 	"net/url"
 	"path"
+	"strconv"
 
 	"github.com/tidwall/gjson"
 
@@ -145,6 +146,33 @@ func PageImages(p *fbv1.Page) []*fbv1.Media {
 	add(p.GetCoverPhoto(), fbv1.MediaKind_MEDIA_KIND_COVER, "cover")
 	return out
 }
+
+// AuthorPicture returns a commenter's or reply author's profile picture as
+// media (D-097, the owner, 20 Dec), from the link the comment already
+// carries: owned by the author's account (owner "account", and page_id the
+// account, as a page's own picture has), its ID following the picture's
+// file, so an unchanged picture is the same media and is downloaded once,
+// and a changed one is new media. nil without a numeric id or a picture.
+func AuthorPicture(a *fbv1.Author) *fbv1.Media {
+	if a == nil || a.AvatarUrl == "" {
+		return nil
+	}
+	id, err := strconv.ParseInt(a.Id, 10, 64)
+	if err != nil || id <= 0 {
+		return nil
+	}
+	fid := imageFileID(a.AvatarUrl)
+	if fid == "" {
+		return nil
+	}
+	return &fbv1.Media{MediaId: MediaID(fid, "profile"), FbMediaId: fid, Kind: fbv1.MediaKind_MEDIA_KIND_PROFILE_PIC,
+		Variant: "profile", OwnerType: OwnerAccount, OwnerId: id, PageId: id, SourceUrl: a.AvatarUrl,
+		SourceExpiresAt: URLExpiry(a.AvatarUrl), AuthorKey: a.AuthorKey}
+}
+
+// OwnerAccount is the owner type of an account's own picture that isn't a
+// monitored page's (a commenter's).
+const OwnerAccount = "account"
 
 // imageFileID is the file name of a picture's link, without its query: the
 // part of an fbcdn link that changes only when the picture does.

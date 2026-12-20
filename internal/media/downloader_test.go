@@ -467,3 +467,53 @@ func TestJanitorDeletionEventIsNotLost(t *testing.T) {
 		t.Fatalf("after the retry: %q", s)
 	}
 }
+
+// A commenter's profile picture (D-097) is announced as their account's,
+// the way a page's own picture is (D-061).
+func TestCommenterPictureIsAnnouncedForTheAccount(t *testing.T) {
+	db := testenv.Postgres(t)
+	ctx := context.Background()
+	brokers, prefix := testenv.Kafka(t), testenv.TopicPrefix()
+	up, err := kafka.NewProducer(kafka.ClientConfig{Brokers: brokers, TopicPrefix: prefix})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	s3srv := httptest.NewServer(gofakes3.New(s3mem.New()).Server())
+	defer s3srv.Close()
+	u, _ := url.Parse(s3srv.URL)
+	s3, err := s3x.Open(ctx, u.Host, "k", "secretsecret", "us-east-1", false, "media")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write([]byte("jpeg bytes"))
+	}))
+	defer cdn.Close()
+	const id = "00000000-0000-0000-0000-0000000000c1"
+	m := &fbv1.Media{MediaId: id, FbMediaId: "image:1_2_n.jpg", Variant: "profile", Kind: fbv1.MediaKind_MEDIA_KIND_PROFILE_PIC,
+		OwnerType: "account", OwnerId: 4242, PageId: 4242, SourceUrl: cdn.URL + "/1_2_n.jpg"}
+	v, err := proto.Marshal(task.NewMedia("job", m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Downloader{DB: db, S3: s3, Bucket: "media", Producer: up, HTTP: cdn.Client(), TTL: time.Hour, MaxBytes: 1 << 20}
+	if err := d.Handle(ctx, &kgo.Record{Value: v}); err != nil {
+		t.Fatal(err)
+	}
+	cl, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.ConsumeTopics(up.Topic(topics.MediaReady)), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var ev fbv1.MediaReady
+	for _, r := range cl.PollFetches(pctx).Records() {
+		_ = proto.Unmarshal(r.Value, &ev)
+	}
+	if ev.MediaId != id || ev.OwnerType != "account" || ev.OwnerId != 4242 || ev.AccountId != "fb:account:4242" || ev.PageId != 4242 {
+		t.Fatalf("ready event: %+v", &ev)
+	}
+}
