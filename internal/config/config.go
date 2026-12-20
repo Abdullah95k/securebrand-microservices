@@ -585,7 +585,20 @@ type Privacy struct {
 	ErasureMode string `koanf:"erasure_mode"`
 	// ErasureSecondPass is the wait between a request's two passes.
 	ErasureSecondPass time.Duration `koanf:"erasure_second_pass"`
-	Retention         Retention     `koanf:"retention"`
+	// RawErasure cleans erased accounts out of the raw files written
+	// before an erasure finished (D-098 item e).
+	RawErasure RawErasure `koanf:"raw_erasure"`
+	Retention  Retention  `koanf:"retention"`
+}
+
+// RawErasure is the scheduler's sweep of the raw files (rawsink.Sweeper).
+// It runs only in apply mode.
+type RawErasure struct {
+	Enabled bool `koanf:"enabled"`
+	// Interval is the least time between two sweeps.
+	Interval time.Duration `koanf:"interval"`
+	// BytesPerSecond caps what the sweep reads and writes together.
+	BytesPerSecond int `koanf:"bytes_per_second"`
 }
 
 type Retention struct {
@@ -647,6 +660,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Privacy.ErasureSecondPass <= 0 {
 		errs = append(errs, errors.New("privacy.erasure_second_pass must be positive"))
+	}
+	if r := c.Privacy.RawErasure; r.Enabled && (r.Interval <= 0 || r.BytesPerSecond <= 0) {
+		errs = append(errs, errors.New("privacy.raw_erasure: interval and bytes_per_second must be positive"))
 	}
 	switch c.Privacy.PIIMode {
 	case "full", "pseudonymized":

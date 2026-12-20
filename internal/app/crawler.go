@@ -196,6 +196,8 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 		}
 		sink := rawsink.New(o.RawS3, cfg.S3.RawBucket)
 		sink.Prefix = cfg.S3.RawPrefix
+		// Erased accounts are cleaned out before a response is kept (D-098).
+		sink.Scrub = &rawsink.Scrubber{Key: []byte(cfg.Privacy.AuthorHMACKey), Supp: supp}
 		gql.Raw, gql.CaptureAll, gql.RawSample = sink, cfg.FB.CaptureRaw == "all", cfg.FB.RawSample
 		c.Components = append(c.Components, func(ctx context.Context) error { return sink.Run(ctx, time.Minute) })
 	}

@@ -6,7 +6,9 @@
 // failures go under <prefix>/keep/failures/ and the sample under
 // <prefix>/keep/sample/ (both kept for good), the rest under
 // <prefix>/30d/all/ (the platform's 30-day rule). Each line names the
-// parser and parser version that read it.
+// parser and parser version that read it. Erased accounts are cleaned out
+// of a response before it is kept (Scrubber), and out of the files written
+// before an erasure by the scheduler's sweep (Sweeper; D-098).
 package rawsink
 
 import (
@@ -23,6 +25,7 @@ import (
 	"github.com/minio/minio-go/v7"
 
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/detect"
+	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
 )
 
 // Sink implements graphql.RawSink.
@@ -35,6 +38,9 @@ type Sink struct {
 	// Prefix is s3.raw_prefix: "" for raw/ and raw-failures/, or the
 	// collector's folder on the platform ("fbs").
 	Prefix string
+	// Scrub cleans each response of erased accounts before it is kept
+	// (D-098); nil keeps responses as they came.
+	Scrub *Scrubber
 
 	mu   sync.Mutex
 	bufs map[string]*bytes.Buffer // prefix/query -> JSONL
@@ -103,6 +109,13 @@ func (s *Sink) Capture(ctx context.Context, r Response) {
 		l.Body = r.Body
 	} else {
 		l.Text = string(r.Body)
+	}
+	switch s.Scrub.Line(&l) {
+	case Dropped:
+		metrics.RawErasureLines.WithLabelValues("capture", "dropped").Inc()
+		return
+	case Rewritten:
+		metrics.RawErasureLines.WithLabelValues("capture", "rewritten").Inc()
 	}
 	b, _ := json.Marshal(l)
 	key := prefix + "/" + r.Query
