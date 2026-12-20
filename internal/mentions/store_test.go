@@ -145,8 +145,12 @@ func TestRecheckOnlyAfterExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := get(t, db, "v:private.person")
-	if a.InQueue || a.Status != StatusPrivate || a.ID == nil || *a.ID != 100000000004242 || a.Kind != KindProfile || a.FirstPostID != nil ||
-		a.FirstCommentID != nil || a.RecheckAt == nil || a.RecheckAt.Sub(*a.CheckedAt) != 180*24*time.Hour || a.Checks != 1 {
+	// A private account keeps where it was found (the owner, 20 Dec: real
+	// identities, provenance included).
+	if a.InQueue || a.Status != StatusPrivate || a.ID == nil || *a.ID != 100000000004242 || a.Kind != KindProfile ||
+		a.FirstPageID == nil || *a.FirstPageID != 1 || a.FirstPostID == nil || *a.FirstPostID != 10 ||
+		a.FirstCommentID == nil || *a.FirstCommentID != 100 ||
+		a.RecheckAt == nil || a.RecheckAt.Sub(*a.CheckedAt) != 180*24*time.Hour || a.Checks != 1 {
 		t.Fatalf("after check: %+v", a)
 	}
 	copyEvents(t, db, ev("v:private.person", 2, 20, 200, ViaAuthor, now))
