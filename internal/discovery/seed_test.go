@@ -55,6 +55,45 @@ func TestIraqSeed(t *testing.T) {
 	}
 }
 
+// The variants list adds spellings to the seed's groups (Arabizi, other
+// languages' spellings); one that folds to a seed spelling is kept once.
+func TestSeedVariants(t *testing.T) {
+	kws, err := IraqSeed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]int{}
+	for _, k := range kws {
+		seen[k.Group+"|"+k.Language+"|"+Normalize(k.Term)]++
+	}
+	for _, want := range []string{"iraq|en|3iraq", "baghdad|en|bagdad", "basra|en|al basra", "nineveh|en|mossoul"} {
+		if seen[want] != 1 {
+			t.Errorf("%s: %d", want, seen[want])
+		}
+	}
+	for k, n := range seen {
+		if n > 1 {
+			t.Errorf("%s listed %d times", k, n)
+		}
+	}
+	kws, err = ParseSeed([]byte("groups: [{name: g, terms: {en: [Erbil]}}]"), []byte("groups: [{name: h, terms: {en: [ERBIL, Hawler]}}]"))
+	if err != nil || len(kws) != 2 || kws[0].Group != "g" || kws[1].Term != "Hawler" {
+		t.Fatalf("%+v %v", kws, err)
+	}
+}
+
+// A multi-word keyword written as one word, as hashtags do, is the keyword.
+func TestMentionsJoined(t *testing.T) {
+	for text, term := range map[string]string{"photos #UmmQasr today": "Umm Qasr", "#مدينةالصدر": "مدينة الصدر", "#ام_قصر": "ام قصر"} {
+		if !Mentions(text, Normalize(term)) {
+			t.Errorf("%q does not mention %q", text, term)
+		}
+	}
+	if Mentions("#AbCd", Normalize("Ab Cd")) || Joined("ab cd") != "" || Joined("basra") != "" {
+		t.Error("a joined form under 5 letters, or of one word, counts")
+	}
+}
+
 // Words that are also everyday words or names are loaded disabled.
 func TestSeedOffTermsLoadDisabled(t *testing.T) {
 	kws, err := IraqSeed()

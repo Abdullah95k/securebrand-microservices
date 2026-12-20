@@ -6,6 +6,7 @@ package discovery
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Normalize folds a keyword or a post's text for matching and for spotting
@@ -100,7 +101,27 @@ func Mentions(text, normalizedTerm string) bool {
 	if normalizedTerm == "" {
 		return false
 	}
-	return strings.Contains(Normalize(text), normalizedTerm)
+	n := Normalize(text)
+	if strings.Contains(n, normalizedTerm) {
+		return true
+	}
+	j := Joined(normalizedTerm)
+	return j != "" && strings.Contains(n, j)
+}
+
+// Joined is a multi-word keyword written as one word, as hashtags write it
+// (umm qasr: #UmmQasr; مدينة الصدر: #مدينةالصدر), or "" for a one-word
+// keyword or a joined form too short to tell apart (under 5 letters). It
+// takes a normalized term; a match counts as the keyword itself.
+func Joined(normalizedTerm string) string {
+	if !strings.Contains(normalizedTerm, " ") {
+		return ""
+	}
+	j := strings.ReplaceAll(normalizedTerm, " ", "")
+	if utf8.RuneCountInString(j) < 5 {
+		return ""
+	}
+	return j
 }
 
 // Languages are the keyword languages: English, Arabic, Sorani Kurdish

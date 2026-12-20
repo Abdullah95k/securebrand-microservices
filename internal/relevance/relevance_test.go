@@ -25,6 +25,8 @@ func TestCheck(t *testing.T) {
 		{"Sorani", Input{Texts: []string{"بەخێربێن بۆ پەڕەکەمان"}}, []string{RuleSorani}, false, ""},
 		{".iq site", Input{Links: []string{"https://www.example.iq/about"}}, []string{RuleTLD}, false, ""},
 		{"nothing", Input{Texts: []string{"Best pizza in Napoli"}, Links: []string{"https://example.com"}}, nil, false, ""},
+		{"hashtag written as one word", Input{Texts: []string{"sunset #UmmQasr"}}, []string{"place-basra"}, false, "basra:en:umm qasr"},
+		{"a variant: Arabizi", Input{Texts: []string{"7ayakum fe 3iraq"}}, []string{RuleRegion}, true, "iraq:en:3iraq"},
 	} {
 		r := Default().Check(c.in)
 		if !slices.Equal(r.Rules, c.rules) || r.Relevant() != c.relevant {

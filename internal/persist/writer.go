@@ -195,14 +195,16 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 	var mentioned [][]byte
 	evs := map[int64][]mentions.Event{}
 	var targetIDs []int64
+	rels := make([]float64, len(posts))
 	for i, p := range posts {
 		pageIDs[i], months[i] = p.PageId, p.CreatedAt.AsTime()
+		rels[i] = relevance.Text(p.Text).Score
 		keys[i] = w.mentioned(p.TextRanges)
 		mentioned = append(mentioned, keys[i]...)
 		coKeys[i] = w.coauthorKeys(p.Coauthors)
 		mentioned = append(mentioned, coKeys[i]...)
 		if w.Mentions != nil {
-			if e := w.recentMentions(mentions.PostEvents(p)); len(e) > 0 {
+			if e := w.recentMentions(mentions.PostEvents(p, rels[i])); len(e) > 0 {
 				evs[p.PostId] = e
 				k, ids := w.mentionKeys(e)
 				mentioned, targetIDs = append(mentioned, k...), append(targetIDs, ids...)
@@ -223,12 +225,15 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 				return err
 			}
 			rows := make([][]any, 0, len(posts))
+			var relIDs []int64
+			var relScores []float32
 			for i, p := range posts {
 				if !sup.PageSuppressed(p.PageId) {
 					gdpr.ScrubSuppressedMentions(sup, p.TextRanges, keys[i])
 					p.Coauthors = gdpr.KeepUnsuppressed(sup, p.Coauthors, coKeys[i])
 					rows = append(rows, postRow(p))
 					stored = append(stored, p)
+					relIDs, relScores = append(relIDs, p.PostId), append(relScores, float32(rels[i]))
 				}
 			}
 			if len(rows) == 0 {
@@ -299,6 +304,13 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 				SELECT post_id, page_id, post_created_at FROM tmp_posts ON CONFLICT (post_id) DO NOTHING`); err != nil {
 				return err
 			}
+			// The text's relevance, for the comments' mention events; an
+			// edit can change it.
+			if _, err := tx.Exec(ctx, `UPDATE post_index i SET relevance = v.rel
+				FROM unnest($1::bigint[], $2::real[]) AS v(id, rel)
+				WHERE i.post_id = v.id AND i.relevance IS DISTINCT FROM v.rel`, relIDs, relScores); err != nil {
+				return err
+			}
 			if len(metricRows) > 0 {
 				if err := copyMetrics(ctx, tx, metricRows); err != nil {
 					return err
@@ -349,6 +361,41 @@ func optionalInsert(ctx context.Context, tx pgx.Tx, q string, args ...any) error
 		return err
 	}
 	return sp.Commit(ctx)
+}
+
+// postRelevance raises each comment event's relevance to its post's when
+// that is higher: who comments on an Iraqi post, and whom they name, is
+// checked before the rest, whatever the comment says.
+func postRelevance(ctx context.Context, tx pgx.Tx, evs []mentions.Event) error {
+	if len(evs) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(evs))
+	for _, e := range evs {
+		ids = append(ids, e.PostID)
+	}
+	rows, err := tx.Query(ctx, `SELECT post_id, relevance FROM post_index WHERE post_id = ANY($1) AND relevance > 0`, ids)
+	if err != nil {
+		return err
+	}
+	byPost := map[int64]float64{}
+	for rows.Next() {
+		var id int64
+		var rel float32
+		if err := rows.Scan(&id, &rel); err != nil {
+			rows.Close()
+			return err
+		}
+		byPost[id] = float64(rel)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for i := range evs {
+		evs[i].Relevance = max(evs[i].Relevance, byPost[evs[i].PostID])
+	}
+	return nil
 }
 
 // Comments upserts comments and their authors and applies deletions. An
@@ -449,6 +496,9 @@ func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
 					if created[c.CommentId] && !c.Redacted {
 						newEvents = append(newEvents, evs[c.CommentId]...)
 					}
+				}
+				if err := postRelevance(ctx, tx, newEvents); err != nil {
+					return err
 				}
 				if found, err = w.writeMentions(ctx, tx, sup, newEvents); err != nil {
 					return err

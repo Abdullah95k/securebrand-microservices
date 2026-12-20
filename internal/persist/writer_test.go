@@ -819,3 +819,51 @@ func TestPageRelevanceStored(t *testing.T) {
 		t.Fatalf("after a read with nothing Iraqi: %v %v", s, r)
 	}
 }
+
+// Who comments on an Iraqi post is checked first, whatever the comment
+// says: the comment's mention events take the post's relevance, and an
+// edit that drops the Iraqi text lowers it for the comments after.
+// Synthetic accounts only.
+func TestCommentersOnIraqiPostsRankHigher(t *testing.T) {
+	db := testenv.Postgres(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := store.EnsurePartitions(ctx, db, now, store.PartitionWindow{MonthsBack: 2, MonthsAhead: 1, DaysBack: 1, DaysAhead: 1}); err != nil {
+		t.Fatal(err)
+	}
+	key := []byte("secret")
+	w := &Writer{DB: db, HMACKey: key, Mentions: &mentions.Options{CommentAuthors: true}, MentionsMaxAge: 180 * 24 * time.Hour}
+	created := now.Add(-time.Hour)
+	post := &fbv1.Post{Obs: obs(now, "p1"), PostId: 1, PageId: 9, CreatedAt: timestamppb.New(created), Text: "مهرجان التمور في البصرة اليوم"}
+	cm := func(id int64, author string) *fbv1.Comment {
+		return &fbv1.Comment{Obs: obs(now, fmt.Sprint(id)), CommentId: id, PostId: 1, PageId: 9, PostCreatedAt: timestamppb.New(created),
+			CreatedAt: timestamppb.New(now), Text: "nice", Author: &fbv1.Author{Id: author, Type: "User", AuthorKey: gdpr.AuthorKey(key, author)}}
+	}
+	rel := func(commentID int64) float64 {
+		t.Helper()
+		var r float64
+		if err := db.QueryRow(ctx, `SELECT relevance FROM mention_events WHERE comment_id = $1`, commentID).Scan(&r); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	if err := w.Posts(ctx, []*fbv1.Post{post}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Comments(ctx, []*fbv1.Comment{cm(10, "100000000000111")}); err != nil {
+		t.Fatal(err)
+	}
+	if r := rel(10); r < 2 {
+		t.Fatalf("a commenter on an Iraqi post: relevance %v", r)
+	}
+	post.Obs, post.Text = obs(now.Add(time.Minute), "p1b"), "date festival today"
+	if err := w.Posts(ctx, []*fbv1.Post{post}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Comments(ctx, []*fbv1.Comment{cm(11, "100000000000222")}); err != nil {
+		t.Fatal(err)
+	}
+	if r := rel(11); r != 0 {
+		t.Fatalf("after the edit: relevance %v", r)
+	}
+}

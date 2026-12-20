@@ -19,6 +19,7 @@ import (
 // discoveryKeywords runs `fbctl discovery keywords seed|import|list`.
 //
 //	seed                 load the Iraq keywords (configs/discovery/iraq.yaml)
+//	                     and their variants (variants.yaml)
 //	import --file F      load a seed file (YAML, same format) or a CSV of
 //	                     term,language[,group[,enabled]]
 //	list [--language L] [--group G]
