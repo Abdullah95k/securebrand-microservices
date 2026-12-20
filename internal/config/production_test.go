@@ -25,6 +25,9 @@ func TestProductionValues(t *testing.T) {
 			SeedPages    bool `yaml:"seedPages"`
 			SeedKeywords bool `yaml:"seedKeywords"`
 		} `yaml:"hooks"`
+		KeywordList struct {
+			ExistingSecret string `yaml:"existingSecret"`
+		} `yaml:"keywordList"`
 	}
 	if err := yaml.Unmarshal(b, &values); err != nil {
 		t.Fatal(err)
@@ -50,6 +53,12 @@ func TestProductionValues(t *testing.T) {
 		!cfg.Mentions.Enabled || cfg.Mentions.MaxNewPerDay != 0 || cfg.Mentions.MaxChecksPerDay != 0 || !cfg.Contract.Candidates {
 		t.Fatalf("production discovery: discovery %+v, seed keywords %v, mentions %+v, candidates %v",
 			cfg.Discovery, values.Hooks.SeedKeywords, cfg.Mentions, cfg.Contract.Candidates)
+	}
+	// The shared keyword list and analysis's variants are read (the
+	// platform, 20 Dec); discovered keywords wait for the topic.
+	if values.KeywordList.ExistingSecret != "keyword-list" || !cfg.Contract.KeywordVariants || cfg.Contract.DiscoveredKeywords {
+		t.Fatalf("production keyword sources: list %q, variants %v, discovered %v",
+			values.KeywordList.ExistingSecret, cfg.Contract.KeywordVariants, cfg.Contract.DiscoveredKeywords)
 	}
 	if len(cfg.RegistrySync.CanaryPages) < 3 {
 		t.Fatalf("production has %d canary pages, want at least 3", len(cfg.RegistrySync.CanaryPages))

@@ -161,7 +161,13 @@ var (
 	// result: new (taken in), counted (one more sighting of an account in
 	// the list), ignored (erased), invalid (no Facebook account in it),
 	// skipped (for another platform, or fbs's own).
-	CandidatesIn   = counterVec("candidates_in_total", "Candidates read from discovery.candidate.v1, by result.", "result")
+	CandidatesIn = counterVec("candidates_in_total", "Candidates read from discovery.candidate.v1, by result.", "result")
+	// KeywordRecords counts the keyword sources' records by source (list,
+	// variant, discovered) and result: applied, stale (an older version),
+	// removed (a tombstone), invalid (failed the contract's checks),
+	// unchanged (the list file as last read), skipped_terms (terms fbs can't
+	// search: a language it doesn't search in, too long).
+	KeywordRecords = counterVec("keyword_records_total", "Keyword source records read, by source and result.", "source", "result")
 	CommentChanges = counterVec("comment_changes_total", "Stored comments edited, marked deleted or seen again after a deletion, by kind (edited, deleted, restored).", "kind")
 	DeletionChecks = counterVec("deletion_checks_total", "Full comment reads of a post checked for deleted comments, by outcome (checked, skipped_partial).", "outcome")
 	PersistBatch   = histVec("persist_batch_seconds", "Persister batch flush duration.", prometheus.ExponentialBuckets(0.005, 2, 12), "entity")

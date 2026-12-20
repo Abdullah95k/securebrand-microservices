@@ -92,6 +92,17 @@ type Contract struct {
 	// on every account it checks. Off until the platform has created the
 	// topic.
 	Candidates bool `koanf:"candidates"`
+	// KeywordVariants takes in analysis.keyword_variants.v1, with Enabled:
+	// the variants analysis makes for each keyword of the shared list
+	// (dialect spellings, Arabizi, Kurdish forms, hashtags) become search
+	// keywords, and those of the Iraq list's places feed the Iraq filter.
+	// The scheduler reads it from the start (group fbs-keyword-variants).
+	KeywordVariants bool `koanf:"keyword_variants"`
+	// DiscoveredKeywords takes in analysis.discovered_keywords.v1, with
+	// Enabled: the keywords analysis finds next to tracked brands become
+	// search keywords (group fbs-discovered-keywords). Off until the
+	// platform confirms the topic.
+	DiscoveredKeywords bool `koanf:"discovered_keywords"`
 }
 
 type Mentions struct {
@@ -163,6 +174,12 @@ type Discovery struct {
 	Concurrency int `koanf:"concurrency"`
 	// MentionsDays is how long mentions are kept (0 = for good).
 	MentionsDays int `koanf:"mentions_days"`
+	// KeywordListFile is the shared keyword list (keywords.tsv of the
+	// Secret keyword-list: term, language and an optional group per line);
+	// the scheduler syncs it into the keyword table every
+	// KeywordListInterval. "" = not read.
+	KeywordListFile     string        `koanf:"keyword_list_file"`
+	KeywordListInterval time.Duration `koanf:"keyword_list_interval"`
 }
 
 // RegistrySync configures the service that discovers rotated doc_ids on
@@ -681,6 +698,9 @@ func (c *Config) Validate() error {
 		if m.PageLoadShare < 0 || m.PageLoadShare > 1 || (m.PageLoadShare > 0 && m.ShareWindow <= 0) {
 			errs = append(errs, errors.New("mentions.page_load_share must be between 0 and 1, with share_window > 0"))
 		}
+	}
+	if d := c.Discovery; d.KeywordListFile != "" && d.KeywordListInterval <= 0 {
+		errs = append(errs, errors.New("discovery.keyword_list_interval must be > 0 with discovery.keyword_list_file"))
 	}
 	if d := c.Discovery; d.Enabled {
 		if d.Interval <= 0 || d.Window < d.Interval {

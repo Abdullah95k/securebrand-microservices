@@ -557,6 +557,14 @@ components:
         created_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
         last_searched_at: {type: string, format: date-time}
+        source:
+          type: string
+          enum: [manual, list, variant, discovered]
+          description: >-
+            Where the keyword comes from: manual (the API, an import, the embedded seed),
+            list (the shared keyword list), variant or discovered (analysis)
+        held: {type: boolean, description: 'Turned off by a person: it stays off whatever its source says, until turned on'}
+        removed_at: {type: string, format: date-time, description: When it left its source (it was turned off)}
     KeywordResult:
       type: object
       properties:

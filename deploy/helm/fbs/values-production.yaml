@@ -9,6 +9,9 @@
 #     config.yaml in the crawlers and registry-sync (secretFiles.components).
 #     The owner adds it only after the pilot has stopped, so the rest of fbs
 #     starts without it, and those pods start once it exists;
+#   - keyword-list: the Secret keyword-list, key keywords.tsv, the shared
+#     keyword list, mounted in the scheduler (keywordList below); it starts
+#     without it and syncs the list once it exists;
 #   - the platform creates every Kafka topic (infra/production/kafka.tf);
 #   - raw responses under fbs/keep/ (kept) and fbs/30d/ in S3_BUCKET_RAW;
 #   - media under fbs/ in S3_BUCKET_MEDIA.
@@ -31,6 +34,10 @@ secretEnv:
 secretFiles:
   existingSecret: proxies
   key: proxies.yaml
+# The shared keyword list (the platform, 20 Dec): the scheduler syncs it
+# into the keyword table every 5 minutes.
+keywordList:
+  existingSecret: keyword-list
 
 config:
   service: {env: prod}
@@ -63,7 +70,13 @@ config:
   # Cross-platform candidates (discovery.candidate.v1, the owner, 20 Dec:
   # every kind of discovery always on) go out and come in with the rest once
   # contract.enabled is on; they also need that topic and its subject.
-  contract: {enabled: false, candidates: true}
+  #
+  # Analysis's keyword variants (analysis.keyword_variants.v1, the
+  # platform, 20 Dec) come in once contract.enabled is on: they become
+  # search keywords and feed the Iraq filter. Discovered keywords
+  # (analysis.discovered_keywords.v1) wait for the platform to confirm the
+  # topic.
+  contract: {enabled: false, candidates: true, keyword_variants: true, discovered_keywords: false}
   # No daily caps in production (D-008; the owner, 7 November): 0 means no
   # limit. Mention checks are held to 20% of the exits' page loads instead
   # (mentions.page_load_share), so collection keeps the rest. It was 0.3

@@ -17,10 +17,14 @@ import (
 	plog "github.com/abdullah95k/securebrand-microservices/internal/platform/log"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/pg"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/run"
+	"github.com/abdullah95k/securebrand-microservices/internal/relevance"
 )
 
 // version is the build, set by the image build (-X main.version).
 var version = "dev"
+
+// relevanceRefresh is how often the Iraq filter reloads its keywords.
+const relevanceRefresh = 5 * time.Minute
 
 func main() {
 	fs := flag.NewFlagSet("fbs-persister", flag.ExitOnError)
@@ -56,7 +60,10 @@ func main() {
 		c.Contract = pub
 		slog.Info("publishing the unified contract's topics", "contract", contracts.Version)
 	}
-	if err := run.Group(ctx, ops.Run, c.Run); err != nil {
+	// The Iraq filter adds the variants and keywords the keyword table holds
+	// for the embedded list's places (analysis, the shared list).
+	keep := func(ctx context.Context) error { return relevance.Keep(ctx, db, relevanceRefresh) }
+	if err := run.Group(ctx, ops.Run, c.Run, keep); err != nil {
 		slog.Error("fbs-persister exited", "err", err)
 		os.Exit(1)
 	}
