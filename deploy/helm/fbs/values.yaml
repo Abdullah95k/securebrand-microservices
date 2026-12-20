@@ -135,6 +135,11 @@ hooks:
   # config.pages.seed: pages already scheduled are left as they are; each
   # new one is backfilled (config.pages.seed_backfill).
   seedPages: false
+  # After each install and upgrade, `fbctl discovery keywords seed` loads the
+  # Iraq keywords and their variants (configs/discovery/iraq.yaml and
+  # variants.yaml): only keywords not listed yet; one someone turned off
+  # stays off.
+  seedKeywords: false
 
 # REQ-018: `fbctl contract backfill` Jobs, one per run, sending what is
 # stored on the unified contract's topics (contract.enabled must be on).

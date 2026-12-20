@@ -7,6 +7,8 @@
 {{- if .Values.hooks.schemas }}{{ $jobs = append $jobs (merge (dict "name" "schemas" "args" (list "schemas" "apply")) $pre) }}{{ end -}}
 {{- /* After the release is up: registers config.pages.seed. */ -}}
 {{- if .Values.hooks.seedPages }}{{ $jobs = append $jobs (merge (dict "name" "seed-pages" "args" (list "pages" "seed")) $post) }}{{ end -}}
+{{- /* And the Iraq keywords with their variants, for discovery. */ -}}
+{{- if .Values.hooks.seedKeywords }}{{ $jobs = append $jobs (merge (dict "name" "seed-keywords" "args" (list "discovery" "keywords" "seed")) $post) }}{{ end -}}
 {{- range $jobs }}
 ---
 apiVersion: batch/v1
