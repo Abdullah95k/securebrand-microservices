@@ -178,6 +178,11 @@ func TestErasureReachesEverything(t *testing.T) {
 	for _, q := range []string{
 		`INSERT INTO posts (post_created_at, post_id, page_id, post_type, text, text_ranges, content_hash, first_seen_at, last_seen_at)
 			VALUES ($1, 1, 9, 'status', 'hi Erased', $2, '\x01', now(), now()), ($1, 2, 8, 'status', 'other page', NULL, '\x01', now(), now())`,
+		// A post the erased person co-authored, beside a page and another person.
+		`INSERT INTO posts (post_created_at, post_id, page_id, post_type, coauthors, content_hash, first_seen_at, last_seen_at)
+			VALUES ($1, 3, 7, 'status', '[{"id":"100064000000505","type":"Page"},{"id":"100001","name":"Erased","type":"User"},{"id":"100002","type":"User"}]', '\x01', now(), now())`,
+		// The erased person's profile, as the mention checker read it.
+		`INSERT INTO pages (page_id, name, kind, scope) VALUES (100001, 'Erased', 'profile', 'not_monitored')`,
 		`INSERT INTO post_index (post_id, page_id, post_created_at) VALUES (1, 9, $1), (2, 8, $1)`,
 		`INSERT INTO comments (post_created_at, post_id, comment_id, page_id, depth, author_key, text, text_ranges, content_hash, first_seen_at, last_seen_at)
 			VALUES ($1, 1, 10, 9, 0, '\xbb', 'Erased: thanks', $2, '\x01', now(), now()), ($1, 2, 20, 8, 0, '\xbb', 'stays', NULL, '\x01', now(), now()),
@@ -216,11 +221,15 @@ func TestErasureReachesEverything(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := (&Eraser{DB: db, Producer: prod}).Tick(ctx); err != nil {
-		t.Fatal(err)
+	// The second tick runs the page erasure the first queued for the
+	// profile the mention checker read.
+	for range 2 {
+		if err := (&Eraser{DB: db, Producer: prod}).Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for q, want := range map[string]int{
-		`SELECT count(*) FROM erasure_requests WHERE status = 'done'`:     2,
+		`SELECT count(*) FROM erasure_requests WHERE status = 'done'`:     3,
 		`SELECT count(*) FROM erasure_requests WHERE input ? 'author_id'`: 0,
 		`SELECT count(*) FROM media`:                                      0,
 		`SELECT count(*) FROM comments WHERE comment_id = 10 AND text_ranges->0->>'entity_id' IS NULL
@@ -236,6 +245,9 @@ func TestErasureReachesEverything(t *testing.T) {
 		`SELECT count(*) FROM jobs WHERE page_ref = 'id:8'`:                                1,
 		`SELECT count(*) FROM pages WHERE page_id = 8 AND vanity IS NULL AND name IS NULL`: 1,
 		`SELECT count(*) FROM discovery_mentions`:                                          1,
+		`SELECT count(*) FROM posts WHERE post_id = 3 AND jsonb_array_length(coauthors) = 2
+			AND NOT coauthors @> '[{"id":"100001"}]'`: 1,
+		`SELECT count(*) FROM pages WHERE page_id = 100001 AND name IS NULL`: 1,
 	} {
 		var n int
 		if err := db.QueryRow(ctx, q).Scan(&n); err != nil || n != want {

@@ -327,9 +327,12 @@ func (e *Eraser) eraseMentionedPerson(ctx context.Context, tx pgx.Tx, fbID strin
 		return err
 	}
 	// Profiles of theirs the flow added: erased as pages when crawled
-	// (page id known), else their schedule entry goes.
+	// (page id known), else their schedule entry goes. A profile the
+	// mention checker only read (its row's scope set) is erased as a page
+	// too.
 	rows, err = tx.Query(ctx, `SELECT page_ref, coalesce(page_id, nullif($1::bigint, 0)) FROM page_schedule
-		WHERE source = 'mention' AND (page_ref = ANY($2) OR ($1::bigint <> 0 AND page_id = $1))`, id, refs)
+		WHERE source = 'mention' AND (page_ref = ANY($2) OR ($1::bigint <> 0 AND page_id = $1))
+		UNION SELECT 'id:' || page_id, page_id FROM pages WHERE $1::bigint <> 0 AND page_id = $1 AND scope <> ''`, id, refs)
 	if err != nil {
 		return err
 	}
@@ -370,7 +373,8 @@ func (e *Eraser) eraseMentionedPerson(ctx context.Context, tx pgx.Tx, fbID strin
 // the user commented on (found by author key, which the redacted comments
 // keep), where replies tag the person they answer. A mention anywhere else
 // is cleared when its comment is next scraped (the crawlers scrub erased
-// authors' mentions). It runs outside the erasure lock.
+// authors' mentions). The user is also dropped from every stored post's
+// co-authors. It runs outside the erasure lock.
 func (e *Eraser) scrubMentions(ctx context.Context, fbID string, authorKey []byte) (int64, error) {
 	const scrub = `SET text_ranges = (
 			SELECT jsonb_agg(CASE WHEN x.r->>'entity_id' = $1 THEN x.r - 'entity_id' - 'url' - 'name' ELSE x.r END ORDER BY x.i)
@@ -381,6 +385,9 @@ func (e *Eraser) scrubMentions(ctx context.Context, fbID string, authorKey []byt
 		{"comments", `UPDATE comments ` + scrub + ` WHERE post_id IN (SELECT DISTINCT post_id FROM comments WHERE author_key = $2) AND ` + mentioned},
 		{"posts", `UPDATE posts ` + scrub + ` WHERE (post_created_at, post_id) IN (SELECT i.post_created_at, i.post_id FROM post_index i
 			WHERE i.post_id IN (SELECT DISTINCT post_id FROM comments WHERE author_key = $2)) AND ` + mentioned},
+		{"co-authors", `UPDATE posts SET coauthors = (SELECT nullif(coalesce(jsonb_agg(x.c ORDER BY x.i), '[]'), '[]'::jsonb)
+			FROM jsonb_array_elements(coauthors) WITH ORDINALITY AS x(c, i) WHERE x.c->>'id' IS DISTINCT FROM $1)
+			WHERE $2::bytea IS NOT NULL AND coauthors @> jsonb_build_array(jsonb_build_object('id', $1::text))`},
 	} {
 		tag, err := e.DB.Exec(ctx, q.sql, fbID, authorKey)
 		if err != nil {

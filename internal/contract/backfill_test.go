@@ -57,7 +57,9 @@ func seed(t *testing.T, db *pgxpool.Pool, now time.Time) contract.Batch {
 			posts = append(posts, &fbv1.Post{Obs: ob(at, fmt.Sprint("p", id, i)), PostId: id, PageId: 1001, CreatedAt: created, Text: "Hello #news",
 				Type: fbv1.PostType_POST_TYPE_PHOTO, TextRanges: []*fbv1.TextRange{{Offset: 6, Length: 5, EntityType: "Hashtag"}},
 				Hashtags: []string{"news"}, Reactions: &fbv1.Reactions{Total: int64(5 + i), ByType: map[string]int64{"LIKE": int64(5 + i)}, Complete: true},
-				CommentCount: n64(3), Status: fbv1.PostStatus_POST_STATUS_VISIBLE})
+				CommentCount: n64(3), Status: fbv1.PostStatus_POST_STATUS_VISIBLE,
+				AuthorId: "1001", AuthorName: "Example Page", AuthorUrl: "https://www.facebook.com/examplepage", AuthorType: "Page",
+				Coauthors: []*fbv1.Actor{{Id: "1005", Name: "Co Page", Url: "https://www.facebook.com/copage", Type: "Page"}}})
 		}
 		posts = append(posts, &fbv1.Post{Obs: ob(at, fmt.Sprint("p21", i)), PostId: 21, PageId: 1002, CreatedAt: created, Text: "Other",
 			Status: fbv1.PostStatus_POST_STATUS_VISIBLE})
@@ -215,7 +217,8 @@ func TestBackfillSendsWhatIsStored(t *testing.T) {
 	for _, m := range got[contract.TopicPost] {
 		p := m.(*contentv1.Post)
 		if liveIDs[p.Envelope.Id] != p.Envelope.EventId || p.Envelope.Provenance.Mode != contentv1.CrawlMode_CRAWL_MODE_BACKFILL ||
-			p.Type != contentv1.PostType_POST_TYPE_POST || p.Subtype != "photo" || len(p.Text.GetSpans()) != 1 {
+			p.Type != contentv1.PostType_POST_TYPE_POST || p.Subtype != "photo" || len(p.Text.GetSpans()) != 1 ||
+			len(p.Coauthors) != 1 || p.Coauthors[0].Handle != "copage" {
 			t.Fatalf("post %s: event %s (live %s), %+v", p.Envelope.Id, p.Envelope.EventId, liveIDs[p.Envelope.Id], p)
 		}
 	}

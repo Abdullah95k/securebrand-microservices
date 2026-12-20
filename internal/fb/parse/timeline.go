@@ -143,9 +143,19 @@ func story(n *Node, all []*Node, pageID int64, baseURL string) (PostBundle, Repo
 	}
 	p.Hashtags = Hashtags(p.Text, p.TextRanges)
 
-	if actor := First(v, "actors.0", "comet_sections.context_layout.story.comet_sections.actor_photo.story.actors.0"); actor.Exists() {
-		p.AuthorId = actor.Get("id").String()
-		p.AuthorName = actor.Get("name").String()
+	// The first actor is the author; any others are co-authors (a post
+	// made together, or "with" other accounts).
+	if actors := First(v, "actors", "comet_sections.context_layout.story.comet_sections.actor_photo.story.actors"); actors.IsArray() {
+		for i, a := range actors.Array() {
+			act := &fbv1.Actor{Id: a.Get("id").String(), Name: a.Get("name").String(),
+				Url: a.Get("url").String(), Type: a.Get("__typename").String()}
+			switch {
+			case i == 0:
+				p.AuthorId, p.AuthorName, p.AuthorUrl, p.AuthorType = act.Id, act.Name, act.Url, act.Type
+			case act.Id != "" || act.Url != "":
+				p.Coauthors = append(p.Coauthors, act)
+			}
+		}
 	}
 
 	// Feedback: merge every Feedback node owned by this story, or by a copy

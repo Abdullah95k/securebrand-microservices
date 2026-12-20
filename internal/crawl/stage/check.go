@@ -7,8 +7,11 @@ import (
 	"strconv"
 	"time"
 
+	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	taskv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fbs/task/v1"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
+	"github.com/abdullah95k/securebrand-microservices/internal/contract"
+	"github.com/abdullah95k/securebrand-microservices/internal/crawl/emit"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/task"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/detect"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/graphql"
@@ -160,7 +163,7 @@ func (s *CheckStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	case failure != "":
 		return s.fail(ctx, t, ref, stepPage, failure, true, c)
 	case v.Status != "":
-		return s.record(ctx, t, ref, v, c)
+		return s.record(ctx, t, ref, v, nil, c)
 	}
 	page, rep := parse.Page(pl.HTML, 0, mentions.RefID(ref))
 	if !rep.OK() || page == nil {
@@ -200,7 +203,8 @@ func (s *CheckStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 		return s.fail(ctx, t, ref, stepTimeline, failDrift, true, c)
 	}
 	judgeTimeline(&v, tl)
-	return s.record(ctx, t, ref, v, c)
+	page.Kind = v.Kind
+	return s.record(ctx, t, ref, v, page, c)
 }
 
 // checkMaxWait bounds how long a check waits for a page load. Past it the
@@ -306,12 +310,18 @@ func (s *CheckStage) fail(ctx context.Context, t *taskv1.Task, ref, step, reason
 	return done(c)
 }
 
-func (s *CheckStage) record(ctx context.Context, t *taskv1.Task, ref string, v mentions.Verdict, c map[string]int64) Outcome {
+// record records the verdict and, for an account that doesn't go on the
+// schedule, publishes the profile the check read (page; nil when the
+// load showed none): the account record of every author, commenter,
+// mention, tag, co-author and candidate (the owner, 20 Dec). An account
+// added to the schedule gets its record from its first crawl.
+func (s *CheckStage) record(ctx context.Context, t *taskv1.Task, ref string, v mentions.Verdict, page *fbv1.Page, c map[string]int64) Outcome {
 	metrics.MentionChecks.WithLabelValues(v.Status).Inc()
 	if v.Status != mentions.StatusPublic {
 		if err := mentions.RecordNotPublic(ctx, s.D.DB, ref, v, s.Cfg.RecheckAfter); err != nil {
 			return retry(t, "", "30s", err.Error(), c)
 		}
+		s.publish(ctx, t, ref, page, contract.ScopeProfileOnly, c)
 		return done(c)
 	}
 	res, err := s.Adder.Public(ctx, s.D.DB, ref, v)
@@ -324,6 +334,28 @@ func (s *CheckStage) record(ctx context.Context, t *taskv1.Task, ref string, v m
 		c["pages_added"]++
 	case mentions.Capped:
 		slog.Debug("mentions: public account waits for the add cap", "kind", v.Kind)
+		s.publish(ctx, t, ref, page, contract.ScopeNotMonitored, c)
 	}
 	return done(c)
+}
+
+// publish sends the profile a check read, as not collected (scope). The
+// verdict is stored already, so a failure is logged, not retried: the
+// account's next check sends it again.
+func (s *CheckStage) publish(ctx context.Context, t *taskv1.Task, ref string, page *fbv1.Page, scope string, c map[string]int64) {
+	if page == nil || page.PageId == 0 || s.D.Producer == nil || s.D.Emit == nil {
+		return
+	}
+	page.RequestedRef, page.Scope = ref, scope
+	b := s.D.Producer.NewBatch()
+	err := s.D.Emit.Page(ctx, b, emit.Source{Query: "check", Mode: t.Mode}, page)
+	if err == nil {
+		err = b.Wait(ctx)
+	}
+	if err != nil {
+		metrics.MentionCheckFailures.WithLabelValues("profile", "produce").Inc()
+		slog.Warn("mentions: the profile a check read wasn't sent; its next check sends it", "err", err)
+		return
+	}
+	c["profiles_sent"]++
 }

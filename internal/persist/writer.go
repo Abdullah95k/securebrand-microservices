@@ -120,6 +120,15 @@ func (w *Writer) mentioned(rs []*fbv1.TextRange) [][]byte {
 	return gdpr.MentionedKeys(w.HMACKey, rs)
 }
 
+// coauthorKeys returns the author keys of the co-authors who may be
+// people (none without HMACKey).
+func (w *Writer) coauthorKeys(as []*fbv1.Actor) [][]byte {
+	if len(w.HMACKey) == 0 {
+		return nil
+	}
+	return gdpr.ActorKeys(w.HMACKey, as)
+}
+
 // latest keeps the most recently observed message per key.
 // It also removes NUL characters, which Postgres can't store (stripNUL).
 func latest[T interface {
@@ -181,6 +190,7 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 	pageIDs := make([]int64, len(posts))
 	months := make([]time.Time, len(posts))
 	keys := make([][][]byte, len(posts))
+	coKeys := make([][][]byte, len(posts))
 	var mentioned [][]byte
 	evs := map[int64][]mentions.Event{}
 	var targetIDs []int64
@@ -188,6 +198,8 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 		pageIDs[i], months[i] = p.PageId, p.CreatedAt.AsTime()
 		keys[i] = w.mentioned(p.TextRanges)
 		mentioned = append(mentioned, keys[i]...)
+		coKeys[i] = w.coauthorKeys(p.Coauthors)
+		mentioned = append(mentioned, coKeys[i]...)
 		if w.Mentions != nil {
 			if e := w.recentMentions(mentions.PostEvents(p)); len(e) > 0 {
 				evs[p.PostId] = e
@@ -213,6 +225,7 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 			for i, p := range posts {
 				if !sup.PageSuppressed(p.PageId) {
 					gdpr.ScrubSuppressedMentions(sup, p.TextRanges, keys[i])
+					p.Coauthors = gdpr.KeepUnsuppressed(sup, p.Coauthors, coKeys[i])
 					rows = append(rows, postRow(p))
 					stored = append(stored, p)
 				}
@@ -667,9 +680,9 @@ func (w *Writer) Pages(ctx context.Context, ps []*fbv1.Page) error {
 			err := tx.QueryRow(ctx, `
 				INSERT INTO pages AS t (page_id, vanity, url, name, categories, intro, followers_count, likes_count, verified,
 					profile_pic_url, cover_url, contact, extra, status, content_hash, first_seen_at, last_scraped_at, kind,
-					websites, social_links)
+					websites, social_links, scope)
 				VALUES ($1, NULLIF($2,''), NULLIF($3,''), NULLIF($4,''), $5, NULLIF($6,''), $7, $8, $9, $10, $11, $12, $13, 'active', $14, $15, $15, $16,
-					$17, $18)
+					$17, $18, $19)
 				ON CONFLICT (page_id) DO UPDATE SET
 					vanity = COALESCE(EXCLUDED.vanity, t.vanity), url = COALESCE(EXCLUDED.url, t.url),
 					name = COALESCE(EXCLUDED.name, t.name), categories = EXCLUDED.categories, intro = EXCLUDED.intro,
@@ -678,14 +691,14 @@ func (w *Writer) Pages(ctx context.Context, ps []*fbv1.Page) error {
 					followers_count = EXCLUDED.followers_count, likes_count = EXCLUDED.likes_count,
 					verified = EXCLUDED.verified, profile_pic_url = EXCLUDED.profile_pic_url, cover_url = EXCLUDED.cover_url,
 					contact = EXCLUDED.contact, extra = EXCLUDED.extra, status = 'active',
-					websites = EXCLUDED.websites, social_links = EXCLUDED.social_links,
+					websites = EXCLUDED.websites, social_links = EXCLUDED.social_links, scope = EXCLUDED.scope,
 					content_hash = EXCLUDED.content_hash, last_scraped_at = EXCLUDED.last_scraped_at
 				WHERE t.status <> 'suppressed'
 				RETURNING old.page_id IS NULL OR old.followers_count IS DISTINCT FROM new.followers_count
 					OR old.likes_count IS DISTINCT FROM new.likes_count OR old.name IS DISTINCT FROM new.name`,
 				p.PageId, vanity, p.Url, p.Name, p.Categories, p.Intro, p.FollowersCount, p.LikesCount, p.Verified,
 				pic, cover, jsonOf(p.Contact), extraJSON(p.ExtraJson), hash, seen, pageKind(p.Kind),
-				nilIfNone(p.Websites), socialLinksJSON(p.SocialLinks)).Scan(&changed)
+				nilIfNone(p.Websites), socialLinksJSON(p.SocialLinks), p.Scope).Scan(&changed)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil // an erased page stays erased
 			}

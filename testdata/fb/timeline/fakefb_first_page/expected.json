@@ -85,7 +85,9 @@
           "554aa8d5-bef7-54e4-bdb8-fda9241c97a7",
           "3ceaec38-47d7-5b23-8cf4-f71a1072b528"
         ],
-        "status": "POST_STATUS_VISIBLE"
+        "status": "POST_STATUS_VISIBLE",
+        "author_url": "https://www.facebook.com/brand0",
+        "author_type": "User"
       }
     },
     {
@@ -150,7 +152,9 @@
         "media_ids": [
           "c7dd89fa-b74d-5ccf-b779-a75926d8722a"
         ],
-        "status": "POST_STATUS_VISIBLE"
+        "status": "POST_STATUS_VISIBLE",
+        "author_url": "https://www.facebook.com/brand0",
+        "author_type": "User"
       }
     },
     {
@@ -198,7 +202,9 @@
         "comment_count": "132",
         "share_count": "154",
         "feedback_id": "ZmVlZGJhY2s6MTIwMDAwMTAwMDgyMQ==",
-        "status": "POST_STATUS_VISIBLE"
+        "status": "POST_STATUS_VISIBLE",
+        "author_url": "https://www.facebook.com/brand0",
+        "author_type": "User"
       }
     },
     {
@@ -279,7 +285,9 @@
           "48e79a2f-ae1d-5ce7-a375-6d67410dbe7b",
           "1ac9b79d-6849-5679-a04a-4f6540f392ab"
         ],
-        "status": "POST_STATUS_VISIBLE"
+        "status": "POST_STATUS_VISIBLE",
+        "author_url": "https://www.facebook.com/brand0",
+        "author_type": "User"
       }
     },
     {
@@ -376,7 +384,9 @@
         "media_ids": [
           "bb74bd45-bf38-5cc7-87ea-0049a646a25c"
         ],
-        "status": "POST_STATUS_VISIBLE"
+        "status": "POST_STATUS_VISIBLE",
+        "author_url": "https://www.facebook.com/brand0",
+        "author_type": "User"
       }
     }
   ]

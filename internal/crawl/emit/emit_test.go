@@ -3,6 +3,7 @@ package emit
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
@@ -171,6 +172,39 @@ func TestSharedOwnerScrubbed(t *testing.T) {
 		c.e.scrubSharedOwner(p)
 		if cleared := p.SharedOwnerId == "" && p.SharedOwnerUrl == ""; cleared != c.cleared {
 			t.Errorf("%s: %+v", c.name, p)
+		}
+	}
+}
+
+// Co-authors are named in full (the owner, 20 Dec); an erased person among
+// them is dropped, as are people when pseudonymising. Pages stay.
+func TestCoauthorsScrubbed(t *testing.T) {
+	key := []byte("secret")
+	erased := gdpr.NewSuppression(nil)
+	erased.Add(gdpr.AuthorKey(key, "100009"), 0)
+	coauthors := func() []*fbv1.Actor {
+		return []*fbv1.Actor{{Id: "100002", Name: "Co Page", Type: "Page"}, {Id: "100009", Name: "Erased", Type: "User"},
+			{Id: "100001", Name: "Kept", Type: "User"}}
+	}
+	ids := func(as []*fbv1.Actor) (out []string) {
+		for _, a := range as {
+			out = append(out, a.Id)
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name string
+		e    *Emitter
+		want []string
+	}{
+		{"full", &Emitter{HMACKey: key}, []string{"100002", "100009", "100001"}},
+		{"erased person", &Emitter{HMACKey: key, Suppression: erased}, []string{"100002", "100001"}},
+		{"pseudonymized", &Emitter{HMACKey: key, Pseudonymize: true}, []string{"100002"}},
+	} {
+		p := &fbv1.Post{Coauthors: coauthors()}
+		c.e.scrubCoauthors(p)
+		if got := ids(p.Coauthors); strings.Join(got, ",") != strings.Join(c.want, ",") {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
 }

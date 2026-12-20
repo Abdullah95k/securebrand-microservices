@@ -256,3 +256,66 @@ func TestPostCaptions(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 }
+
+// Real identities (the owner, 20 Dec): a post's author and co-authors go
+// out with their profile link, handle and type; a comment's author and the
+// accounts a text mentions get their handle too.
+func TestIdentitiesInFull(t *testing.T) {
+	p := samplePost()
+	p.AuthorId, p.AuthorName, p.AuthorUrl, p.AuthorType = "100000000000707", "Guest Writer", "https://www.facebook.com/guest.writer", "User"
+	p.Coauthors = []*fbv1.Actor{{Id: "100064000000505", Name: "Co Page", Url: "https://www.facebook.com/copage", Type: "Page"},
+		{Id: "100000000000606", Name: "Example Coauthor", Url: "https://www.facebook.com/profile.php?id=100000000000606", Type: "User"}}
+	cp := Post(p, meta)[0].Msg.(*contentv1.Post)
+	if a := cp.Author; a.GetId() != "fb:account:100000000000707" || a.DisplayName != "Guest Writer" || a.Handle != "guest.writer" ||
+		a.Url != p.AuthorUrl || a.Type != contentv1.AccountType_ACCOUNT_TYPE_UNSPECIFIED {
+		t.Errorf("author: %v", a)
+	}
+	if len(cp.Coauthors) != 2 || cp.Coauthors[0].Handle != "copage" || cp.Coauthors[0].Type != contentv1.AccountType_ACCOUNT_TYPE_PAGE ||
+		cp.Coauthors[1].Handle != "" || cp.Coauthors[1].NativeId != "100000000000606" || cp.Coauthors[1].DisplayName != "Example Coauthor" {
+		t.Errorf("coauthors: %v", cp.Coauthors)
+	}
+	c := &fbv1.Comment{CommentId: 1, PostId: 2, PageId: 3, Text: "hi", Obs: obs(),
+		Author: &fbv1.Author{Id: "100000000000808", Name: "Example Commenter", Url: "https://www.facebook.com/example.commenter",
+			AvatarUrl: "https://scontent.example/p.jpg", Type: "User"}}
+	cc := Comment(c, meta)[0].Msg.(*contentv1.Comment)
+	if a := cc.Author.GetAccount(); cc.Author.Hidden || a.Handle != "example.commenter" || a.DisplayName != "Example Commenter" ||
+		a.PictureUrl == "" || a.NativeId != "100000000000808" {
+		t.Errorf("comment author: %v", cc.Author)
+	}
+}
+
+func TestHandleOf(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://www.facebook.com/Some.Page":                   "Some.Page",
+		"https://m.facebook.com/some.page/":                    "some.page",
+		"https://www.facebook.com/profile.php?id=100000000001": "",
+		"https://www.facebook.com/people/Name/100000000001":    "",
+		"https://www.facebook.com/groups/123":                  "",
+		"https://www.facebook.com/some.page/posts/1":           "",
+		"https://example.com/some.page":                        "",
+		"":                                                     "",
+	} {
+		if got := handleOf(in); got != want {
+			t.Errorf("handleOf(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// An account the mention checker read goes out as not monitored, and a
+// private one as the second list's profile.
+func TestCheckedAccountScopes(t *testing.T) {
+	for scope, want := range map[string]contentv1.CollectionScope{
+		"":                contentv1.CollectionScope_COLLECTION_SCOPE_FULL,
+		ScopeNotMonitored: contentv1.CollectionScope_COLLECTION_SCOPE_NOT_MONITORED,
+		ScopeProfileOnly:  contentv1.CollectionScope_COLLECTION_SCOPE_PROFILE_ONLY,
+	} {
+		p := &fbv1.Page{PageId: 100000000000808, Name: "Example Person", Kind: "profile", Intro: "Baghdad", Scope: scope, Obs: obs(),
+			Status: fbv1.PageStatus_PAGE_STATUS_ACTIVE, FollowersCount: i64(120)}
+		evs := Account(p, meta)
+		a := evs[0].Msg.(*contentv1.Account)
+		if a.Scope != want || a.Type != contentv1.AccountType_ACCOUNT_TYPE_PERSON || a.DisplayName != "Example Person" ||
+			a.GetBio().GetText() != "Baghdad" || (scope == ScopeProfileOnly) != a.GetIsPrivate() || len(evs) != 2 {
+			t.Errorf("scope %q: %v (%d events)", scope, a, len(evs))
+		}
+	}
+}

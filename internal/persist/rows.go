@@ -108,6 +108,7 @@ func postRow(p *fbv1.Post) []any {
 		reactionCount, reactions, complete, p.CommentCount, p.ShareCount, p.ViewCount, nilIfEmpty(p.FeedbackId),
 		p.MediaIds, extraJSON(p.ExtraJson), hash, status, seen, seen,
 		protoListJSON(p.Captions), nilIfEmpty(p.CaptionsState),
+		nilIfEmpty(p.AuthorUrl), nilIfEmpty(p.AuthorType), protoListJSON(p.Coauthors),
 	}
 }
 
@@ -118,6 +119,7 @@ var postCols = []string{
 	"reaction_count", "reactions", "reactions_complete", "comment_count_total", "share_count", "view_count", "feedback_id",
 	"media_ids", "extra", "content_hash", "status", "first_seen_at", "last_seen_at",
 	"captions", "captions_state",
+	"author_url", "author_type", "coauthors",
 }
 
 var commentCols = []string{

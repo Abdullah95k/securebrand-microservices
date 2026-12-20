@@ -115,7 +115,7 @@ func readPages(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, si
 	q := `SELECT page_id, vanity, url, name, categories, intro, followers_count, likes_count, verified,
 		profile_pic_url, cover_url, contact, status, last_scraped_at, ` +
 		s.col("", "pages", "kind", "text") + `, ` + s.col("", "pages", "websites", "text[]") + `, ` +
-		s.col("", "pages", "social_links", "jsonb") + `
+		s.col("", "pages", "social_links", "jsonb") + `, ` + s.col("", "pages", "scope", "text") + `
 		FROM pages WHERE page_id > $1 AND status <> 'suppressed' AND last_scraped_at >= $2
 		ORDER BY page_id LIMIT $3`
 	rows, err := db.Query(ctx, q, after.A, since, n)
@@ -128,17 +128,18 @@ func readPages(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, si
 		var (
 			p                                                  fbv1.Page
 			vanity, url, name, intro, pic, cover, kind, status *string
+			scope                                              *string
 			followers, likes                                   *int64
 			verified                                           *bool
 			contact, social                                    []byte
 			seen                                               time.Time
 		)
 		if err := rows.Scan(&p.PageId, &vanity, &url, &name, &p.Categories, &intro, &followers, &likes, &verified,
-			&pic, &cover, &contact, &status, &seen, &kind, &p.Websites, &social); err != nil {
+			&pic, &cover, &contact, &status, &seen, &kind, &p.Websites, &social, &scope); err != nil {
 			return nil, after, err
 		}
 		p.Obs = obsAt(seen)
-		p.Vanity, p.Url, p.Name, p.Intro, p.Kind = str(vanity), str(url), str(name), str(intro), str(kind)
+		p.Vanity, p.Url, p.Name, p.Intro, p.Kind, p.Scope = str(vanity), str(url), str(name), str(intro), str(kind), str(scope)
 		p.FollowersCount, p.LikesCount, p.Verified = followers, likes, verified
 		if pic != nil {
 			p.ProfilePicture = &fbv1.ImageRef{Url: *pic}
@@ -164,7 +165,8 @@ func readPosts(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, si
 	rows, err := db.Query(ctx, `SELECT post_created_at, post_id, page_id, story_id, permalink, post_type, text, text_ranges,
 		hashtags, links, shared_post_id, shared_post_url, is_pinned, is_paid_partnership, author_id, author_name,
 		reaction_count, reactions, reactions_complete, comment_count_total, share_count, view_count, feedback_id,
-		media_ids, status, last_seen_at, `+s.col("", "posts", "captions", "jsonb")+`, `+s.col("", "posts", "captions_state", "text")+`
+		media_ids, status, last_seen_at, `+s.col("", "posts", "captions", "jsonb")+`, `+s.col("", "posts", "captions_state", "text")+`,
+		`+s.col("", "posts", "author_url", "text")+`, `+s.col("", "posts", "author_type", "text")+`, `+s.col("", "posts", "coauthors", "jsonb")+`
 		FROM posts WHERE (post_created_at, post_id) > ($1, $2) AND last_seen_at >= $3
 		ORDER BY post_created_at, post_id LIMIT $4`, after.T, after.A, since, n)
 	if err != nil {
@@ -179,19 +181,22 @@ func readPosts(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, si
 			story, permalink, typ, text, sharedURL, aID, aName, fid *string
 			status                                                  string
 			ranges, links, byType, captions                         []byte
-			captionsState                                           *string
+			captionsState, aURL, aType                              *string
+			coauthors                                               []byte
 			total                                                   *int64
 			complete                                                *bool
 		)
 		if err := rows.Scan(&created, &p.PostId, &p.PageId, &story, &permalink, &typ, &text, &ranges,
 			&p.Hashtags, &links, &p.SharedPostId, &sharedURL, &p.IsPinned, &p.IsPaidPartnership, &aID, &aName,
 			&total, &byType, &complete, &p.CommentCount, &p.ShareCount, &p.ViewCount, &fid,
-			&p.MediaIds, &status, &seen, &captions, &captionsState); err != nil {
+			&p.MediaIds, &status, &seen, &captions, &captionsState, &aURL, &aType, &coauthors); err != nil {
 			return nil, after, err
 		}
 		p.Obs, p.CreatedAt = obsAt(seen), timestamppb.New(created)
 		p.StoryId, p.Permalink, p.Text, p.SharedPostUrl = str(story), str(permalink), str(text), str(sharedURL)
 		p.AuthorId, p.AuthorName, p.FeedbackId = str(aID), str(aName), str(fid)
+		p.AuthorUrl, p.AuthorType = str(aURL), str(aType)
+		p.Coauthors = protoList(coauthors, func() *fbv1.Actor { return &fbv1.Actor{} })
 		p.Type = fbv1.PostType(enumOf(fbv1.PostType_value, "POST_TYPE_", str(typ)))
 		p.TextRanges = protoList(ranges, func() *fbv1.TextRange { return &fbv1.TextRange{} })
 		p.Links = protoList(links, func() *fbv1.LinkAttachment { return &fbv1.LinkAttachment{} })

@@ -98,11 +98,14 @@ func TestFromPost(t *testing.T) {
 		},
 		FacebookLinks: []string{"https://m.facebook.com/profile.php?id=100000000000303", "https://www.facebook.com/linked.page"},
 		SharedOwnerId: "100064000000404", SharedOwnerType: "Page", SharedPostUrl: "https://www.facebook.com/x/posts/1",
+		Coauthors: []*fbv1.Actor{{Id: "100064000000505", Type: "Page", Url: "https://www.facebook.com/copage"},
+			{Id: "100000000000606", Type: "User"}, {Id: "500", Type: "Page"}},
 	}
 	want := map[string]string{
 		// A User may be a person or a new-style page: unknown.
 		"id:100000000000101": "tag/unknown", "v:tagged.page": "tag/page", "v:ranged.page": "link/unknown",
 		"v:linked.page": "link/unknown", "id:100000000000303": "link/unknown", "id:100064000000404": "share/page",
+		"id:100064000000505": "coauthor/page", "id:100000000000606": "coauthor/unknown",
 	}
 	if got := refs(FromPost(p)); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v\nwant %v", got, want)

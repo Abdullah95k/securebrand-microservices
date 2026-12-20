@@ -56,7 +56,9 @@
         "status": "POST_STATUS_VISIBLE",
         "facebook_links": [
           "https://m.facebook.com/profile.php?id=100000000000303"
-        ]
+        ],
+        "author_url": "https://www.facebook.com/brandy",
+        "author_type": "User"
       }
     },
     {
@@ -81,7 +83,9 @@
         "status": "POST_STATUS_VISIBLE",
         "shared_owner_id": "100064000000404",
         "shared_owner_url": "https://www.facebook.com/otherpage",
-        "shared_owner_type": "Page"
+        "shared_owner_type": "Page",
+        "author_url": "https://www.facebook.com/brandy",
+        "author_type": "User"
       }
     }
   ]

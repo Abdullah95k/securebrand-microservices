@@ -177,6 +177,31 @@ func ScrubSuppressedMentions(s *Suppression, rs []*fbv1.TextRange, keys [][]byte
 	}
 }
 
+// ActorKeys returns the author keys of the actors in as who may be people
+// (nil for a page or an actor without id).
+func ActorKeys(key []byte, as []*fbv1.Actor) [][]byte {
+	out := make([][]byte, len(as))
+	for i, a := range as {
+		if a.Id != "" && PersonEntity(a.Type) {
+			out[i] = AuthorKey(key, a.Id)
+		}
+	}
+	return out
+}
+
+// KeepUnsuppressed drops the actors in as whose key (ActorKeys) is
+// suppressed: an erased co-author.
+func KeepUnsuppressed(s *Suppression, as []*fbv1.Actor, keys [][]byte) []*fbv1.Actor {
+	kept := as[:0]
+	for i, a := range as {
+		if i < len(keys) && s.AuthorSuppressed(keys[i]) {
+			continue
+		}
+		kept = append(kept, a)
+	}
+	return kept
+}
+
 // ScrubMentionsJSON is ScrubMentions for text ranges stored as JSON (proto
 // field names). Anything it cannot read comes back as nil.
 func ScrubMentionsJSON(raw []byte) []byte {
