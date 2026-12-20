@@ -78,6 +78,7 @@ func (e *Emitter) Post(ctx context.Context, b *kafka.Batch, src Source, p *fbv1.
 	}
 	e.scrubMentions(p.TextRanges)
 	e.scrubSharedOwner(p)
+	e.scrubCoauthors(p)
 	e.stamp(src, "post:"+strconv.FormatInt(p.PostId, 10), p, func(o *fbv1.Observation) { p.Obs = o })
 	key := strconv.FormatInt(p.PostId, 10)
 	if err := b.AddProto(ctx, topics.Post, key, p); err != nil {
@@ -133,6 +134,20 @@ func (e *Emitter) scrubSharedOwner(p *fbv1.Post) {
 	if e.Pseudonymize || e.Suppression.AuthorSuppressed(gdpr.AuthorKey(e.HMACKey, p.SharedOwnerId)) {
 		p.SharedOwnerId, p.SharedOwnerUrl = "", ""
 	}
+}
+
+// scrubCoauthors drops co-authors who may be people as a person mention
+// is cleared: all of them when pseudonymising, else the erased ones.
+// Pages stay.
+func (e *Emitter) scrubCoauthors(p *fbv1.Post) {
+	kept := p.Coauthors[:0]
+	for _, a := range p.Coauthors {
+		if gdpr.PersonEntity(a.Type) && (e.Pseudonymize || e.Suppression.AuthorSuppressed(gdpr.AuthorKey(e.HMACKey, a.Id))) {
+			continue
+		}
+		kept = append(kept, a)
+	}
+	p.Coauthors = kept
 }
 
 // Privatize sets the author key, applies pseudonymisation and redacts

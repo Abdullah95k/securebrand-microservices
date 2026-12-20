@@ -392,14 +392,14 @@ type Verdict struct {
 
 // RecordNotPublic records a check that found the account private or
 // unavailable: it is checked again from recheck on. What brought it in
-// (first item, keyword, evidence) is dropped: a private person's record
-// keeps ids, kind, state, dates and counts only.
+// (first item, keyword, evidence) stays (the owner, 20 Dec: real
+// identities, replacing the rule that a private person's record keeps
+// ids, kind, state, dates and counts only).
 func RecordNotPublic(ctx context.Context, db DB, ref string, v Verdict, recheck time.Duration) error {
 	_, err := db.Exec(ctx, `UPDATE checked_accounts SET status = $2, reason = $3,
 			kind = CASE WHEN $4 = 'unknown' THEN kind ELSE $4 END, account_id = coalesce(nullif($5::bigint, 0), account_id),
 			checked_at = now(), recheck_at = now() + make_interval(secs => $6), in_queue = false, queued_at = NULL,
-			retry_at = NULL, requested_at = NULL, failures = 0, last_error = NULL, checks = checks + 1,
-			first_page_id = NULL, first_post_id = NULL, first_comment_id = NULL, keyword = NULL, evidence_url = NULL
+			retry_at = NULL, requested_at = NULL, failures = 0, last_error = NULL, checks = checks + 1
 		WHERE account_ref = $1`, ref, v.Status, v.Reason, v.Kind, v.ID, recheck.Seconds())
 	return err
 }

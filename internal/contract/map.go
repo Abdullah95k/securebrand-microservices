@@ -9,6 +9,7 @@ package contract
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -205,6 +206,34 @@ func refType(t string) contentv1.AccountType {
 	return contentv1.AccountType_ACCOUNT_TYPE_UNSPECIFIED
 }
 
+// handleOf is the vanity a facebook.com profile link names ("" for a
+// numeric profile link, or a link that isn't a profile's).
+func handleOf(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || !strings.HasSuffix(strings.ToLower(u.Hostname()), "facebook.com") {
+		return ""
+	}
+	seg := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(seg) != 1 || seg[0] == "" || strings.Contains(seg[0], ".php") || notHandles[strings.ToLower(seg[0])] {
+		return ""
+	}
+	return seg[0]
+}
+
+// notHandles are first path segments that aren't an account's vanity.
+var notHandles = map[string]bool{"people": true, "pages": true, "groups": true, "watch": true, "events": true,
+	"photo": true, "photos": true, "story": true, "share": true, "reel": true, "hashtag": true, "search": true}
+
+// ref is an account named on an item, with everything fbs read of it.
+func ref(id, name, link, typename, picture string, verified *bool) *contentv1.AccountRef {
+	r := &contentv1.AccountRef{Platform: Platform, DisplayName: name, Url: link, Handle: handleOf(link),
+		PictureUrl: picture, Verified: verified, Type: refType(typename)}
+	if id != "" {
+		r.Id, r.NativeId = AccountID(id), id
+	}
+	return r
+}
+
 // mentionTypes are the text-range entity types that name an account.
 var mentionTypes = map[string]bool{"User": true, "Page": true, "Profile": true}
 
@@ -237,12 +266,11 @@ func text(s string, ranges []*fbv1.TextRange) (*contentv1.Text, []*contentv1.Acc
 			sp.Type = contentv1.SpanType_SPAN_TYPE_MENTION
 			sp.Value = utf16Slice(s, r.Offset, r.Length)
 			if r.EntityId != "" {
-				ref := &contentv1.AccountRef{Id: AccountID(r.EntityId), Platform: Platform, NativeId: r.EntityId,
-					DisplayName: r.Name, Url: r.Url, Type: refType(r.EntityType)}
-				sp.Account = ref
-				if !seen[ref.Id] {
-					seen[ref.Id] = true
-					refs = append(refs, ref)
+				a := ref(r.EntityId, r.Name, r.Url, r.EntityType, "", nil)
+				sp.Account = a
+				if !seen[a.Id] {
+					seen[a.Id] = true
+					refs = append(refs, a)
 				}
 			}
 		case r.EntityType == "Hashtag":
@@ -319,10 +347,7 @@ func Post(p *fbv1.Post, m Meta) []Event {
 			rs.PostId = PostID(*p.SharedPostId)
 		}
 		if p.SharedOwnerId != "" || p.SharedOwnerUrl != "" {
-			rs.Owner = &contentv1.AccountRef{Platform: Platform, Url: p.SharedOwnerUrl, Type: refType(p.SharedOwnerType)}
-			if p.SharedOwnerId != "" {
-				rs.Owner.Id, rs.Owner.NativeId = AccountID(p.SharedOwnerId), p.SharedOwnerId
-			}
+			rs.Owner = ref(p.SharedOwnerId, "", p.SharedOwnerUrl, p.SharedOwnerType, "", nil)
 		}
 		cp.Reshare = rs
 	}
@@ -340,7 +365,10 @@ func Post(p *fbv1.Post, m Meta) []Event {
 		cp.Labels = &contentv1.ContentLabels{PaidPartnership: p.IsPaidPartnership}
 	}
 	if p.AuthorId != "" && p.AuthorId != strconv.FormatInt(p.PageId, 10) {
-		cp.Author = &contentv1.AccountRef{Id: AccountID(p.AuthorId), Platform: Platform, NativeId: p.AuthorId, DisplayName: p.AuthorName}
+		cp.Author = ref(p.AuthorId, p.AuthorName, p.AuthorUrl, p.AuthorType, "", nil)
+	}
+	for _, a := range p.Coauthors {
+		cp.Coauthors = append(cp.Coauthors, ref(a.Id, a.Name, a.Url, a.Type, "", nil))
 	}
 	h := hashOf(cp) // the content, before the counts: a count change is a Metrics event
 	counts := engagement(p.Reactions, p.CommentCount, nil, p.ShareCount, p.ViewCount)
@@ -406,12 +434,7 @@ func Comment(c *fbv1.Comment, m Meta) []Event {
 			cc.Author.Account = &contentv1.AccountRef{Platform: Platform, DisplayName: a.Name}
 		}
 	default:
-		ref := &contentv1.AccountRef{Platform: Platform, DisplayName: a.Name, Url: a.Url, PictureUrl: a.AvatarUrl,
-			Verified: a.Verified, Type: refType(a.Type)}
-		if a.Id != "" {
-			ref.Id, ref.NativeId = AccountID(a.Id), a.Id
-		}
-		cc.Author = &contentv1.Author{Account: ref}
+		cc.Author = &contentv1.Author{Account: ref(a.Id, a.Name, a.Url, a.Type, a.AvatarUrl, a.Verified)}
 	}
 	for i, at := range c.Attachments {
 		if at.MediaId == "" {
@@ -436,6 +459,12 @@ func Comment(c *fbv1.Comment, m Meta) []Event {
 	}
 	return out
 }
+
+// Scopes of a page read (fbv1.Page.scope): empty for a page fbs crawls.
+const (
+	ScopeNotMonitored = "not_monitored"
+	ScopeProfileOnly  = "profile_only"
+)
 
 var pageStatus = map[fbv1.PageStatus]contentv1.Availability{
 	fbv1.PageStatus_PAGE_STATUS_ACTIVE:      contentv1.Availability_AVAILABILITY_VISIBLE,
@@ -468,6 +497,17 @@ func Account(p *fbv1.Page, m Meta) []Event {
 		Verified:    p.Verified,
 		Status:      st,
 		Scope:       contentv1.CollectionScope_COLLECTION_SCOPE_FULL,
+	}
+	// An account the mention checker read (an author, commenter, mention,
+	// tag, co-author or candidate) isn't collected; a private one is the
+	// second list's.
+	switch p.Scope {
+	case ScopeNotMonitored:
+		ca.Scope = contentv1.CollectionScope_COLLECTION_SCOPE_NOT_MONITORED
+	case ScopeProfileOnly:
+		ca.Scope = contentv1.CollectionScope_COLLECTION_SCOPE_PROFILE_ONLY
+		private := true
+		ca.IsPrivate = &private
 	}
 	switch p.Kind {
 	case "page":

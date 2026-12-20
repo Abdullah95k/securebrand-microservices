@@ -84,6 +84,13 @@ message Post {
   // "fetched" (captions holds them), "none" (no caption file, or Facebook
   // refused it: not tried again), or empty (not tried).
   string captions_state = 31;
+  // The author's profile link and __typename (User or Page), beside
+  // author_id and author_name.
+  string author_url = 32;
+  string author_type = 33;
+  // The post's other actors: co-authors and the accounts it was posted
+  // with, in Facebook's order. Cleared like a person mention.
+  repeated Actor coauthors = 34;
 }
 
 // CaptionTrack is one language of a video's captions, as plain text.

@@ -1,6 +1,6 @@
 # fbs status
 
-**Updated:** 7 November 2026, Iraq time. The master session reads this first.
+**Updated:** 20 December 2026, Iraq time. The master session reads this first.
 
 ## Now
 
@@ -37,7 +37,8 @@
 - **Facebook stall, 13 Nov 14:11 to about 16:30Z** (no post list read; reply threads slow until about 21:00Z; checks stopped): `page_load_share` back to 0.2 (walls on page loads rose from 16% to about 40%); a check gives its account back after 15 minutes without a page load (it held its place for hours); `fbs_retries_total` gains a `reason`; `fbs_mention_checks_in_flight`; alert `FbsNoNewPosts`. Merged ([#90](https://github.com/Abdullah95k/securebrand-microservices/pull/90)).
 - **Discovery (D-065, the owner, 13 Nov: "activate Facebook discovery"):** links from the Instagram, TikTok and YouTube collectors through `POST /v1/discovery/candidates`, with keys made inside the cluster and imported by hash (`fbctl apikey import`, the chart's `apiKeys`); the keyword-search feasibility test as a one-off Job (`searchProbe`). Merged ([#91](https://github.com/Abdullah95k/securebrand-microservices/pull/91)).
 - **D-068 (the owner, 14 Nov):** a new page's history runs on the backfill lane (p2), so fresh content is never delayed by it; its first scheduled run reads the last 7 days (`scheduler.first_run_window`). Merged ([#92](https://github.com/Abdullah95k/securebrand-microservices/pull/92)), live since 01:30Z.
-- **D-076 (the owner, 14 Nov): discovered pages are treated like listed ones.** The history backfill of a page added by mentions or discovery uses the same limits as an API-registered page's; a listed page's running backfill no longer holds back its scheduled runs, whose first one reads only fresh posts. In a PR. Keyword search stays off (not built) until a feasibility test is decided.
+- **D-076 (the owner, 14 Nov): discovered pages are treated like listed ones.** The history backfill of a page added by mentions or discovery uses the same limits as an API-registered page's; a listed page's running backfill no longer holds back its scheduled runs, whose first one reads only fresh posts. Merged ([#93](https://github.com/Abdullah95k/securebrand-microservices/pull/93)). Keyword search stays off (not built) until a feasibility test is decided.
+- **Real identities (the owner, 20 Dec, replacing D-060 and CD-103's writer-hidden rule):** fbs already published authors and commenters in full (D-003: no codes on any topic). Now posts also carry their author's link and type and their co-authors (who are checked as mentions), and every profile the mention checker reads and doesn't schedule goes out as an account record (`content.account.v1` with scope `NOT_MONITORED`, or `PROFILE_ONLY` when private). Private accounts keep what brought them in. Erasure also covers co-authors and the profiles a check read. In a PR.
 
 ## Production pin
 

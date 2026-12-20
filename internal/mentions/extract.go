@@ -25,6 +25,7 @@ const (
 	ViaShare     = "share"     // the owner of a shared post
 	ViaAuthor    = "author"    // the comment's author (mentions.include_comment_authors)
 	ViaCandidate = "candidate" // proposed by another tool (POST /v1/discovery/candidates)
+	ViaCoauthor  = "coauthor"  // a post's co-author (another of its actors)
 )
 
 // Target is an account an item mentions.
@@ -112,7 +113,8 @@ func (t *targets) text(s string) {
 }
 
 // FromPost returns the accounts a post mentions: tags, facebook.com links
-// in its text and attachments, and the owner of the post it shares.
+// in its text and attachments, the owner of the post it shares, and its
+// co-authors.
 func FromPost(p *fbv1.Post) []Target {
 	t := targets{own: []int64{p.PageId}}
 	if id, err := strconv.ParseInt(p.AuthorId, 10, 64); err == nil {
@@ -127,6 +129,9 @@ func FromPost(p *fbv1.Post) []Target {
 		t.entity(p.SharedOwnerId, p.SharedOwnerUrl, p.SharedOwnerType, ViaShare)
 	} else if p.SharedPostUrl != "" {
 		t.add(URLRef(p.SharedPostUrl), 0, KindUnknown, ViaShare)
+	}
+	for _, a := range p.Coauthors {
+		t.entity(a.Id, a.Url, a.Type, ViaCoauthor)
 	}
 	return t.out
 }

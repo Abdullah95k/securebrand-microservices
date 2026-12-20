@@ -597,7 +597,7 @@ components:
           description: >-
             Why the last check decided: posts_visible, page (public); no_public_posts, timeline_hidden,
             restricted (private); not_found (unavailable)
-        vias: {type: array, items: {type: string, enum: [tag, link, share, author, candidate]}, description: How it was mentioned}
+        vias: {type: array, items: {type: string, enum: [tag, link, share, author, coauthor, candidate]}, description: How it was mentioned}
         mentions: {type: integer, format: int64, description: Mentions counted (each post or comment once)}
         pages: {type: integer, description: Distinct pages of ours that mention it}
         priority: {type: number, description: 'Check order: ln(1+mentions) + 2 ln(1+pages) + weeks of recency (+ a candidate''s weight)'}

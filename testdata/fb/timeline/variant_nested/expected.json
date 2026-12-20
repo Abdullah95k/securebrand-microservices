@@ -76,7 +76,9 @@
         "media_ids": [
           "b451a380-fa3a-56dd-8056-59d8ba2f37ca"
         ],
-        "status": "POST_STATUS_VISIBLE"
+        "status": "POST_STATUS_VISIBLE",
+        "author_url": "https://www.facebook.com/brandx",
+        "author_type": "User"
       }
     }
   ]

@@ -160,13 +160,25 @@ func TestMentionsCheckAccountsAndAddPublicOnes(t *testing.T) {
 		if a.Status == mentions.StatusPublic && a.AddedAt != nil {
 			added++
 		}
-		if a.Status != mentions.StatusPublic && (a.RecheckAt == nil || a.RecheckAt.Sub(*a.CheckedAt) != 4380*time.Hour || a.FirstPost != nil) {
+		if a.Status != mentions.StatusPublic && (a.RecheckAt == nil || a.RecheckAt.Sub(*a.CheckedAt) != 4380*time.Hour) {
 			t.Fatalf("%s: not-public record: %+v", name, a)
 		}
 	}
 	if added != 2 {
 		t.Fatalf("%d accounts added, want the daily cap of 2", added)
 	}
+	// Real identities (the owner, 20 Dec): the private person keeps what
+	// brought it in, and the profiles the checks read go out as account
+	// records: the private one as the second list's, the public one the
+	// cap held back as not monitored. Added ones get theirs from their
+	// crawl.
+	if a := get(refs["private"]); a.FirstPost == nil {
+		t.Fatalf("private person without its first mention: %+v", a)
+	}
+	waitFor(t, "the profiles the checks read", time.Minute, func() bool {
+		return count(t, s, `SELECT count(*) FROM pages WHERE page_id = $1 AND scope = 'profile_only' AND name = 'Priv Person'`, privPerson.ID) == 1 &&
+			count(t, s, `SELECT count(*) FROM pages WHERE scope = 'not_monitored'`) == 1
+	})
 	// The kinds the accounts' own pages show (a person's has no Page
 	// object; a page's has one).
 	if a := get(refs["person"]); a.Kind != mentions.KindProfile {

@@ -44,6 +44,11 @@ message Page {
   repeated string websites = 18;
   // The page's accounts on other networks it links to.
   repeated SocialLink social_links = 19;
+  // Why fbs read it: empty for a page fbs crawls (on its schedule),
+  // "not_monitored" for an account the mention checker read (an author,
+  // commenter, mention, tag, co-author or candidate), "profile_only" for
+  // one of those whose posts logged-out visitors can't see.
+  string scope = 20;
 }
 
 // SocialLink is a link from a page to its account on another network.
