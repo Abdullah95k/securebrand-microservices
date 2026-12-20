@@ -156,7 +156,12 @@ var (
 	// kind and outcome: published, unchanged (content or counts as last
 	// sent), invalid (refused by the contract's conformance checks, not
 	// sent) or failed (the produce failed; the backfill sends it later).
-	ContractEvents       = counterVec("contract_events_total", "Events for the unified contract's topics, by kind and outcome.", "kind", "outcome")
+	ContractEvents = counterVec("contract_events_total", "Events for the unified contract's topics, by kind and outcome.", "kind", "outcome")
+	// CandidatesIn counts the candidates read from discovery.candidate.v1 by
+	// result: new (taken in), counted (one more sighting of an account in
+	// the list), ignored (erased), invalid (no Facebook account in it),
+	// skipped (for another platform, or fbs's own).
+	CandidatesIn         = counterVec("candidates_in_total", "Candidates read from discovery.candidate.v1, by result.", "result")
 	CommentChanges       = counterVec("comment_changes_total", "Stored comments edited, marked deleted or seen again after a deletion, by kind (edited, deleted, restored).", "kind")
 	DeletionChecks       = counterVec("deletion_checks_total", "Full comment reads of a post checked for deleted comments, by outcome (checked, skipped_partial).", "outcome")
 	PersistBatch         = histVec("persist_batch_seconds", "Persister batch flush duration.", prometheus.ExponentialBuckets(0.005, 2, 12), "entity")

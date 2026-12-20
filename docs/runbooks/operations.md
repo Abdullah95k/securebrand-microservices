@@ -487,6 +487,18 @@ The mentions flow finds every account (page or profile) our posts and comments m
 
 **Intake from other tools (D-065).** The Instagram, TikTok and YouTube collectors send the Facebook links they read in bios and link lists: `POST /v1/discovery/candidates` (`http://<release>-api.<namespace>.svc.cluster.local`, port 80) with `{"ref", "source", "evidence_url", "keyword"}`, a key with only `discovery:write`, each link once (a repeat counts one more mention and raises its priority), at most 200 new links a day each. A numeric id goes as `id:<n>`.
 
+**Candidates on the contract (`contract.candidates`, with `contract.enabled`).** The same intake also reads `discovery.candidate.v1`: the scheduler's consumer group `fbs-candidates` takes every candidate with `target_platform: fb` and outcome pending into the list, with the collector (`found_by`) as its source and how it found the account (`checked_accounts.found_source`). Candidates for other platforms, fbs's own, and decisions are skipped. The leader sends fbs's decision on every account in the list back on the same topic, keyed `fb:<handle or id>`, whenever it changes (`checked_accounts.decided_at`, set by a trigger, against `outcome_sent_at`):
+
+| Status | Outcome | Scope |
+| --- | --- | --- |
+| listed, added by the flow | `ADDED` | full |
+| listed before the flow saw it | `ALREADY_LISTED` | full |
+| public, waiting for the add cap (tests) | `PENDING` | |
+| private | `SECOND_LIST` | profile only |
+| unavailable | `UNAVAILABLE` | |
+
+An account fbs found itself says how: co-author, tag, share, link in content or commenter (the strongest of its vias), else mention. The persister sends the other way: every Instagram, TikTok or YouTube account a page's links or a post's or comment's links name, once per item (`contract_state`). **Watch** `fbs_candidates_in_total` by `result` (new, counted, ignored, invalid, skipped) and `fbs_contract_events_total{kind="candidate"}`. A missing topic shows as `outcome="failed"`: the outcomes wait in `checked_accounts` and go out once it exists.
+
 Keys never pass through chat or a log. The platform generates each key inside the cluster (`fbs_<8 lowercase letters or digits>_<32 to 128 URL-safe characters>`) into a Secret in fbs's namespace (`fbs-apikey-igs`, `fbs-apikey-tks`, `fbs-apikey-yts`, key `key`) and the collector's own; the chart's `apiKeys` entries run `fbctl apikey import --name ... --scopes discovery:write --key-file ...` in a Job, which stores only the key's hash and prints only its prefix and the result (`created`, `updated`, `unchanged`, or `revoked`: a revoked key stays revoked). Revoke one with `fbctl apikey revoke --prefix <8 chars>` and remove its entry.
 
 Elsewhere (compose, a tool of our own) a key can still be created with `apikey create`, which prints it once (replace `TOOL` with the tool's name):

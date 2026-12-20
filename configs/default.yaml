@@ -448,3 +448,9 @@ registry_sync:
 contract:
   enabled: false
   topic_prefix: ""
+  # discovery.candidate.v1, with enabled: the persister sends the Instagram,
+  # TikTok and YouTube accounts pages, posts and comments link to; with
+  # mentions on, the scheduler takes in the candidates other collectors aim
+  # at Facebook (group fbs-candidates) and sends fbs's decision on every
+  # account it checks. Off until the platform has created that topic.
+  candidates: false

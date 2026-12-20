@@ -85,6 +85,13 @@ type Contract struct {
 	// TopicPrefix goes before content.* (tests isolate their topics with
 	// it); empty in production, where the topics are the platform's.
 	TopicPrefix string `koanf:"topic_prefix"`
+	// Candidates adds discovery.candidate.v1, with Enabled: the persister
+	// sends the accounts on Instagram, TikTok and YouTube that pages, posts
+	// and comments link to; with mentions on, the scheduler takes in the
+	// candidates other collectors aim at Facebook and sends fbs's decision
+	// on every account it checks. Off until the platform has created the
+	// topic.
+	Candidates bool `koanf:"candidates"`
 }
 
 type Mentions struct {

@@ -54,15 +54,17 @@ func pageLinks(m gjson.Result, p *fbv1.Page) {
 // "instagram.com/brand").
 var bareDomain = regexp.MustCompile(`^(?i)[a-z0-9-]+(\.[a-z0-9-]+)+(/\S*)?$`)
 
-// addLink adds one link to p's websites or social links, once.
-func addLink(p *fbv1.Page, raw string) {
+// outsideLink is a link to somewhere other than Facebook: written with or
+// without its scheme, Facebook's link shim unwrapped. nil for anything
+// else.
+func outsideLink(raw string) *url.URL {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return
+		return nil
 	}
 	if !strings.Contains(raw, "://") {
 		if !bareDomain.MatchString(raw) {
-			return
+			return nil
 		}
 		raw = "https://" + raw
 	}
@@ -70,6 +72,30 @@ func addLink(p *fbv1.Page, raw string) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || isFacebookHost(u.Hostname()) ||
 		isFacebookApp(u.Hostname()) {
+		return nil
+	}
+	return u
+}
+
+// SocialAccount is the network a link points to, the account it names
+// there ("" for a post, a video or the network's home), and the link as fbs
+// keeps it. network is "" for a website or a link to Facebook.
+func SocialAccount(raw string) (network, handle, norm string) {
+	u := outsideLink(raw)
+	if u == nil {
+		return "", "", ""
+	}
+	network, handle = socialNetwork(u)
+	if network == "" {
+		return "", "", ""
+	}
+	return network, handle, u.String()
+}
+
+// addLink adds one link to p's websites or social links, once.
+func addLink(p *fbv1.Page, raw string) {
+	u := outsideLink(raw)
+	if u == nil {
 		return
 	}
 	norm := u.String()

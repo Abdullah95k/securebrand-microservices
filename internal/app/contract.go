@@ -9,6 +9,7 @@ import (
 
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
 	"github.com/abdullah95k/securebrand-microservices/internal/contract"
+	"github.com/abdullah95k/securebrand-microservices/internal/handoff"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
 )
 
@@ -33,4 +34,20 @@ func ContractPublisher(cfg *config.Config, db *pgxpool.Pool, version string) (*c
 	return &contract.Publisher{DB: db, Producer: p, Production: cfg.Service.Env == "prod",
 		Meta: contract.Meta{Collector: "fbs", CollectorVersion: version,
 			Acquisition: contentv1.Acquisition_ACQUISITION_SCRAPED_LOGGED_OUT}}, nil
+}
+
+// CandidateGroup is the consumer group that reads discovery.candidate.v1.
+const CandidateGroup = "fbs-candidates"
+
+// CandidateConsumer reads discovery.candidate.v1 (the platform's topic, with
+// contract.topic_prefix) from the start, so no candidate sent before fbs
+// first ran is missed.
+func CandidateConsumer(cfg *config.Config, in *handoff.Intake) (*kafka.Consumer, error) {
+	kc, err := KafkaClient(cfg, "-candidates")
+	if err != nil {
+		return nil, err
+	}
+	kc.TopicPrefix = cfg.Contract.TopicPrefix
+	return kafka.NewConsumer(kafka.ConsumerConfig{ClientConfig: kc, Group: CandidateGroup, Topics: []string{contract.TopicCandidate},
+		MaxInflight: 8, MaxInflightPerPartition: 1, CommitInterval: 5 * time.Second, DrainTimeout: 10 * time.Second}, in.Handle)
 }

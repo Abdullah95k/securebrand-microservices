@@ -75,3 +75,27 @@ func TestSocialNetwork(t *testing.T) {
 		}
 	}
 }
+
+// A link in a post or comment names an account elsewhere: shims unwrapped,
+// written with or without its scheme; Facebook's own links and websites
+// name none.
+func TestSocialAccount(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://www.tiktok.com/@fake.brand/video/7300000000000000001":                       "tiktok:fake.brand",
+		"https://l.facebook.com/l.php?u=https%3A%2F%2Fwww.instagram.com%2Ffake_brand%2F&h=x": "instagram:fake_brand",
+		"instagram.com/fake_brand":             "instagram:fake_brand",
+		"https://www.youtube.com/@FakeChannel": "youtube:FakeChannel",
+		"https://www.youtube.com/shorts/abc":   "youtube:",
+		"https://www.facebook.com/fake.page":   ":",
+		"https://news.example.org/story":       ":",
+		"not a link":                           ":",
+	} {
+		network, handle, norm := SocialAccount(raw)
+		if got := network + ":" + handle; got != want {
+			t.Errorf("%s: %s, want %s", raw, got, want)
+		}
+		if network != "" && !strings.HasPrefix(norm, "https://") {
+			t.Errorf("%s: link %q", raw, norm)
+		}
+	}
+}
