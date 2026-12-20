@@ -4,13 +4,11 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
-	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 	"github.com/abdullah95k/securebrand-microservices/internal/mentions"
 )
 
@@ -158,11 +156,6 @@ type candidateReq struct {
 	Keyword     string `json:"keyword,omitempty"`
 }
 
-var sourceRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
-
-// reservedSources are the main list's own sources.
-var reservedSources = map[string]bool{"api": true, "discovery": true, mentions.SourceMention: true}
-
 // createCandidate takes an account another tool found (a page or profile)
 // into the mentions flow: the same checks, caps and lists as the accounts
 // our own data mentions.
@@ -181,8 +174,8 @@ func (s *Server) createCandidate(w http.ResponseWriter, r *http.Request) {
 			"ref is a facebook.com link to a page or profile, a vanity name, or id:<n> (groups, events, posts' share links name no account)")
 		return
 	}
-	req.Source = strings.ToLower(strings.TrimSpace(req.Source))
-	if !sourceRe.MatchString(req.Source) || reservedSources[req.Source] {
+	var ok bool
+	if req.Source, ok = mentions.CleanSource(req.Source); !ok {
 		problem(w, http.StatusBadRequest, "invalid source",
 			"source names the tool: 1-32 of a-z, 0-9, '_', '.', '-' (not api, discovery or mention)")
 		return
@@ -201,13 +194,12 @@ func (s *Server) createCandidate(w http.ResponseWriter, r *http.Request) {
 	}
 	// Erased people and pages are never taken in again; the caller is not
 	// told why.
-	key := []byte(s.Cfg.Privacy.AuthorHMACKey)
-	sup, err := gdpr.Lookup(r.Context(), s.DB, mentions.SuppressionKeys(key, ref, 0), []int64{mentions.RefID(ref)})
+	erased, err := mentions.Erased(r.Context(), s.DB, []byte(s.Cfg.Privacy.AuthorHMACKey), ref)
 	if err != nil {
 		serverError(w, err)
 		return
 	}
-	if mentions.Suppressed(sup, key, ref, 0) {
+	if erased {
 		writeJSON(w, http.StatusAccepted, map[string]any{"account_ref": ref, "created": false, "result": "ignored"})
 		return
 	}

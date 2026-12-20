@@ -52,6 +52,7 @@ func main() {
 			os.Exit(1)
 		}
 		defer pub.Producer.Close()
+		pub.Candidates = cfg.Contract.Candidates
 		c.Contract = pub
 		slog.Info("publishing the unified contract's topics", "contract", contracts.Version)
 	}

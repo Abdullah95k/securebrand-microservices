@@ -11,6 +11,7 @@ import (
 	contracts "github.com/abdullah95k/securebrand-contracts"
 	"github.com/abdullah95k/securebrand-contracts/conformance"
 	contentv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/content/v1"
+	discoveryv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/discovery/v1"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/proto"
@@ -42,6 +43,9 @@ type Publisher struct {
 	Meta     Meta
 	// Production applies the contract's production checks.
 	Production bool
+	// Candidates also publishes the accounts on other platforms a batch
+	// links to (discovery.candidate.v1, contract.candidates).
+	Candidates bool
 	now        func() time.Time
 }
 
@@ -82,6 +86,8 @@ func Check(e Event, production bool) error {
 		return conformance.Comment(m, opt)
 	case *contentv1.Metrics:
 		return conformance.Metrics(m, opt)
+	case *discoveryv1.Candidate:
+		return conformance.Candidate(m, opt)
 	}
 	return fmt.Errorf("contract: no check for %T", e.Msg)
 }
@@ -96,7 +102,7 @@ var quoted = regexp.MustCompile(`"[^"]*"`)
 func refused(e Event, err error) []any {
 	k := kind(e)
 	args := []any{"kind", k, "rule", quoted.ReplaceAllString(err.Error(), `"…"`)}
-	if k != "account" && k != "account_snapshot" {
+	if k != "account" && k != "account_snapshot" && k != "candidate" {
 		args = append(args, "id", e.ID)
 	}
 	return args
@@ -114,6 +120,8 @@ func kind(e Event) string {
 		return "comment"
 	case *contentv1.Metrics:
 		return "metrics"
+	case *discoveryv1.Candidate:
+		return "candidate"
 	}
 	return "other"
 }
@@ -126,11 +134,24 @@ type state struct {
 // Result counts a Publish by outcome.
 type Result struct{ Published, Unchanged, Invalid, Failed int }
 
+func (r *Result) add(o Result) {
+	r.Published += o.Published
+	r.Unchanged += o.Unchanged
+	r.Invalid += o.Invalid
+	r.Failed += o.Failed
+}
+
 // Publish sends a batch. A failed produce is logged and counted, not
 // returned: the persister keeps storing, and contract_state still holds
 // the old hashes, so `fbctl contract backfill` sends what was missed.
 func (p *Publisher) Publish(ctx context.Context, b Batch) Result {
-	return p.PublishEvents(ctx, p.Events(b))
+	res := p.PublishEvents(ctx, p.Events(b))
+	if p.Candidates {
+		// Sent apart: a candidate that can't be delivered never holds back
+		// the content events.
+		res.add(p.PublishEvents(ctx, Candidates(b, p.Meta)))
+	}
+	return res
 }
 
 // PublishEvents sends events that changed since contract_state's record of

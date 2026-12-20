@@ -76,7 +76,7 @@ var captionSources = map[string]contentv1.CaptionSource{
 }
 
 // Topics are the contract topics fbs publishes. The platform creates them.
-var Topics = []string{TopicAccount, TopicAccountSnapshot, TopicPost, TopicComment, TopicMetrics}
+var Topics = []string{TopicAccount, TopicAccountSnapshot, TopicPost, TopicComment, TopicMetrics, TopicCandidate}
 
 func observedAt(o *fbv1.Observation) time.Time {
 	if t := o.GetObservedAt(); t != nil {

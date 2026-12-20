@@ -39,6 +39,11 @@
 - **D-068 (the owner, 14 Nov):** a new page's history runs on the backfill lane (p2), so fresh content is never delayed by it; its first scheduled run reads the last 7 days (`scheduler.first_run_window`). Merged ([#92](https://github.com/Abdullah95k/securebrand-microservices/pull/92)), live since 01:30Z.
 - **D-076 (the owner, 14 Nov): discovered pages are treated like listed ones.** The history backfill of a page added by mentions or discovery uses the same limits as an API-registered page's; a listed page's running backfill no longer holds back its scheduled runs, whose first one reads only fresh posts. Merged ([#93](https://github.com/Abdullah95k/securebrand-microservices/pull/93)). Keyword search stays off (not built) until a feasibility test is decided.
 - **Real identities (the owner, 20 Dec, replacing D-060 and CD-103's writer-hidden rule):** fbs already published authors and commenters in full (D-003: no codes on any topic). Now posts also carry their author's link and type and their co-authors (who are checked as mentions), and every profile the mention checker reads and doesn't schedule goes out as an account record (`content.account.v1` with scope `NOT_MONITORED`, or `PROFILE_ONLY` when private). Private accounts keep what brought them in. Erasure also covers co-authors and the profiles a check read. In a PR.
+- **Cross-platform candidates (discovery.candidate.v1, the owner, 20 Dec: all discovery on):** behind `contract.candidates` (with `contract.enabled`).
+  - **Out:** the persister sends every Instagram, TikTok and YouTube account a page's links, or a post's or comment's links, name (`SOURCE_PROFILE_LINK`, `SOURCE_LINK_IN_CONTENT`), each account once per item.
+  - **In:** the scheduler reads the candidates other collectors aim at Facebook (group `fbs-candidates`) into the mentions flow, as `POST /v1/discovery/candidates` does.
+  - **Outcomes:** fbs's decision on every account it checks goes out as the candidate's outcome (added, already listed, second list, unavailable), for the accounts other collectors proposed and the ones fbs found itself (tags, mentions, co-authors, shares, commenters), with the name and picture fbs read.
+  - Needs the platform to create `discovery.candidate.v1`. In a PR.
 
 ## Production pin
 

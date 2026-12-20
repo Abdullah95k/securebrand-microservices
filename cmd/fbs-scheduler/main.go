@@ -16,6 +16,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/dispatch"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/ratelimit"
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
+	"github.com/abdullah95k/securebrand-microservices/internal/handoff"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/httpserver"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/leader"
@@ -29,6 +30,9 @@ import (
 
 // leaderLease names the scheduler's leader lease (internal/platform/leader).
 const leaderLease = "scheduler"
+
+// version is set at build time (-X main.version).
+var version = "dev"
 
 func main() {
 	fs := flag.NewFlagSet("fbs-scheduler", flag.ExitOnError)
@@ -117,6 +121,26 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 			},
 		)
 	}
+	// Every replica reads the candidates other collectors aim at Facebook
+	// (the group shares them out); the leader sends fbs's decisions.
+	var groupLoops []run.Func
+	if cfg.Mentions.Enabled && cfg.Contract.Enabled && cfg.Contract.Candidates {
+		pub, err := app.ContractPublisher(cfg, db, version)
+		if err != nil {
+			return err
+		}
+		defer pub.Producer.Close()
+		out := &handoff.Outcomes{DB: db, Pub: pub}
+		leaderLoops = append(leaderLoops, func(ctx context.Context) error {
+			return scheduler.EveryIdle(ctx, "candidate-outcomes", 2*time.Second, 30*time.Second, out.Work)
+		})
+		in, err := app.CandidateConsumer(cfg, &handoff.Intake{DB: db, HMACKey: []byte(cfg.Privacy.AuthorHMACKey),
+			Weight: cfg.Mentions.CandidateWeight})
+		if err != nil {
+			return err
+		}
+		groupLoops = append(groupLoops, in.Run)
+	}
 	if cfg.Discovery.Enabled {
 		disc := &scheduler.Discovery{DB: db, Producer: producer, Cfg: cfg.Discovery}
 		leaderLoops = append(leaderLoops, func(ctx context.Context) error {
@@ -129,7 +153,7 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 			return scheduler.Every(ctx, "aimd", cfg.FB.AIMD.Interval, aimd.Tick)
 		})
 	}
-	return run.Group(ctx, ops.Run, func(ctx context.Context) error {
+	return run.Group(ctx, append(groupLoops, ops.Run, func(ctx context.Context) error {
 		return leader.Run(ctx, db, leaderLease, func(ctx context.Context) error {
 			// A former leader clears the leader-only gauges, so a plain sum()
 			// counts the leader's alone; dashboards also join them on
@@ -153,5 +177,5 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 				},
 			)...)
 		})
-	})
+	})...)
 }

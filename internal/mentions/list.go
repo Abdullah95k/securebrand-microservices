@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -42,6 +44,16 @@ func SuppressionKeys(key []byte, ref string, id int64) [][]byte {
 	return keys
 }
 
+// Erased reports whether an account was erased: it is never taken in
+// again.
+func Erased(ctx context.Context, db gdpr.Querier, key []byte, ref string) (bool, error) {
+	sup, err := gdpr.Lookup(ctx, db, SuppressionKeys(key, ref, 0), []int64{RefID(ref)})
+	if err != nil {
+		return false, err
+	}
+	return Suppressed(sup, key, ref, 0), nil
+}
+
 // Candidate is an account another tool proposes (POST
 // /v1/discovery/candidates).
 type Candidate struct {
@@ -51,6 +63,21 @@ type Candidate struct {
 	Keyword     string
 	// Boost is the priority it starts with (mentions.candidate_weight).
 	Boost float64
+	// Found is how the tool found it, as the contract names it
+	// (SOURCE_PROFILE_LINK, ...), when it said (discovery.candidate.v1).
+	Found string
+}
+
+var sourceRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,31}$`)
+
+// reservedSources are the main list's own sources.
+var reservedSources = map[string]bool{"api": true, "discovery": true, SourceMention: true}
+
+// CleanSource is a tool's name as a candidate's source: 1-32 of a-z, 0-9,
+// '_', '.', '-', and not one of the main list's own sources.
+func CleanSource(s string) (string, bool) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	return s, sourceRe.MatchString(s) && !reservedSources[s]
 }
 
 // AddCandidate counts a candidate as one more mention of its account and
@@ -64,10 +91,11 @@ func AddCandidate(ctx context.Context, db DB, c Candidate) (Account, bool, error
 	var a Account
 	row := db.QueryRow(ctx, `
 		INSERT INTO checked_accounts AS a (account_ref, account_id, kind, source, status, in_queue, page_ref, vias, mentions, pages,
-			boost, priority, first_seen_at, last_seen_at, keyword, evidence_url)
+			boost, priority, first_seen_at, last_seen_at, keyword, evidence_url, found_source)
 		SELECT x.account_ref, x.account_id, 'unknown', $3, CASE WHEN l.page_ref IS NULL THEN 'unchecked' ELSE 'listed' END,
 			l.page_ref IS NULL, l.page_ref, '{candidate}', 1, 0, $4, mention_priority(1, 0, now(), $4), now(), now(),
-			CASE WHEN l.page_ref IS NULL THEN nullif($5, '') END, CASE WHEN l.page_ref IS NULL THEN nullif($6, '') END
+			CASE WHEN l.page_ref IS NULL THEN nullif($5, '') END, CASE WHEN l.page_ref IS NULL THEN nullif($6, '') END,
+			nullif($7, '')
 		FROM (SELECT $1::text AS account_ref, nullif($2::bigint, 0) AS account_id) x
 		`+listedJoin("x")+`
 		ON CONFLICT (account_ref) DO UPDATE SET
@@ -76,8 +104,9 @@ func AddCandidate(ctx context.Context, db DB, c Candidate) (Account, bool, error
 			priority = mention_priority(a.mentions + 1, a.pages, now(), GREATEST(a.boost, EXCLUDED.boost)),
 			keyword = CASE WHEN `+mayAdd+` THEN coalesce(a.keyword, EXCLUDED.keyword) ELSE a.keyword END,
 			evidence_url = CASE WHEN `+mayAdd+` THEN coalesce(a.evidence_url, EXCLUDED.evidence_url) ELSE a.evidence_url END,
+			found_source = coalesce(a.found_source, EXCLUDED.found_source),
 			`+rearm+`
-		RETURNING old.account_ref IS NULL, `+AccountColumns, c.Ref, RefID(c.Ref), c.Source, c.Boost, c.Keyword, c.EvidenceURL)
+		RETURNING old.account_ref IS NULL, `+AccountColumns, c.Ref, RefID(c.Ref), c.Source, c.Boost, c.Keyword, c.EvidenceURL, c.Found)
 	err := row.Scan(append([]any{&created}, accountDest(&a)...)...)
 	return a, created, err
 }
