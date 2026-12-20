@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"strconv"
 	"strings"
 	"time"
 
@@ -241,9 +240,11 @@ func (d *Downloader) announce(ctx context.Context, t *taskv1.Task, m *fbv1.Media
 	storedAt, deleteAfter, start time.Time) error {
 	// A profile picture erased since it was stored is not announced (the
 	// erasure deletes the object and the row).
-	if sup, err := d.lookup(ctx, d.DB, m, false); err != nil {
+	sup, err := d.lookup(ctx, d.DB, m, false)
+	if err != nil {
 		return err
-	} else if !d.keep(sup, m) {
+	}
+	if !d.keep(sup, m) {
 		metrics.MediaOutcome.WithLabelValues(kind, "suppressed").Inc()
 		return nil
 	}
@@ -252,13 +253,9 @@ func (d *Downloader) announce(ctx context.Context, t *taskv1.Task, m *fbv1.Media
 		PageId: max(m.PageId, 0), PostId: m.PostId, CommentId: m.CommentId, Object: obj, Width: m.Width, Height: m.Height,
 		DurationMs: m.DurationMs, AltText: m.AltText, DiscoveredAt: m.GetObs().GetObservedAt(), StoredAt: timestamppb.New(storedAt),
 		DeleteAfter: timestamppb.New(deleteAfter), Attempt: 1, OwnerType: m.OwnerType, OwnerId: m.OwnerId,
-	}
-	switch m.Kind {
-	case fbv1.MediaKind_MEDIA_KIND_PROFILE_PIC, fbv1.MediaKind_MEDIA_KIND_COVER:
-		// A page's own pictures (D-061) and a commenter's (D-097).
-		if m.OwnerId != 0 {
-			ready.AccountId = "fb:account:" + strconv.FormatInt(m.OwnerId, 10)
-		}
+		// keep put an erased page's stand-in number in m.PageId; the
+		// replacement goes out instead.
+		AccountId: readyAccount(m.Kind, m.OwnerId, m.PageId, sup),
 	}
 	if t.JobId != "" {
 		ready.JobIds = []string{t.JobId}

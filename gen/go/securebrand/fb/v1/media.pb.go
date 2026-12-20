@@ -518,8 +518,11 @@ type MediaReady struct {
 	// (a commenter's profile picture, D-097).
 	OwnerType string `protobuf:"bytes,20,opt,name=owner_type,json=ownerType,proto3" json:"owner_type,omitempty"`
 	OwnerId   int64  `protobuf:"varint,21,opt,name=owner_id,json=ownerId,proto3" json:"owner_id,omitempty"`
-	// For a profile picture or cover: the account it shows, in the unified
-	// contract's form (fb:account:<id>).
+	// The account, in the unified contract's form (fb:account:<id>): for a
+	// profile picture or cover, the account it shows; for the media of a post
+	// or comment, the post's page account. An erased account's (D-098) is its
+	// replacement ID (fb:account:erased:<random>); its stand-in number is
+	// never sent, and page_id is then 0.
 	AccountId     string `protobuf:"bytes,22,opt,name=account_id,json=accountId,proto3" json:"account_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
