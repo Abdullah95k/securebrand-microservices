@@ -162,13 +162,15 @@ type Event struct {
 	// At is when the item was written (its created time), which is how
 	// recent the mention is.
 	At time.Time
-	// Relevance is the item's Iraq relevance score (relevance.Text): the
-	// accounts Iraqi posts and comments name are checked first.
+	// Relevance is the item's Iraq relevance score (relevance.Text; for a
+	// comment, its post's when higher): the accounts Iraqi posts and
+	// comments name, and who comments on Iraqi posts, are checked first.
 	Relevance float64
 }
 
-// PostEvents returns the mention events of a post.
-func PostEvents(p *fbv1.Post) []Event {
+// PostEvents returns the mention events of a post whose text has the
+// relevance rel (relevance.Text).
+func PostEvents(p *fbv1.Post, rel float64) []Event {
 	at := time.Now().UTC()
 	if p.CreatedAt != nil {
 		at = p.CreatedAt.AsTime()
@@ -177,7 +179,6 @@ func PostEvents(p *fbv1.Post) []Event {
 	if len(ts) == 0 {
 		return nil
 	}
-	rel := relevance.Text(p.Text).Score
 	out := make([]Event, 0, len(ts))
 	for _, x := range ts {
 		out = append(out, Event{Target: x, PageID: p.PageId, PostID: p.PostId, At: at, Relevance: rel})

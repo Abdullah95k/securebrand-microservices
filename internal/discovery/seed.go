@@ -20,20 +20,26 @@ type SeedKeyword struct {
 // seedFile is configs/discovery/*.yaml: groups of terms by language,
 // `off` ones loaded disabled.
 type seedFile struct {
-	Groups []struct {
-		Name  string              `yaml:"name"`
-		Terms map[string][]string `yaml:"terms"`
-		Off   map[string][]string `yaml:"off"`
-	} `yaml:"groups"`
+	Groups []seedGroup `yaml:"groups"`
 }
 
-// ParseSeed reads a seed file. A spelling that folds to one already listed
-// in the same language (Normalize) is kept once, enabled if any listing of
-// it is.
-func ParseSeed(b []byte) ([]SeedKeyword, error) {
-	var f seedFile
-	if err := yaml.Unmarshal(b, &f); err != nil {
-		return nil, fmt.Errorf("discovery: seed: %w", err)
+type seedGroup struct {
+	Name  string              `yaml:"name"`
+	Terms map[string][]string `yaml:"terms"`
+	Off   map[string][]string `yaml:"off"`
+}
+
+// ParseSeed reads seed files, in order. A spelling that folds to one
+// already listed in the same language (Normalize) is kept once, in its
+// first group, enabled if any listing of it is.
+func ParseSeed(files ...[]byte) ([]SeedKeyword, error) {
+	var groups []seedGroup
+	for _, b := range files {
+		var f seedFile
+		if err := yaml.Unmarshal(b, &f); err != nil {
+			return nil, fmt.Errorf("discovery: seed: %w", err)
+		}
+		groups = append(groups, f.Groups...)
 	}
 	var out []SeedKeyword
 	seen := map[[2]string]int{}
@@ -54,7 +60,7 @@ func ParseSeed(b []byte) ([]SeedKeyword, error) {
 		out = append(out, SeedKeyword{Term: term, Language: lang, Group: group, Enabled: enabled})
 		return nil
 	}
-	for _, g := range f.Groups {
+	for _, g := range groups {
 		if g.Name == "" {
 			return nil, fmt.Errorf("discovery: seed group without a name")
 		}
@@ -79,11 +85,17 @@ func ParseSeed(b []byte) ([]SeedKeyword, error) {
 	return out, nil
 }
 
-// IraqSeed is the embedded Iraq seed (configs/discovery/iraq.yaml).
+// IraqSeed is the embedded Iraq seed (configs/discovery/iraq.yaml) and its
+// plain variants list (variants.yaml): more spellings of the same places,
+// until analysis provides keyword expansions.
 func IraqSeed() ([]SeedKeyword, error) {
-	b, err := configs.FS.ReadFile("discovery/iraq.yaml")
-	if err != nil {
-		return nil, err
+	var files [][]byte
+	for _, f := range []string{"discovery/iraq.yaml", "discovery/variants.yaml"} {
+		b, err := configs.FS.ReadFile(f)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, b)
 	}
-	return ParseSeed(b)
+	return ParseSeed(files...)
 }

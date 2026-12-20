@@ -1,0 +1,72 @@
+# Keyword variants: more spellings of the Iraq seed's keywords
+# (configs/discovery/iraq.yaml), in the same format. This is the plain list
+# the owner asked for until analysis provides keyword expansions. Edit it
+# freely: `fbctl discovery keywords seed` loads it with the seed (only what
+# is new; a keyword someone turned off stays off), and the Iraq filter
+# (internal/relevance) matches it.
+#
+# Each spelling is a keyword of its own in the shared list, with its own
+# contracts.KeywordID (group:language:folded spelling).
+#
+# What is NOT listed here, because fbs derives it from every keyword:
+#   - case, accents, Arabic letter forms, hyphens and underscores (the
+#     fold: #ام_قصر is ام قصر, Al-Qaim is Al Qaim);
+#   - hashtags (#Basra matches Basra);
+#   - a multi-word keyword written as one word, as hashtags do (#UmmQasr,
+#     #SadrCity, #مدينةالصدر), matched under the keyword's own ID.
+#
+# Languages go by script, as in the seed: `en` holds every Latin-script
+# spelling that isn't Kurmanji, so also Arabic typed in Latin letters and
+# digits (Arabizi: 3 for ع) and the spellings of other languages that posts
+# about Iraq use (French, Spanish, Portuguese, Turkish, German).
+# Spellings that are also common words or names go under `off`.
+groups:
+  - name: iraq
+    terms:
+      en: [3iraq, 3raq, el3raq, al3iraq, 3iraqi, Iraque, Irakisch]
+
+  - name: kurdistan_region
+    terms:
+      en: [Iraqi Kurdistan]
+      kmr: [Başûrê Kurdistanê]
+    off:
+      en: [KRI, Bashur]
+      kmr: [Başûr]   # "the south": also used of other places
+
+  - name: baghdad
+    terms:
+      en: [Bagdad, Bağdat]
+
+  - name: basra
+    terms:
+      en: [Bassora, Bassorah, Basora, Al Basra]
+
+  - name: nineveh
+    terms:
+      en: [Mossoul, Musul, Mawsil, Al-Mawsil]
+    off:
+      en: [Ninive]
+
+  - name: erbil
+    off:
+      en: [Arbela]
+
+  - name: kirkuk
+    terms:
+      en: [Kerkouk]
+
+  - name: najaf
+    terms:
+      en: [An-Najaf, Al-Najaf]
+
+  - name: anbar
+    terms:
+      en: [Falloujah, Fallouja]
+
+  - name: babil
+    off:
+      en: [Babylone, Babilonia]
+
+  - name: dhi_qar
+    terms:
+      en: [Nassiriya, Nassiriyah]

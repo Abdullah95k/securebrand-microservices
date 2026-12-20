@@ -105,8 +105,11 @@ func New(seed []discovery.SeedKeyword) *Matcher {
 			continue
 		}
 		f := discovery.Normalize(k.Term)
-		m.terms = append(m.terms, term{group: k.Group, id: contracts.KeywordID(k.Group, k.Language, k.Term), folded: f,
-			latin: isLatin(f)})
+		id := contracts.KeywordID(k.Group, k.Language, k.Term)
+		m.terms = append(m.terms, term{group: k.Group, id: id, folded: f, latin: isLatin(f)})
+		if j := discovery.Joined(f); j != "" { // #UmmQasr, under Umm Qasr's ID
+			m.terms = append(m.terms, term{group: k.Group, id: id, folded: j, latin: isLatin(j)})
+		}
 	}
 	return m
 }
