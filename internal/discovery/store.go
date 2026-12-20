@@ -30,6 +30,15 @@ type Keyword struct {
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
 	LastSearchedAt *time.Time `json:"last_searched_at,omitempty"`
+	// Source is where the keyword comes from: manual (the API, an import,
+	// the embedded seed), list (the shared keyword list), variant or
+	// discovered (analysis).
+	Source string `json:"source"`
+	// Held is a keyword a person turned off: it stays off whatever its
+	// source says, until a person turns it on.
+	Held bool `json:"held"`
+	// RemovedAt is when the keyword left its source (it was turned off).
+	RemovedAt *time.Time `json:"removed_at,omitempty"`
 }
 
 // ErrInvalid is a keyword the store refuses; ErrDuplicate one whose
@@ -40,11 +49,12 @@ var (
 	ErrNotFound  = errors.New("discovery: no such keyword")
 )
 
-const keywordColumns = `id, term, normalized, language, grp, enabled, created_at, updated_at, last_searched_at`
+const keywordColumns = `id, term, normalized, language, grp, enabled, created_at, updated_at, last_searched_at, source, held, removed_at`
 
 func scanKeyword(row pgx.Row) (Keyword, error) {
 	var k Keyword
-	err := row.Scan(&k.ID, &k.Term, &k.Normalized, &k.Language, &k.Group, &k.Enabled, &k.CreatedAt, &k.UpdatedAt, &k.LastSearchedAt)
+	err := row.Scan(&k.ID, &k.Term, &k.Normalized, &k.Language, &k.Group, &k.Enabled, &k.CreatedAt, &k.UpdatedAt, &k.LastSearchedAt,
+		&k.Source, &k.Held, &k.RemovedAt)
 	return k, err
 }
 
@@ -128,7 +138,8 @@ type KeywordUpdate struct {
 	Enabled *bool
 }
 
-// UpdateKeyword applies u to keyword id.
+// UpdateKeyword applies u to keyword id. Turning a keyword off holds it
+// (its source no longer turns it on); turning it on releases it.
 func UpdateKeyword(ctx context.Context, db DB, id int64, u KeywordUpdate) (Keyword, error) {
 	var term, norm *string
 	if u.Term != nil {
@@ -152,7 +163,8 @@ func UpdateKeyword(ctx context.Context, db DB, id int64, u KeywordUpdate) (Keywo
 		group = &g
 	}
 	k, err := scanKeyword(db.QueryRow(ctx, `UPDATE discovery_keywords SET term = COALESCE($2, term), normalized = COALESCE($3, normalized),
-		grp = COALESCE($4, grp), enabled = COALESCE($5, enabled), updated_at = now() WHERE id = $1 RETURNING `+keywordColumns,
+		grp = COALESCE($4, grp), enabled = COALESCE($5, enabled), held = COALESCE(NOT $5, held), updated_at = now()
+		WHERE id = $1 RETURNING `+keywordColumns,
 		id, term, norm, group, u.Enabled))
 	var pe *pgconn.PgError
 	switch {

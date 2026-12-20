@@ -15,6 +15,9 @@ type SeedKeyword struct {
 	Language string
 	Group    string
 	Enabled  bool
+	// KeywordID is the keyword's contracts.KeywordID when a source gave
+	// one (the keyword table's keyword_id); "" = made from the fields.
+	KeywordID string
 }
 
 // seedFile is configs/discovery/*.yaml: groups of terms by language,

@@ -143,6 +143,11 @@ PLATFORM_CREDENTIALS = {
 PROXIES_YAML = "fb:\n  proxy:\n    tiers: [{name: isp, kind: direct}]\n"
 
 
+# A stand-in for the Secret keyword-list (synthetic terms).
+KEYWORDS_TSV = "# term, language, group\nsmoke keyword\ten\nsmoke brand\ten\tsmoke_group\n"
+LIST_KEYWORDS = 2
+
+
 def write_secret(work, name, files):
     d = os.path.join(work, "secret-" + name)
     os.makedirs(d)
@@ -242,6 +247,8 @@ def main():
             secret_dirs[name] = write_secret(work, name, PLATFORM_CREDENTIALS)
         elif name == "proxies":
             secret_dirs[name] = write_secret(work, name, {"proxies.yaml": PROXIES_YAML})
+        elif name == "keyword-list":
+            secret_dirs[name] = write_secret(work, name, {"keywords.tsv": KEYWORDS_TSV})
         else:
             raise SystemExit(f"the values use Secret {name}, which this script can't stand in for")
     # The platform adds the Secret proxies (the owner's PROXIES_FBS) only once
@@ -361,6 +368,17 @@ def main():
             extra = topics(TOPIC_PREFIX) - made
             if extra:
                 failures.append(f"fbs created topics the platform didn't: {sorted(extra)}")
+        if "keyword-list" in secret_dirs:
+            # The scheduler syncs the shared keyword list into the keyword table.
+            listed = "0"
+            for _ in range(30):
+                listed = psql("SELECT count(*) FROM discovery_keywords WHERE source = 'list' AND enabled")
+                if listed == str(LIST_KEYWORDS):
+                    break
+                time.sleep(2)
+            print(f"keywords from the shared list: {listed}")
+            if listed != str(LIST_KEYWORDS):
+                failures.append(f"keyword list: {listed} keywords synced, want {LIST_KEYWORDS}")
         api_port = host_port("fbs-api", 8080)
         status, body = http(f"http://127.0.0.1:{api_port}/v1/pages", key)
         if status != 200:

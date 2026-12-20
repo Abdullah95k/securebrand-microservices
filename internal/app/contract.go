@@ -1,6 +1,8 @@
 package app
 
 import (
+	"context"
+	"strings"
 	"time"
 
 	contentv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/content/v1"
@@ -50,4 +52,29 @@ func CandidateConsumer(cfg *config.Config, in *handoff.Intake) (*kafka.Consumer,
 	kc.TopicPrefix = cfg.Contract.TopicPrefix
 	return kafka.NewConsumer(kafka.ConsumerConfig{ClientConfig: kc, Group: CandidateGroup, Topics: []string{contract.TopicCandidate},
 		MaxInflight: 8, MaxInflightPerPartition: 1, CommitInterval: 5 * time.Second, DrainTimeout: 10 * time.Second}, in.Handle)
+}
+
+// Consumer groups that read analysis's keyword topics.
+const (
+	KeywordVariantsGroup    = "fbs-keyword-variants"
+	DiscoveredKeywordsGroup = "fbs-discovered-keywords"
+)
+
+// Analysis's keyword topics (registry/topics.yaml).
+const (
+	TopicKeywordVariants    = "analysis.keyword_variants.v1"
+	TopicDiscoveredKeywords = "analysis.discovered_keywords.v1"
+)
+
+// KeywordConsumer reads one of analysis's keyword topics (the platform's,
+// with contract.topic_prefix) from the start: both are compacted, so
+// reading from the start gives every keyword's latest record.
+func KeywordConsumer(cfg *config.Config, group, topic string, handle func(context.Context, *kgo.Record) error) (*kafka.Consumer, error) {
+	kc, err := KafkaClient(cfg, "-"+strings.TrimPrefix(group, "fbs-"))
+	if err != nil {
+		return nil, err
+	}
+	kc.TopicPrefix = cfg.Contract.TopicPrefix
+	return kafka.NewConsumer(kafka.ConsumerConfig{ClientConfig: kc, Group: group, Topics: []string{topic},
+		MaxInflight: 4, MaxInflightPerPartition: 1, CommitInterval: 5 * time.Second, DrainTimeout: 10 * time.Second}, handle)
 }

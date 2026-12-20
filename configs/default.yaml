@@ -388,6 +388,12 @@ discovery:
   include_profiles: true # people's public profiles as well as pages
   concurrency: 2         # searches a crawler runs at once
   mentions_days: 0       # mentions kept; 0 = for good (D-004)
+  # The shared keyword list (Secret keyword-list, keywords.tsv: term,
+  # language and an optional group per line). The scheduler syncs it into
+  # the keyword table: new terms are added, removed ones turned off (never
+  # deleted). "" = not read. Terms are never logged.
+  keyword_list_file: ""
+  keyword_list_interval: 5m
 
 # Mentions (docs/runbooks/operations.md, "Mentions"). The persister records
 # every account a new post or comment mentions: pages and people tagged in
@@ -457,3 +463,11 @@ contract:
   # at Facebook (group fbs-candidates) and sends fbs's decision on every
   # account it checks. Off until the platform has created that topic.
   candidates: false
+  # analysis.keyword_variants.v1, with enabled: analysis's variants of each
+  # listed keyword become search keywords (ambiguous ones off), and those of
+  # the Iraq list's places feed the Iraq filter (group fbs-keyword-variants).
+  keyword_variants: false
+  # analysis.discovered_keywords.v1, with enabled: keywords analysis finds
+  # next to tracked brands (group fbs-discovered-keywords). Off until the
+  # platform confirms the topic.
+  discovered_keywords: false

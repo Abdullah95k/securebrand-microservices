@@ -24,6 +24,13 @@ secretFiles.components, or every one when the list is empty. Takes
 {{- if and $sf.existingSecret (or (empty $sf.components) (has .name $sf.components)) -}}true{{- end -}}
 {{- end -}}
 
+{{/* "true" when the pod named .name mounts the shared keyword list
+(keywordList.components). */}}
+{{- define "fbs.keywordListOn" -}}
+{{- $kl := .root.Values.keywordList -}}
+{{- if and $kl.existingSecret (has .name $kl.components) -}}true{{- end -}}
+{{- end -}}
+
 {{- define "fbs.configFiles" -}}
 {{- if include "fbs.secretFilesOn" . -}}
 /etc/fbs/config.yaml,/etc/fbs-secret/{{ .root.Values.secretFiles.key }}
@@ -40,6 +47,10 @@ secretFiles.components, or every one when the list is empty. Takes
 {{- if .root.Values.platformCredentials.existingSecret }}
 - name: FBS_PLATFORM__CREDENTIALS_DIR
   value: {{ .root.Values.platformCredentials.mountPath | quote }}
+{{- end }}
+{{- if include "fbs.keywordListOn" . }}
+- name: FBS_DISCOVERY__KEYWORD_LIST_FILE
+  value: {{ printf "%s/%s" .root.Values.keywordList.mountPath .root.Values.keywordList.key | quote }}
 {{- end }}
 {{- end -}}
 
@@ -69,6 +80,11 @@ envFrom:
 {{- if $root.Values.platformCredentials.existingSecret }}
 - name: platform-credentials
   mountPath: {{ $root.Values.platformCredentials.mountPath }}
+  readOnly: true
+{{- end }}
+{{- if include "fbs.keywordListOn" . }}
+- name: keyword-list
+  mountPath: {{ $root.Values.keywordList.mountPath }}
   readOnly: true
 {{- end }}
 - name: tmp
@@ -102,6 +118,13 @@ envFrom:
 - name: platform-credentials
   secret:
     secretName: {{ $root.Values.platformCredentials.existingSecret }}
+{{- end }}
+{{- if include "fbs.keywordListOn" . }}
+- name: keyword-list
+  secret:
+    secretName: {{ $root.Values.keywordList.existingSecret }}
+    # The scheduler starts without it and reads the list once it exists.
+    optional: true
 {{- end }}
 - name: tmp
   emptyDir: {}

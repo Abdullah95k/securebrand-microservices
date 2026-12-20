@@ -77,6 +77,19 @@ tlsFiles:
 platformCredentials:
   existingSecret: ""
   mountPath: /etc/platform-credentials
+# The shared keyword list: an existing Secret whose key holds keywords.tsv
+# (term, language and an optional group per line, read with
+# contracts.ParseKeywordLine). Mounted at mountPath in the listed pods,
+# optional (they start without it), and read through
+# config.discovery.keyword_list_file: the scheduler syncs it into the
+# keyword table every config.discovery.keyword_list_interval. The list is
+# never kept in a repository, and its terms are never logged. Empty: not
+# used.
+keywordList:
+  existingSecret: ""
+  key: keywords.tsv
+  mountPath: /etc/fbs-keywords
+  components: [scheduler]
 
 podSecurityContext:
   runAsNonRoot: true

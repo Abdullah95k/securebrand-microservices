@@ -9,10 +9,12 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/abdullah95k/securebrand-microservices/internal/app"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
+	"github.com/abdullah95k/securebrand-microservices/internal/discovery"
 	"github.com/abdullah95k/securebrand-microservices/internal/dispatch"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/ratelimit"
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
@@ -140,6 +142,33 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 			return err
 		}
 		groupLoops = append(groupLoops, in.Run)
+	}
+	// Keyword sources: the shared list (the leader syncs the file) and
+	// analysis's variants and discovered keywords (every replica reads; the
+	// group shares the partitions out).
+	if cfg.Discovery.KeywordListFile != "" {
+		ls := &discovery.ListSync{DB: db, Path: cfg.Discovery.KeywordListFile}
+		leaderLoops = append(leaderLoops, func(ctx context.Context) error {
+			return scheduler.Every(ctx, "keyword-list", cfg.Discovery.KeywordListInterval, ls.Tick)
+		})
+	}
+	ai := &discovery.AnalysisIntake{DB: db, Production: cfg.Service.Env == "prod"}
+	for _, kt := range []struct {
+		on           bool
+		group, topic string
+		handle       func(context.Context, *kgo.Record) error
+	}{
+		{cfg.Contract.KeywordVariants, app.KeywordVariantsGroup, app.TopicKeywordVariants, ai.Variants},
+		{cfg.Contract.DiscoveredKeywords, app.DiscoveredKeywordsGroup, app.TopicDiscoveredKeywords, ai.Discovered},
+	} {
+		if !cfg.Contract.Enabled || !kt.on {
+			continue
+		}
+		c, err := app.KeywordConsumer(cfg, kt.group, kt.topic, kt.handle)
+		if err != nil {
+			return err
+		}
+		groupLoops = append(groupLoops, c.Run)
 	}
 	if cfg.Discovery.Enabled {
 		disc := &scheduler.Discovery{DB: db, Producer: producer, Cfg: cfg.Discovery}

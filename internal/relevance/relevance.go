@@ -13,15 +13,20 @@
 //	dialect-iq  Iraqi Arabic words (ماكو, شلونك, هسه, ...)
 //
 // Place and region matches carry the keyword IDs of the shared keyword
-// list (contracts.KeywordID, from configs/discovery/iraq.yaml).
+// list (contracts.KeywordID, from configs/discovery/iraq.yaml), and of the
+// variants analysis adds to those groups (Refresh).
 package relevance
 
 import (
+	"context"
+	"log/slog"
 	"net/url"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unicode"
 
 	contracts "github.com/abdullah95k/securebrand-contracts"
@@ -97,31 +102,105 @@ type term struct {
 type Matcher struct{ terms []term }
 
 // New builds a matcher from the keyword list's enabled spellings (the
-// disabled ones are common words: they would match unrelated text).
+// disabled ones are common words: they would match unrelated text). A
+// keyword listed twice (the seed, and the keyword table) counts once.
 func New(seed []discovery.SeedKeyword) *Matcher {
 	m := &Matcher{}
+	seen := map[[3]string]bool{}
+	add := func(group, id, folded string) {
+		if seen[[3]string{group, id, folded}] {
+			return
+		}
+		seen[[3]string{group, id, folded}] = true
+		m.terms = append(m.terms, term{group: group, id: id, folded: folded, latin: isLatin(folded)})
+	}
 	for _, k := range seed {
 		if !k.Enabled {
 			continue
 		}
 		f := discovery.Normalize(k.Term)
-		id := contracts.KeywordID(k.Group, k.Language, k.Term)
-		m.terms = append(m.terms, term{group: k.Group, id: id, folded: f, latin: isLatin(f)})
+		if f == "" {
+			continue
+		}
+		id := k.KeywordID
+		if id == "" {
+			id = contracts.KeywordID(k.Group, k.Language, k.Term)
+		}
+		add(k.Group, id, f)
 		if j := discovery.Joined(f); j != "" { // #UmmQasr, under Umm Qasr's ID
-			m.terms = append(m.terms, term{group: k.Group, id: id, folded: j, latin: isLatin(j)})
+			add(k.Group, id, j)
 		}
 	}
 	return m
 }
 
-// Default is the matcher of the embedded Iraq list.
-var Default = sync.OnceValue(func() *Matcher {
-	seed, err := discovery.IraqSeed()
+// seed is the embedded Iraq list.
+var seed = sync.OnceValue(func() []discovery.SeedKeyword {
+	s, err := discovery.IraqSeed()
 	if err != nil {
 		panic("relevance: the embedded keyword list: " + err.Error()) // tests read the same file
 	}
-	return New(seed)
+	return s
 })
+
+var current atomic.Pointer[Matcher]
+
+// Default is the matcher in use: the embedded Iraq list, plus what the
+// last Refresh added.
+func Default() *Matcher {
+	if m := current.Load(); m != nil {
+		return m
+	}
+	current.CompareAndSwap(nil, New(seed()))
+	return current.Load()
+}
+
+// Refresh rebuilds Default from the embedded list plus the enabled
+// keywords the keyword table holds in its groups (analysis's variants and
+// new keywords, the shared list), and returns how many it added. A
+// keyword stored under the contract's form of a group's name
+// (contracts.KeywordGroup: salah-al-din) counts in that group
+// (salah_al_din), so its rule stays place-salah_al_din.
+func Refresh(ctx context.Context, db discovery.DB) (int, error) {
+	base := seed()
+	names := map[string]string{}
+	for _, k := range base {
+		names[k.Group] = k.Group
+		names[contracts.KeywordGroup(k.Group)] = k.Group
+	}
+	groups := make([]string, 0, len(names))
+	for g := range names {
+		groups = append(groups, g)
+	}
+	sort.Strings(groups)
+	extra, err := discovery.EnabledInGroups(ctx, db, groups)
+	if err != nil {
+		return 0, err
+	}
+	all := append(base[:len(base):len(base)], extra...)
+	for i := len(base); i < len(all); i++ {
+		all[i].Group = names[all[i].Group]
+	}
+	current.Store(New(all))
+	return len(extra), nil
+}
+
+// Keep refreshes Default now and every interval until ctx ends. A failed
+// refresh keeps the matcher in use.
+func Keep(ctx context.Context, db discovery.DB, interval time.Duration) error {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		if _, err := Refresh(ctx, db); err != nil && ctx.Err() == nil {
+			slog.Warn("relevance: refresh", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+		}
+	}
+}
 
 // Check scores an input.
 func (m *Matcher) Check(in Input) Result {
