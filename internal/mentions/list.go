@@ -101,7 +101,7 @@ func AddCandidate(ctx context.Context, db DB, c Candidate) (Account, bool, error
 		ON CONFLICT (account_ref) DO UPDATE SET
 			vias = ARRAY(SELECT DISTINCT v FROM unnest(a.vias || EXCLUDED.vias) AS v ORDER BY v),
 			mentions = a.mentions + 1, last_seen_at = now(), boost = GREATEST(a.boost, EXCLUDED.boost),
-			priority = mention_priority(a.mentions + 1, a.pages, now(), GREATEST(a.boost, EXCLUDED.boost)),
+			priority = mention_priority(a.mentions + 1, a.pages, now(), GREATEST(a.boost, EXCLUDED.boost) + `+RelevanceWeight+` * a.relevance),
 			keyword = CASE WHEN `+mayAdd+` THEN coalesce(a.keyword, EXCLUDED.keyword) ELSE a.keyword END,
 			evidence_url = CASE WHEN `+mayAdd+` THEN coalesce(a.evidence_url, EXCLUDED.evidence_url) ELSE a.evidence_url END,
 			found_source = coalesce(a.found_source, EXCLUDED.found_source),

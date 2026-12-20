@@ -233,6 +233,24 @@ func TestPagesMapToContract(t *testing.T) {
 	}
 }
 
+// The Iraq filter: a page with an Iraqi number and place carries its
+// relevance on the account; a page with neither carries none. Synthetic
+// numbers only.
+func TestAccountRelevance(t *testing.T) {
+	p := &fbv1.Page{Obs: obs(), PageId: 100064000000001, Vanity: "examplepage", Name: "Example Page Basra",
+		Contact: map[string]string{"phone": "+964 770 000 0000"}, Status: fbv1.PageStatus_PAGE_STATUS_ACTIVE, Kind: "page"}
+	evs := Account(p, meta)
+	check(t, evs)
+	r := evs[0].Msg.(*contentv1.Account).Relevance
+	if !r.GetRelevant() || r.GetScore() < 3 || len(r.MatchedRules) < 2 || len(r.MatchedKeywordIds) == 0 {
+		t.Fatalf("relevance %v", r)
+	}
+	p.Name, p.Contact = "Example Page", nil
+	if r := Account(p, meta)[0].Msg.(*contentv1.Account).Relevance; r != nil {
+		t.Fatalf("nothing matched, yet %v", r)
+	}
+}
+
 // A refusal logs the rule, never the values it quotes nor an account's ID.
 func TestRefusedLogsNoValues(t *testing.T) {
 	err := fmt.Errorf(`author.account.id "fb:account:100000000000001" differs from "x"`)

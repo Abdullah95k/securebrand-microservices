@@ -5,6 +5,7 @@ import (
 	"time"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/relevance"
 )
 
 // Kinds of account: page, profile (a person) or unknown. A mention says
@@ -161,6 +162,9 @@ type Event struct {
 	// At is when the item was written (its created time), which is how
 	// recent the mention is.
 	At time.Time
+	// Relevance is the item's Iraq relevance score (relevance.Text): the
+	// accounts Iraqi posts and comments name are checked first.
+	Relevance float64
 }
 
 // PostEvents returns the mention events of a post.
@@ -170,9 +174,13 @@ func PostEvents(p *fbv1.Post) []Event {
 		at = p.CreatedAt.AsTime()
 	}
 	ts := FromPost(p)
+	if len(ts) == 0 {
+		return nil
+	}
+	rel := relevance.Text(p.Text).Score
 	out := make([]Event, 0, len(ts))
 	for _, x := range ts {
-		out = append(out, Event{Target: x, PageID: p.PageId, PostID: p.PostId, At: at})
+		out = append(out, Event{Target: x, PageID: p.PageId, PostID: p.PostId, At: at, Relevance: rel})
 	}
 	return out
 }
@@ -190,9 +198,10 @@ func CommentEvents(c *fbv1.Comment, o Options) []Event {
 	case c.Obs != nil && c.Obs.ObservedAt != nil:
 		at = c.Obs.ObservedAt.AsTime()
 	}
+	rel := relevance.Text(c.Text).Score
 	out := make([]Event, 0, len(ts))
 	for _, x := range ts {
-		out = append(out, Event{Target: x, PageID: c.PageId, PostID: c.PostId, CommentID: c.CommentId, At: at})
+		out = append(out, Event{Target: x, PageID: c.PageId, PostID: c.PostId, CommentID: c.CommentId, At: at, Relevance: rel})
 	}
 	return out
 }

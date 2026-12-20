@@ -20,6 +20,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 	"github.com/abdullah95k/securebrand-microservices/internal/mentions"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
+	"github.com/abdullah95k/securebrand-microservices/internal/relevance"
 	"github.com/abdullah95k/securebrand-microservices/internal/store"
 )
 
@@ -677,12 +678,13 @@ func (w *Writer) Pages(ctx context.Context, ps []*fbv1.Page) error {
 				}
 			}
 			var changed bool
+			rel := relevance.Page(p)
 			err := tx.QueryRow(ctx, `
 				INSERT INTO pages AS t (page_id, vanity, url, name, categories, intro, followers_count, likes_count, verified,
 					profile_pic_url, cover_url, contact, extra, status, content_hash, first_seen_at, last_scraped_at, kind,
-					websites, social_links, scope)
+					websites, social_links, scope, relevance_score, relevance_rules)
 				VALUES ($1, NULLIF($2,''), NULLIF($3,''), NULLIF($4,''), $5, NULLIF($6,''), $7, $8, $9, $10, $11, $12, $13, 'active', $14, $15, $15, $16,
-					$17, $18, $19)
+					$17, $18, $19, $20, $21)
 				ON CONFLICT (page_id) DO UPDATE SET
 					vanity = COALESCE(EXCLUDED.vanity, t.vanity), url = COALESCE(EXCLUDED.url, t.url),
 					name = COALESCE(EXCLUDED.name, t.name), categories = EXCLUDED.categories, intro = EXCLUDED.intro,
@@ -692,13 +694,14 @@ func (w *Writer) Pages(ctx context.Context, ps []*fbv1.Page) error {
 					verified = EXCLUDED.verified, profile_pic_url = EXCLUDED.profile_pic_url, cover_url = EXCLUDED.cover_url,
 					contact = EXCLUDED.contact, extra = EXCLUDED.extra, status = 'active',
 					websites = EXCLUDED.websites, social_links = EXCLUDED.social_links, scope = EXCLUDED.scope,
+					relevance_score = EXCLUDED.relevance_score, relevance_rules = EXCLUDED.relevance_rules,
 					content_hash = EXCLUDED.content_hash, last_scraped_at = EXCLUDED.last_scraped_at
 				WHERE t.status <> 'suppressed'
 				RETURNING old.page_id IS NULL OR old.followers_count IS DISTINCT FROM new.followers_count
 					OR old.likes_count IS DISTINCT FROM new.likes_count OR old.name IS DISTINCT FROM new.name`,
 				p.PageId, vanity, p.Url, p.Name, p.Categories, p.Intro, p.FollowersCount, p.LikesCount, p.Verified,
 				pic, cover, jsonOf(p.Contact), extraJSON(p.ExtraJson), hash, seen, pageKind(p.Kind),
-				nilIfNone(p.Websites), socialLinksJSON(p.SocialLinks), p.Scope).Scan(&changed)
+				nilIfNone(p.Websites), socialLinksJSON(p.SocialLinks), p.Scope, rel.Score, rel.Rules).Scan(&changed)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil // an erased page stays erased
 			}

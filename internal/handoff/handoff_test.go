@@ -131,8 +131,8 @@ func TestOutcomes(t *testing.T) {
 		_, _ = kadm.NewClient(prod.Client()).DeleteTopics(cctx, prefix+contract.TopicCandidate)
 	}()
 	if _, err := db.Exec(ctx, `
-		INSERT INTO pages (page_id, name, kind, verified, profile_pic_url, scope)
-		VALUES (100000000000901, 'Priv Person', 'profile', false, 'https://example.org/p.jpg', 'profile_only');
+		INSERT INTO pages (page_id, name, kind, verified, profile_pic_url, scope, relevance_score, relevance_rules)
+		VALUES (100000000000901, 'Priv Person', 'profile', false, 'https://example.org/p.jpg', 'profile_only', 5, '{phone-964,place-basra}');
 		INSERT INTO checked_accounts (account_ref, account_id, kind, source, status, reason, vias, mentions, pages,
 			first_seen_at, last_seen_at, in_queue, checked_at, first_post_id, first_comment_id)
 		VALUES ('v:priv.person', 100000000000901, 'profile', 'mention', 'private', 'no_public_posts', '{author}', 3, 2,
@@ -206,6 +206,9 @@ func TestOutcomes(t *testing.T) {
 		priv.Account.DisplayName != "Priv Person" || priv.Account.NativeId != "100000000000901" || priv.Account.PictureUrl == "" ||
 		priv.Evidence[0].ContentId != "fb:comment:500001" || priv.Evidence[0].Sightings != 3 || priv.OutcomeReason != "no_public_posts" {
 		t.Errorf("private: %v", priv)
+	}
+	if r := priv.Relevance; !r.GetRelevant() || r.GetScore() != 5 || len(r.MatchedRules) != 2 || gone.Relevance != nil {
+		t.Errorf("relevance: %v, %v", r, gone.Relevance)
 	}
 	if again.Outcome != discoveryv1.Outcome_OUTCOME_UNAVAILABLE || again.EventId == priv.EventId {
 		t.Errorf("recheck: %v", again)

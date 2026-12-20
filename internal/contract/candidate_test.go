@@ -30,7 +30,7 @@ func TestCandidatesFromLinks(t *testing.T) {
 	post.Text += " watch instagram.com/Fake_Brand and https://www.tiktok.com/@fake.tok/video/7300000000000000001 or https://youtu.be/abc"
 	post.Links = append(post.Links, &fbv1.LinkAttachment{Url: "https://l.facebook.com/l.php?u=https%3A%2F%2Fwww.instagram.com%2Ffake_brand%2F&h=x"})
 	comment := sampleComment(0)
-	comment.Text = "see https://www.youtube.com/@FakeChannel"
+	comment.Text = "from Basra, see https://www.youtube.com/@FakeChannel"
 	redacted := sampleComment(0)
 	redacted.CommentId, redacted.Redacted, redacted.Text = 500009, true, "https://www.instagram.com/fake_other"
 
@@ -69,6 +69,14 @@ func TestCandidatesFromLinks(t *testing.T) {
 	if c := got["ig:fake_brand|fb:post:900001"]; c.Account.Handle == "" || c.Evidence[0].Url != post.Permalink ||
 		c.Evidence[0].ContentTime.GetAt().AsTime() != seen.Add(-time.Hour) {
 		t.Errorf("post evidence: %v", c)
+	}
+	// Relevance comes from the item the account was seen in: the comment
+	// names an Iraqi city, the page shows nothing Iraqi.
+	if r := got["yt:fakechannel|fb:comment:500001"].Relevance; len(r.GetMatchedRules()) != 1 || r.MatchedRules[0] != "place-basra" {
+		t.Errorf("comment relevance: %v", r)
+	}
+	if r := got["ig:fake_brand|fb:account:100064000000001"].Relevance; r != nil {
+		t.Errorf("page relevance: %v", r)
 	}
 	// The same sighting read again has the same ID, event ID and hash.
 	again := Candidates(Batch{Pages: []*fbv1.Page{page}}, meta)

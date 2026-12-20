@@ -97,6 +97,12 @@ type due struct {
 	lastJob  *uuid.UUID
 }
 
+// plannerOrder takes due pages best first (the account score, 0 to 1),
+// lateness counted in intervals: a page late by a whole interval goes
+// before any page on time, so a low score waits at most about one interval
+// behind the best. Nothing is dropped.
+const plannerOrder = `score + extract(epoch FROM now() - next_run_at) / interval_seconds DESC`
+
 func (p *Planner) Tick(ctx context.Context) error {
 	jitter := p.Cfg.Scheduler.Jitter
 	stretch, stretchTiers := 1.0, []string{}
@@ -109,12 +115,13 @@ func (p *Planner) Tick(ctx context.Context) error {
 		WITH d AS (
 			SELECT page_ref FROM page_schedule
 			WHERE enabled AND next_run_at <= now() AND (paused_until IS NULL OR paused_until < now())
-			ORDER BY next_run_at LIMIT $1 FOR UPDATE SKIP LOCKED
+			ORDER BY `+plannerOrder+`
+			LIMIT $1 FOR UPDATE SKIP LOCKED
 		)
 		UPDATE page_schedule s SET
 			next_run_at = now() + make_interval(secs => s.interval_seconds
 				* least(power(2, s.consecutive_failures), 2592000.0 / s.interval_seconds)
-				* CASE WHEN s.tier = ANY($3::text[]) THEN $4::float8 ELSE 1.0 END
+				* CASE WHEN s.tier = ANY($3::text[]) OR s.score_tier = ANY($3::text[]) THEN $4::float8 ELSE 1.0 END
 				* (1 + (random() * 2 - 1) * $2)),
 			last_run_at = now()
 		FROM d WHERE s.page_ref = d.page_ref
@@ -247,7 +254,37 @@ func (p *Planner) TierGauges(ctx context.Context) error {
 		metrics.PageTier.WithLabelValues(tier).Set(g.pages)
 		metrics.ScheduleLag.WithLabelValues(tier).Set(g.lag)
 	}
-	return nil
+	return p.scoreGauges(ctx)
+}
+
+// scoreGauges publishes the pages and lag per account-score tier.
+func (p *Planner) scoreGauges(ctx context.Context) error {
+	rows, err := p.DB.Query(ctx, `SELECT score_tier, count(*),
+			coalesce(extract(epoch FROM now() - min(next_run_at) FILTER (WHERE next_run_at <= now())), 0)
+		FROM page_schedule WHERE enabled GROUP BY score_tier`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := map[string]bool{}
+	for rows.Next() {
+		var tier string
+		var n int64
+		var lag float64
+		if err := rows.Scan(&tier, &n, &lag); err != nil {
+			return err
+		}
+		seen[tier] = true
+		metrics.PageScoreTier.WithLabelValues(tier).Set(float64(n))
+		metrics.ScoreScheduleLag.WithLabelValues(tier).Set(math.Max(lag, 0))
+	}
+	for _, t := range ScoreTiers {
+		if !seen[t] {
+			metrics.PageScoreTier.WithLabelValues(t).Set(0)
+			metrics.ScoreScheduleLag.WithLabelValues(t).Set(0)
+		}
+	}
+	return rows.Err()
 }
 
 // applyOptions overlays stored per-page options (API CrawlOptions JSON).
