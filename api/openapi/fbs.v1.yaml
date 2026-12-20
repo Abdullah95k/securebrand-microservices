@@ -343,7 +343,7 @@ paths:
         again; after `mentions.max_failures` in a row it is parked (still unchecked, `in_queue` false)
         until mentioned after `recheck_at`. Accounts that may be people (any `kind` but `page`) show their `account_ref`,
         `account_id`, `page_ref`, `first_comment_id` and `evidence_url` only with `pii:read`. The list
-        keeps no names, text or pictures; erasure requests remove a person's or a page's rows, and
+        keeps no names, text or pictures; erasure requests remove an account's rows, and
         `mentions.retention_days` removes accounts nobody mentioned or checked for that long.
       parameters:
         - {in: query, name: status, schema: {type: string, enum: [unchecked, listed, public, private, unavailable]}}
@@ -454,12 +454,15 @@ paths:
         "503": {$ref: '#/components/responses/Problem'}
   /erasure-requests:
     post:
-      summary: GDPR erasure of an author or a page (admin)
+      summary: Erasure of an account's personal data (admin)
       description: >-
-        An author erasure also removes the person from the checked-accounts list (by id, and by every
-        vanity name the list or the profile link knew them by, which are suppressed so links to them are
-        never checked again), and erases as a page any profile of theirs the mentions flow added. A page
-        erasure removes the page from the list, with its mentions of others.
+        D-098: the account's personal data goes (its profile and its history, profile pictures and
+        banners, its rows in the mentions and discovery flows, its schedule); its posts, comments,
+        replies, media and metrics stay under a replacement ID. An author is a person who commented or
+        was mentioned (by id, or a profile link we have stored); a page is an account like any other.
+        Vanity names it was known by are suppressed so links to them are never checked again. Nothing
+        is carried out while privacy.erasure_mode is record; the platform's requests come on
+        lifecycle.erasure.v1.
       requestBody:
         required: true
         content:

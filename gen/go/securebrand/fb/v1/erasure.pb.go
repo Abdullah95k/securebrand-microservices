@@ -71,8 +71,11 @@ func (SubjectType) EnumDescriptor() ([]byte, []int) {
 	return file_securebrand_fb_v1_erasure_proto_rawDescGZIP(), []int{0}
 }
 
-// ErasureEvent is published on fb.erasure.v1. Every downstream consumer that
-// stores scraped data must delete the subject's data when it receives one.
+// ErasureEvent is published on fb.erasure.v1 once an erasure is done. Since
+// D-098 (20 Dec 2026) the subject is always an account, by author key
+// (SUBJECT_TYPE_AUTHOR): its personal data is deleted and its content kept
+// under a replacement ID. The platform's own requests (lifecycle.erasure.v1)
+// carry that ID; consumers act on those, and only record this.
 type ErasureEvent struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	EventId       string                 `protobuf:"bytes,1,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`

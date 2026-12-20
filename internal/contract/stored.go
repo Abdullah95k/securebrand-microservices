@@ -162,13 +162,24 @@ func readPages(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, si
 }
 
 func readPosts(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, since time.Time, n int) ([]*fbv1.Post, cursor, error) {
+	return queryPosts(ctx, db, s, after, `WHERE (post_created_at, post_id) > ($1, $2) AND last_seen_at >= $3
+		ORDER BY post_created_at, post_id LIMIT $4`, after.T, after.A, since, n)
+}
+
+// postsByKey reads the given posts (by post_created_at and post_id).
+func postsByKey(ctx context.Context, db *pgxpool.Pool, s schema, created []time.Time, ids []int64) ([]*fbv1.Post, error) {
+	out, _, err := queryPosts(ctx, db, s, cursor{}, `WHERE (post_created_at, post_id) IN
+		(SELECT * FROM unnest($1::timestamptz[], $2::bigint[]))`, created, ids)
+	return out, err
+}
+
+func queryPosts(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, where string, args ...any) ([]*fbv1.Post, cursor, error) {
 	rows, err := db.Query(ctx, `SELECT post_created_at, post_id, page_id, story_id, permalink, post_type, text, text_ranges,
 		hashtags, links, shared_post_id, shared_post_url, is_pinned, is_paid_partnership, author_id, author_name,
 		reaction_count, reactions, reactions_complete, comment_count_total, share_count, view_count, feedback_id,
 		media_ids, status, last_seen_at, `+s.col("", "posts", "captions", "jsonb")+`, `+s.col("", "posts", "captions_state", "text")+`,
 		`+s.col("", "posts", "author_url", "text")+`, `+s.col("", "posts", "author_type", "text")+`, `+s.col("", "posts", "coauthors", "jsonb")+`
-		FROM posts WHERE (post_created_at, post_id) > ($1, $2) AND last_seen_at >= $3
-		ORDER BY post_created_at, post_id LIMIT $4`, after.T, after.A, since, n)
+		FROM posts `+where, args...)
 	if err != nil {
 		return nil, after, err
 	}
@@ -214,14 +225,25 @@ func readPosts(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, si
 }
 
 func readComments(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, since time.Time, n int) ([]*fbv1.Comment, cursor, error) {
+	return queryComments(ctx, db, s, after, `WHERE (c.post_created_at, c.post_id, c.comment_id) > ($1, $2, $3) AND c.last_seen_at >= $4
+		ORDER BY c.post_created_at, c.post_id, c.comment_id LIMIT $5`, after.T, after.A, after.B, since, n)
+}
+
+// commentsByKey reads the given comments (by post_created_at, post_id and
+// comment_id).
+func commentsByKey(ctx context.Context, db *pgxpool.Pool, s schema, created []time.Time, posts, ids []int64) ([]*fbv1.Comment, error) {
+	out, _, err := queryComments(ctx, db, s, cursor{}, `WHERE (c.post_created_at, c.post_id, c.comment_id) IN
+		(SELECT * FROM unnest($1::timestamptz[], $2::bigint[], $3::bigint[]))`, created, posts, ids)
+	return out, err
+}
+
+func queryComments(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, where string, args ...any) ([]*fbv1.Comment, cursor, error) {
 	rows, err := db.Query(ctx, `SELECT c.post_created_at, c.post_id, c.comment_id, c.page_id, c.graph_id,
 		c.parent_comment_id, c.root_comment_id, c.depth, c.author_key, c.author_id, c.text, c.text_ranges, c.attachments,
 		c.created_at, c.edited, c.is_op, c.reaction_count, c.reactions, c.reply_count, c.feedback_id, c.url, c.redacted,
 		c.status, c.last_seen_at, `+s.col("c", "comments", "deleted_at", "timestamptz")+`,
 		a.name, a.profile_url, a.avatar_url, a.author_type, a.verified
-		FROM comments c LEFT JOIN comment_authors a ON a.author_key = c.author_key
-		WHERE (c.post_created_at, c.post_id, c.comment_id) > ($1, $2, $3) AND c.last_seen_at >= $4
-		ORDER BY c.post_created_at, c.post_id, c.comment_id LIMIT $5`, after.T, after.A, after.B, since, n)
+		FROM comments c LEFT JOIN comment_authors a ON a.author_key = c.author_key `+where, args...)
 	if err != nil {
 		return nil, after, err
 	}

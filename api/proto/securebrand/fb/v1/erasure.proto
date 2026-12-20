@@ -12,8 +12,11 @@ enum SubjectType {
   SUBJECT_TYPE_PAGE = 2;
 }
 
-// ErasureEvent is published on fb.erasure.v1. Every downstream consumer that
-// stores scraped data must delete the subject's data when it receives one.
+// ErasureEvent is published on fb.erasure.v1 once an erasure is done. Since
+// D-098 (20 Dec 2026) the subject is always an account, by author key
+// (SUBJECT_TYPE_AUTHOR): its personal data is deleted and its content kept
+// under a replacement ID. The platform's own requests (lifecycle.erasure.v1)
+// carry that ID; consumers act on those, and only record this.
 message ErasureEvent {
   string event_id = 1;
   string request_id = 2;

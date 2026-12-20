@@ -112,22 +112,11 @@ func countMentions(n map[string]int) {
 	}
 }
 
-// mentioned returns the author keys of the people rs mention (none
-// without HMACKey).
-func (w *Writer) mentioned(rs []*fbv1.TextRange) [][]byte {
-	if len(w.HMACKey) == 0 {
-		return nil
-	}
-	return gdpr.MentionedKeys(w.HMACKey, rs)
-}
-
-// coauthorKeys returns the author keys of the co-authors who may be
-// people (none without HMACKey).
-func (w *Writer) coauthorKeys(as []*fbv1.Actor) [][]byte {
-	if len(w.HMACKey) == 0 {
-		return nil
-	}
-	return gdpr.ActorKeys(w.HMACKey, as)
+// erased applies D-098 with what Guard looked up (sup; nil to list the
+// keys to look up), page ids included: an erased account's posts, their
+// comments and media are stored under its stand-in number.
+func (w *Writer) erased(sup *gdpr.Suppression) gdpr.Erased {
+	return gdpr.Erased{S: sup, Key: w.HMACKey, Pages: true}
 }
 
 // latest keeps the most recently observed message per key.
@@ -190,8 +179,7 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 	start := time.Now()
 	pageIDs := make([]int64, len(posts))
 	months := make([]time.Time, len(posts))
-	keys := make([][][]byte, len(posts))
-	coKeys := make([][][]byte, len(posts))
+	er := w.erased(nil)
 	var mentioned [][]byte
 	evs := map[int64][]mentions.Event{}
 	var targetIDs []int64
@@ -199,10 +187,7 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 	for i, p := range posts {
 		pageIDs[i], months[i] = p.PageId, p.CreatedAt.AsTime()
 		rels[i] = relevance.Text(p.Text).Score
-		keys[i] = w.mentioned(p.TextRanges)
-		mentioned = append(mentioned, keys[i]...)
-		coKeys[i] = w.coauthorKeys(p.Coauthors)
-		mentioned = append(mentioned, coKeys[i]...)
+		mentioned = append(mentioned, er.PostKeys(p)...)
 		if w.Mentions != nil {
 			if e := w.recentMentions(mentions.PostEvents(p, rels[i])); len(e) > 0 {
 				evs[p.PostId] = e
@@ -218,8 +203,8 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 	err := w.withPartitions(ctx, "posts", months, func() error {
 		written, found, stored = 0, nil, nil
 		return pgx.BeginFunc(ctx, w.DB, func(tx pgx.Tx) error {
-			// Posts of an erased page still in flight are dropped, and
-			// erased authors' mentions cleared.
+			// Posts of a page erased before D-098 still in flight are
+			// dropped; erased accounts give way to their replacement IDs.
 			sup, err := gdpr.Guard(ctx, tx, mentioned, lookup)
 			if err != nil {
 				return err
@@ -229,8 +214,7 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 			var relScores []float32
 			for i, p := range posts {
 				if !sup.PageSuppressed(p.PageId) {
-					gdpr.ScrubSuppressedMentions(sup, p.TextRanges, keys[i])
-					p.Coauthors = gdpr.KeepUnsuppressed(sup, p.Coauthors, coKeys[i])
+					w.erased(sup).Post(p)
 					rows = append(rows, postRow(p))
 					stored = append(stored, p)
 					relIDs, relScores = append(relIDs, p.PostId), append(relScores, float32(rels[i]))
@@ -426,13 +410,10 @@ func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
 	keys := make([][]byte, 0, len(cs))
 	pageIDs := make([]int64, 0, len(cs))
 	var months []time.Time
-	mentionKeys := make(map[*fbv1.Comment][][]byte, len(cs))
 	evs := map[int64][]mentions.Event{}
 	lookup := []int64{}
 	for _, c := range cs {
-		keys = append(keys, c.GetAuthor().GetAuthorKey())
-		mentionKeys[c] = w.mentioned(c.TextRanges)
-		keys = append(keys, mentionKeys[c]...)
+		keys = append(keys, w.erased(nil).CommentKeys(c)...)
 		pageIDs = append(pageIDs, c.PageId)
 		if c.PostCreatedAt != nil {
 			months = append(months, c.PostCreatedAt.AsTime())
@@ -451,9 +432,10 @@ func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
 	err := w.withPartitions(ctx, "comments", months, func() error {
 		written, edited, restored, found, stored = 0, 0, 0, nil, nil
 		return pgx.BeginFunc(ctx, w.DB, func(tx pgx.Tx) error {
-			// Comments of an erased page still in flight are dropped, an
-			// erased author's are stored redacted, without an author row,
-			// and erased authors' mentions are cleared.
+			// Comments of a page erased before D-098 still in flight are
+			// dropped; erased accounts give way to their replacement IDs
+			// (D-098: the comment and its text stay), and an erased author
+			// gets no author row.
 			sup, err := gdpr.Guard(ctx, tx, keys, append(lookup, pageIDs...))
 			if err != nil {
 				return err
@@ -465,17 +447,14 @@ func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
 				if c.PostCreatedAt == nil || sup.PageSuppressed(c.PageId) {
 					continue
 				}
-				if !c.Redacted && sup.AuthorSuppressed(c.GetAuthor().GetAuthorKey()) {
-					gdpr.Redact(c)
-				}
-				gdpr.ScrubSuppressedMentions(sup, c.TextRanges, mentionKeys[c])
+				w.erased(sup).Comment(c)
 				stored = append(stored, c)
 				if c.Status == fbv1.CommentStatus_COMMENT_STATUS_DELETED {
 					dels = append(dels, c)
 					continue
 				}
 				rows = append(rows, commentRow(c))
-				if a := c.Author; a != nil && len(a.AuthorKey) > 0 && !c.Redacted {
+				if a := c.Author; a != nil && len(a.AuthorKey) > 0 && !c.Redacted && !sup.AuthorSuppressed(a.AuthorKey) {
 					seen := observed(c.Obs)
 					authors[string(a.AuthorKey)] = []any{a.AuthorKey, nilIfEmpty(a.Id), nilIfEmpty(a.Name), nilIfEmpty(a.Url),
 						nilIfEmpty(a.AvatarUrl), nilIfEmpty(a.Type), a.Verified, seen, seen}
@@ -683,8 +662,10 @@ func (w *Writer) Pages(ctx context.Context, ps []*fbv1.Page) error {
 		var stored bool
 		err := pgx.BeginFunc(ctx, w.DB, func(tx pgx.Tx) error {
 			stored = false
-			// An erased page stays erased, with or without a row yet.
-			if sup, err := gdpr.Guard(ctx, tx, nil, []int64{p.PageId}); err != nil || sup.PageSuppressed(p.PageId) {
+			// An erased page stays erased, with or without a row yet, and an
+			// erased account's profile is never stored again (D-098).
+			sup, err := gdpr.Guard(ctx, tx, [][]byte{gdpr.AccountKey(w.HMACKey, p.PageId)}, []int64{p.PageId})
+			if err != nil || sup.PageSuppressed(p.PageId) || !w.erased(sup).Page(p.PageId) {
 				return err
 			}
 			if p.Status == fbv1.PageStatus_PAGE_STATUS_UNAVAILABLE {
@@ -729,7 +710,7 @@ func (w *Writer) Pages(ctx context.Context, ps []*fbv1.Page) error {
 			}
 			var changed bool
 			rel := relevance.Page(p)
-			err := tx.QueryRow(ctx, `
+			err = tx.QueryRow(ctx, `
 				INSERT INTO pages AS t (page_id, vanity, url, name, categories, intro, followers_count, likes_count, verified,
 					profile_pic_url, cover_url, contact, extra, status, content_hash, first_seen_at, last_scraped_at, kind,
 					websites, social_links, scope, relevance_score, relevance_rules)
@@ -806,12 +787,15 @@ func (w *Writer) Media(ctx context.Context, ms []*fbv1.Media) error {
 	}
 	start := time.Now()
 	pageIDs := make([]int64, len(ms))
-	keys := make([][]byte, len(ms))
+	var keys [][]byte
 	for i, m := range ms {
-		pageIDs[i], keys[i] = m.PageId, m.AuthorKey
+		pageIDs[i] = m.PageId
+		keys = append(keys, w.erased(nil).MediaKeys(m)...)
 	}
 	err := pgx.BeginFunc(ctx, w.DB, func(tx pgx.Tx) error {
-		// Media of an erased page or author still in flight are dropped.
+		// Media of a page erased before D-098 still in flight are dropped,
+		// as are an erased account's profile pictures and banners; its
+		// content's media is kept (D-098).
 		sup, err := gdpr.Guard(ctx, tx, keys, pageIDs)
 		if err != nil {
 			return err
@@ -824,7 +808,7 @@ func (w *Writer) Media(ctx context.Context, ms []*fbv1.Media) error {
 				metrics.PersistRows.WithLabelValues("media", "rejected").Inc()
 				continue
 			}
-			if !sup.PageSuppressed(m.PageId) && !sup.AuthorSuppressed(m.AuthorKey) {
+			if !sup.PageSuppressed(m.PageId) && w.erased(sup).Media(m) {
 				rows = append(rows, mediaRow(m))
 			}
 		}

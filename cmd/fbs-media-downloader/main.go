@@ -55,7 +55,7 @@ func runDownloader(ctx context.Context, cfg *config.Config) error {
 	defer producer.Close()
 	d := &media.Downloader{DB: db, S3: s3, Bucket: cfg.S3.MediaBucket, Producer: producer, HTTP: media.NewHTTPClient(),
 		TTL: cfg.Media.TTL, MaxBytes: cfg.Media.MaxBytes, Presign: cfg.Media.Presign, PresignTTL: cfg.Media.PresignTTL,
-		Prefix: cfg.S3.MediaPrefix}
+		Prefix: cfg.S3.MediaPrefix, HMACKey: []byte(cfg.Privacy.AuthorHMACKey)}
 	c, err := kafka.NewConsumer(kafka.ConsumerConfig{ClientConfig: kcfg, Group: "fbs-media-downloader",
 		Topics: []string{topics.TaskMedia}, MaxInflight: cfg.Media.Concurrency, DrainTimeout: 60 * time.Second}, d.Handle)
 	if err != nil {

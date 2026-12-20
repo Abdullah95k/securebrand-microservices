@@ -17,6 +17,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/discovery"
 	"github.com/abdullah95k/securebrand-microservices/internal/dispatch"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/ratelimit"
+	"github.com/abdullah95k/securebrand-microservices/internal/contract"
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 	"github.com/abdullah95k/securebrand-microservices/internal/handoff"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/httpserver"
@@ -82,7 +83,8 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 			return scheduler.TaskBacklog(ctx, admin, cfg.Kafka.TopicPrefix)
 		}}
 	maint := &scheduler.Maintenance{DB: db, Cfg: cfg}
-	eraser := &gdpr.Eraser{DB: db, S3: s3, Producer: producer, HMACKey: []byte(cfg.Privacy.AuthorHMACKey)}
+	eraser := &gdpr.Eraser{DB: db, S3: s3, Producer: producer, HMACKey: []byte(cfg.Privacy.AuthorHMACKey),
+		Mode: cfg.Privacy.ErasureMode, SecondPass: cfg.Privacy.ErasureSecondPass}
 
 	ops := httpserver.NewOps(cfg.HTTP.OpsAddr)
 	ops.AddCheck("postgres", db.Ping)
@@ -142,6 +144,24 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 			return err
 		}
 		groupLoops = append(groupLoops, in.Run)
+	}
+	// Erasure (D-098): the eraser republishes the content it rewrites when
+	// fbs publishes content; every replica reads the platform's requests.
+	if cfg.Contract.Enabled {
+		pub, err := app.ContractPublisher(cfg, db, version)
+		if err != nil {
+			return err
+		}
+		defer pub.Producer.Close()
+		eraser.Republisher = &contract.Erasures{Pub: pub, HMACKey: []byte(cfg.Privacy.AuthorHMACKey)}
+	}
+	if cfg.Contract.Erasures {
+		c, err := app.ErasureConsumer(cfg, &gdpr.Lifecycle{DB: db, HMACKey: []byte(cfg.Privacy.AuthorHMACKey),
+			Mode: cfg.Privacy.ErasureMode, Production: cfg.Service.Env == "prod"})
+		if err != nil {
+			return err
+		}
+		groupLoops = append(groupLoops, c.Run)
 	}
 	// Keyword sources: the shared list (the leader syncs the file) and
 	// analysis's variants and discovered keywords (every replica reads; the

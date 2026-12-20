@@ -291,8 +291,10 @@ func TestMentionsCheckAccountsAndAddPublicOnes(t *testing.T) {
 	// An erased person leaves the list, and is never taken in again.
 	er := decodeBody[api.Erasure](t, s.Do(t, admin, "POST", "/v1/erasure-requests",
 		[]byte(`{"subject_type":"author","author_id":"`+id(privPerson)+`"}`)), http.StatusAccepted)
-	if err := s.Eraser.Tick(ctx); err != nil {
-		t.Fatal(err)
+	for range 2 { // both passes
+		if err := s.Eraser.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if n := count(t, s, `SELECT count(*) FROM erasure_requests WHERE id = $1 AND status = 'done'`, er.ID); n != 1 {
 		t.Fatal("erasure not done")

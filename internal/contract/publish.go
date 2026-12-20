@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
 )
@@ -58,18 +59,47 @@ type Batch struct {
 
 // Events maps a batch: accounts first, then posts, then comments, so a
 // consumer meets a post's account and a comment's post first.
-func (p *Publisher) Events(b Batch) []Event {
+func (p *Publisher) Events(b Batch) []Event { return events(b, p.Meta) }
+
+func events(b Batch, m Meta) []Event {
 	var evs []Event
 	for _, pg := range b.Pages {
-		evs = append(evs, Account(pg, p.Meta)...)
+		evs = append(evs, Account(pg, m)...)
 	}
 	for _, ps := range b.Posts {
-		evs = append(evs, Post(ps, p.Meta)...)
+		evs = append(evs, Post(ps, m)...)
 	}
 	for _, c := range b.Comments {
-		evs = append(evs, Comment(c, p.Meta)...)
+		evs = append(evs, Comment(c, m)...)
 	}
 	return evs
+}
+
+// withErased is m with the replacement IDs of the erased accounts whose
+// stand-in numbers (D-098) are the page of the batch's posts or comments.
+func (p *Publisher) withErased(ctx context.Context, b Batch, m Meta) Meta {
+	var ids []int64
+	for _, ps := range b.Posts {
+		if ps.PageId < 0 {
+			ids = append(ids, ps.PageId)
+		}
+	}
+	for _, c := range b.Comments {
+		if c.PageId < 0 {
+			ids = append(ids, c.PageId)
+		}
+	}
+	if len(ids) == 0 || p.DB == nil {
+		return m
+	}
+	sup, err := gdpr.Lookup(ctx, p.DB, nil, ids)
+	if err != nil {
+		// Their events fail the contract's checks and wait for the backfill.
+		slog.Warn("contract: reading erased accounts failed", "err", err)
+		return m
+	}
+	m.Erased = sup
+	return m
 }
 
 // Check runs the contract's conformance check for an event.
@@ -145,7 +175,7 @@ func (r *Result) add(o Result) {
 // returned: the persister keeps storing, and contract_state still holds
 // the old hashes, so `fbctl contract backfill` sends what was missed.
 func (p *Publisher) Publish(ctx context.Context, b Batch) Result {
-	res := p.PublishEvents(ctx, p.Events(b))
+	res := p.PublishEvents(ctx, events(b, p.withErased(ctx, b, p.Meta)))
 	if p.Candidates {
 		// Sent apart: a candidate that can't be delivered never holds back
 		// the content events.

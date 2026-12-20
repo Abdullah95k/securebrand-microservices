@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
@@ -30,29 +31,64 @@ func AuthorKey(secret []byte, authorID string) []byte {
 	return m.Sum(nil)
 }
 
-// Suppression is the in-memory set of erased authors and pages.
+// Suppression is the in-memory set of erased accounts and pages.
+//
+// An erased account (D-098; subject type "author", keyed by its AuthorKey)
+// maps to its replacement ID, "fb:account:erased:<random>": its content is
+// kept, with that ID in place of the account's, and nothing describing it
+// (name, handle, picture, profile) is stored or sent. A page erased before
+// D-098 (subject type "page", by id) had its content deleted, and nothing
+// of it is stored again.
 type Suppression struct {
 	pool    *pgxpool.Pool
 	mu      sync.RWMutex
-	authors map[string]bool
+	authors map[string]string // hex AuthorKey -> replacement ID
 	pages   map[int64]bool
+	// synthetic maps the stand-in number of an erased account (SyntheticID)
+	// to its replacement ID.
+	synthetic map[int64]string
 }
 
 func NewSuppression(pool *pgxpool.Pool) *Suppression {
-	return &Suppression{pool: pool, authors: map[string]bool{}, pages: map[int64]bool{}}
+	return &Suppression{pool: pool, authors: map[string]string{}, pages: map[int64]bool{}, synthetic: map[int64]string{}}
 }
 
-// AuthorSuppressed reports whether the author's data must be redacted.
+// AuthorSuppressed reports whether the account with this AuthorKey is
+// erased.
 func (s *Suppression) AuthorSuppressed(key []byte) bool {
 	if s == nil || len(key) == 0 {
 		return false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	_, ok := s.authors[hex.EncodeToString(key)]
+	return ok
+}
+
+// Replacement is the replacement ID of the erased account with this
+// AuthorKey, or "" if it isn't erased.
+func (s *Suppression) Replacement(key []byte) string {
+	if s == nil || len(key) == 0 {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.authors[hex.EncodeToString(key)]
 }
 
-// PageSuppressed reports whether a page must not be crawled.
+// Synthetic is the replacement ID of the erased account a stand-in number
+// (SyntheticID) stands for, or "".
+func (s *Suppression) Synthetic(id int64) string {
+	if s == nil || id >= 0 {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.synthetic[id]
+}
+
+// PageSuppressed reports whether the page was erased before D-098 (its
+// content deleted).
 func (s *Suppression) PageSuppressed(id int64) bool {
 	if s == nil || id == 0 {
 		return false
@@ -62,50 +98,81 @@ func (s *Suppression) PageSuppressed(id int64) bool {
 	return s.pages[id]
 }
 
+// add records one suppression row.
+func (s *Suppression) add(typ, key, replacement string, synthetic *int64) {
+	switch typ {
+	case "author":
+		s.authors[key] = replacement
+		if synthetic != nil && replacement != "" {
+			s.synthetic[*synthetic] = replacement
+		}
+	case "page":
+		if id, err := strconv.ParseInt(key, 10, 64); err == nil {
+			s.pages[id] = true
+		}
+	}
+}
+
+const suppressionCols = `subject_type, subject_key, coalesce(replacement_id, ''), synthetic_id`
+
 // Load refreshes the set from Postgres.
 func (s *Suppression) Load(ctx context.Context) error {
 	if s.pool == nil {
 		return nil
 	}
-	rows, err := s.pool.Query(ctx, "SELECT subject_type, subject_key FROM suppression")
+	rows, err := s.pool.Query(ctx, "SELECT "+suppressionCols+" FROM suppression")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	authors, pages := map[string]bool{}, map[int64]bool{}
+	fresh := NewSuppression(nil)
 	for rows.Next() {
-		var typ, k string
-		if err := rows.Scan(&typ, &k); err != nil {
+		var typ, k, rep string
+		var syn *int64
+		if err := rows.Scan(&typ, &k, &rep, &syn); err != nil {
 			return err
 		}
-		switch typ {
-		case "author":
-			authors[k] = true
-		case "page":
-			if id, err := strconv.ParseInt(k, 10, 64); err == nil {
-				pages[id] = true
-			}
-		}
+		fresh.add(typ, k, rep, syn)
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	s.mu.Lock()
-	s.authors, s.pages = authors, pages
+	s.authors, s.pages, s.synthetic = fresh.authors, fresh.pages, fresh.synthetic
 	s.mu.Unlock()
 	return nil
 }
 
-// Add marks a subject suppressed locally (used right after an erasure).
+// Add marks an account erased locally, under its replacement ID (tests,
+// and right after an erasure), or a page erased before D-098.
 func (s *Suppression) Add(authorKey []byte, pageID int64) {
+	s.AddReplacement(authorKey, "", pageID)
+}
+
+// AddReplacement is Add with the account's replacement ID.
+func (s *Suppression) AddReplacement(authorKey []byte, replacement string, pageID int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(authorKey) > 0 {
-		s.authors[hex.EncodeToString(authorKey)] = true
+		syn := SyntheticID(replacement)
+		s.add("author", hex.EncodeToString(authorKey), replacement, &syn)
 	}
 	if pageID != 0 {
 		s.pages[pageID] = true
 	}
+}
+
+// SyntheticID is the stand-in number of an erased account where a number
+// is needed in place of its id (a post's page_id): negative, so it never
+// is a Facebook id, and derived from the replacement ID. The migration
+// that added suppression.synthetic_id computes the same in SQL.
+func SyntheticID(replacement string) int64 {
+	if replacement == "" {
+		return 0
+	}
+	sum := sha256.Sum256([]byte(replacement))
+	v := int64(binary.BigEndian.Uint64(sum[:8]) >> 1)
+	return -max(v, 1)
 }
 
 // Run refreshes every interval until ctx is done.
@@ -127,8 +194,8 @@ func (s *Suppression) Run(ctx context.Context, every time.Duration) error {
 	}
 }
 
-// Redact strips a comment by a suppressed author down to its ids and the
-// author key, as an erasure leaves the stored row.
+// Redact strips a comment of a page erased before D-098 down to its ids and
+// the author key.
 func Redact(c *fbv1.Comment) {
 	c.Author = &fbv1.Author{AuthorKey: c.GetAuthor().GetAuthorKey()}
 	c.Text, c.TextRanges, c.Attachments, c.Url, c.ExtraJson = "", nil, nil, "", ""
@@ -167,16 +234,6 @@ func MentionedKeys(key []byte, rs []*fbv1.TextRange) [][]byte {
 	return out
 }
 
-// ScrubSuppressedMentions clears the mentions in rs of suppressed authors;
-// keys are rs's MentionedKeys.
-func ScrubSuppressedMentions(s *Suppression, rs []*fbv1.TextRange, keys [][]byte) {
-	for i, r := range rs {
-		if i < len(keys) && s.AuthorSuppressed(keys[i]) {
-			ScrubMentions([]*fbv1.TextRange{r})
-		}
-	}
-}
-
 // ActorKeys returns the author keys of the actors in as who may be people
 // (nil for a page or an actor without id).
 func ActorKeys(key []byte, as []*fbv1.Actor) [][]byte {
@@ -187,19 +244,6 @@ func ActorKeys(key []byte, as []*fbv1.Actor) [][]byte {
 		}
 	}
 	return out
-}
-
-// KeepUnsuppressed drops the actors in as whose key (ActorKeys) is
-// suppressed: an erased co-author.
-func KeepUnsuppressed(s *Suppression, as []*fbv1.Actor, keys [][]byte) []*fbv1.Actor {
-	kept := as[:0]
-	for i, a := range as {
-		if i < len(keys) && s.AuthorSuppressed(keys[i]) {
-			continue
-		}
-		kept = append(kept, a)
-	}
-	return kept
 }
 
 // ScrubMentionsJSON is ScrubMentions for text ranges stored as JSON (proto

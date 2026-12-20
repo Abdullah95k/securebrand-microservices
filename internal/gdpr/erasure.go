@@ -1,12 +1,15 @@
 package gdpr
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,32 +26,145 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/topics"
 )
 
-// Eraser processes pending erasure requests.
+// Erasure modes (privacy.erasure_mode, D-098).
+const (
+	// ModeRecord counts requests and changes nothing: the default, until
+	// the platform switches every service to apply in one change.
+	ModeRecord = "record"
+	// ModeApply carries requests out.
+	ModeApply = "apply"
+)
+
+// Eraser carries out erasure requests (D-098, the owner, 20 Dec 2026): an
+// account's personal data goes (its profile with its history, its profile
+// pictures and banners, notes about it, its discovery candidates and links,
+// its schedule), and its posts, comments, replies, media and metrics stay,
+// with the text as written, under the account's replacement ID. Each
+// request gets two passes, SecondPass apart, so content that was in flight
+// during the first is caught by the second; the request keeps the
+// account's id until then, and drops it once the second is done.
 type Eraser struct {
 	DB       *pgxpool.Pool
 	S3       *minio.Client
 	Producer *kafka.Producer
-	// HMACKey (privacy.author_hmac_key) records an erased person's vanity
-	// names in the suppression list, so links to them are never checked
-	// again (mentions).
+	// HMACKey (privacy.author_hmac_key) keys the suppression list.
 	HMACKey []byte
+	// Mode is ModeApply to carry requests out; anything else records them
+	// only (counts, nothing changed).
+	Mode string
+	// SecondPass is the wait before a request's second pass (10 minutes
+	// when zero).
+	SecondPass time.Duration
+	// Republisher sends the kept content again under the replacement ID
+	// and withdraws the account (the unified contract; nil when off).
+	Republisher Republisher
+}
+
+// Republisher sends what an erasure changed to the unified contract.
+type Republisher interface {
+	// Republish sends the posts and comments again, with a version above
+	// every earlier one, and returns how many events went out.
+	Republish(ctx context.Context, ch *Changed, at time.Time) (int, error)
+	// Tombstone withdraws the account (its numeric id, 0 if unknown) and
+	// forgets what was sent about it and the references it was known by
+	// ("id:<n>", "v:<name>").
+	Tombstone(ctx context.Context, account int64, refs []string) error
+}
+
+// Changed names the kept posts and comments an erasure pass rewrote or
+// found under the replacement.
+type Changed struct {
+	PostCreated        []time.Time
+	PostIDs            []int64
+	CommentPostCreated []time.Time
+	CommentPosts       []int64
+	CommentIDs         []int64
+}
+
+func (c *Changed) posts(rows pgx.Rows, err error) error {
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var t time.Time
+		var id int64
+		if err := rows.Scan(&t, &id); err != nil {
+			return err
+		}
+		c.PostCreated, c.PostIDs = append(c.PostCreated, t), append(c.PostIDs, id)
+	}
+	return rows.Err()
+}
+
+func (c *Changed) comments(rows pgx.Rows, err error) error {
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var t time.Time
+		var post, id int64
+		if err := rows.Scan(&t, &post, &id); err != nil {
+			return err
+		}
+		c.CommentPostCreated, c.CommentPosts, c.CommentIDs = append(c.CommentPostCreated, t), append(c.CommentPosts, post), append(c.CommentIDs, id)
+	}
+	return rows.Err()
 }
 
 type request struct {
-	id        uuid.UUID
+	id uuid.UUID
+	// subject is author or page (the API's), or account
+	// (lifecycle.erasure.v1).
 	subject   string
+	source    string
 	authorKey []byte
 	pageID    *int64
 	created   time.Time
 	attempts  int
-	authorID  string // the Facebook id, when the request named it
-	// accountRef is the person's profile as a mention reference (v:<name>
-	// or id:<n>), when the request named a profile link.
+	passes    int
+	authorID  string // the Facebook id, when known
+	// accountRef is the account as a mention reference (v:<name> or
+	// id:<n>), when the request named a profile link or a handle.
 	accountRef string
+	// refs are the references found by the first pass, kept for the second
+	// (the first deletes the rows that held them).
+	refs        []string
+	replacement string
 }
 
-// MaxErasureAttempts is how many times a request is tried before it is
-// marked failed. With the backoff below that spans about 16 hours.
+// account is the subject of a request as a pass resolves it.
+type account struct {
+	key  []byte   // its AuthorKey (for a handle only, the handle's RefKey)
+	id   int64    // its Facebook id; 0 when unknown
+	refs []string // the references it is known by
+	rep  string   // its replacement ID
+	syn  int64    // SyntheticID(rep)
+	// old is a replacement it had before (fbs's own, from an API request),
+	// replaced by the platform's.
+	old string
+}
+
+// keys are the suppression keys of the account: its key, its id's and
+// those of the handles it is known by.
+func (a *account) keys(secret []byte) [][]byte {
+	ks := [][]byte{a.key}
+	if k := AccountKey(secret, a.id); k != nil && !bytes.Equal(k, a.key) {
+		ks = append(ks, k)
+	}
+	for _, r := range a.refs {
+		if strings.HasPrefix(r, "v:") {
+			if k := RefKey(secret, r); !bytes.Equal(k, a.key) {
+				ks = append(ks, k)
+			}
+		}
+	}
+	return ks
+}
+
+// MaxErasureAttempts is how many times a pass is tried before the request
+// is marked failed. With the backoff below that spans about 16 hours.
 const MaxErasureAttempts = 12
 
 // errInvalid marks a request that no retry can complete.
@@ -60,23 +176,35 @@ func retryAfter(n int) time.Duration {
 	return min(time.Minute<<min(n-1, 8), 4*time.Hour)
 }
 
-// Tick processes up to 10 pending requests that are due. Every step of an
-// erasure is idempotent, so a request that fails part-way is retried from
-// the start.
+// Tick runs the passes that are due, up to 10. Every step of a pass is
+// idempotent, so a pass that fails part-way is retried from the start.
 func (e *Eraser) Tick(ctx context.Context) error {
 	_, err := e.Work(ctx)
 	return err
 }
 
-// Work is Tick, reporting whether it found requests to process.
+// Work is Tick, reporting whether it found passes to run.
 func (e *Eraser) Work(ctx context.Context) (bool, error) {
 	n, err := e.tick(ctx)
 	return n > 0, err
 }
 
+func (e *Eraser) pending(ctx context.Context) error {
+	var n int64
+	if err := e.DB.QueryRow(ctx, `SELECT count(*) FROM erasure_requests WHERE status = 'pending'`).Scan(&n); err != nil {
+		return err
+	}
+	metrics.ErasurePending.Set(float64(n))
+	return nil
+}
+
 func (e *Eraser) tick(ctx context.Context) (int, error) {
-	rows, err := e.DB.Query(ctx, `SELECT id, subject_type, author_key, page_id, created_at, attempts, coalesce(input->>'author_id', ''),
-			coalesce(input->>'account_ref', '')
+	if e.Mode != ModeApply {
+		return 0, e.pending(ctx)
+	}
+	rows, err := e.DB.Query(ctx, `SELECT id, subject_type, source, author_key, page_id, created_at, attempts, passes,
+			coalesce(input->>'author_id', ''), coalesce(input->>'account_ref', ''), coalesce(input->'refs', '[]'),
+			coalesce(replacement_id, '')
 		FROM erasure_requests
 		WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= now()) ORDER BY created_at LIMIT 10`)
 	if err != nil {
@@ -84,218 +212,263 @@ func (e *Eraser) tick(ctx context.Context) (int, error) {
 	}
 	reqs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (request, error) {
 		var q request
-		return q, r.Scan(&q.id, &q.subject, &q.authorKey, &q.pageID, &q.created, &q.attempts, &q.authorID, &q.accountRef)
+		var refs []byte
+		if err := r.Scan(&q.id, &q.subject, &q.source, &q.authorKey, &q.pageID, &q.created, &q.attempts, &q.passes,
+			&q.authorID, &q.accountRef, &refs, &q.replacement); err != nil {
+			return q, err
+		}
+		_ = json.Unmarshal(refs, &q.refs)
+		return q, nil
 	})
 	if err != nil {
 		return 0, err
 	}
 	for _, r := range reqs {
-		stats, err := e.process(ctx, r)
-		if err != nil {
-			if ctx.Err() != nil {
-				return len(reqs), ctx.Err()
-			}
-			n := r.attempts + 1
-			if errors.Is(err, errInvalid) || n >= MaxErasureAttempts {
-				slog.Error("erasure failed", "request", r.id, "attempts", n, "err", err)
-				_, _ = e.DB.Exec(ctx, `UPDATE erasure_requests SET status = 'failed', attempts = $2, error = $3 WHERE id = $1`, r.id, n, err.Error())
-				continue
-			}
-			slog.Warn("erasure will be retried", "request", r.id, "attempts", n, "err", err)
-			_, _ = e.DB.Exec(ctx, `UPDATE erasure_requests SET attempts = $2, error = $3, next_attempt_at = now() + $4 * interval '1 second' WHERE id = $1`,
-				r.id, n, err.Error(), int64(retryAfter(n)/time.Second))
-			continue
-		}
-		sb, _ := json.Marshal(stats)
-		// Done: the request keeps no trace of who was erased.
-		if _, err := e.DB.Exec(ctx, `UPDATE erasure_requests SET status = 'done', stats = $2, completed_at = now(),
-			input = input - 'author_id' - 'profile_url' - 'account_ref' WHERE id = $1`, r.id, sb); err != nil {
+		if err := e.run(ctx, r); err != nil {
 			return len(reqs), err
 		}
-		slog.Info("erasure done", "request", r.id, "subject", r.subject, "stats", stats)
 	}
-	return len(reqs), nil
+	return len(reqs), e.pending(ctx)
 }
 
-func (e *Eraser) process(ctx context.Context, r request) (map[string]int64, error) {
-	stats := map[string]int64{}
-	ev := &fbv1.ErasureEvent{EventId: r.id.String(), RequestId: r.id.String(), RequestedAt: timestamppb.New(r.created)}
-	switch r.subject {
-	case "author":
-		if len(r.authorKey) == 0 {
-			return nil, fmt.Errorf("%w: author erasure without author key", errInvalid)
-		}
-		ev.SubjectType, ev.AuthorKey = fbv1.SubjectType_SUBJECT_TYPE_AUTHOR, r.authorKey
-		var commentIDs []int64
-		// The Facebook id finds the author's mentions in other people's
-		// text, below: from the request, else from the author row (pii_mode
-		// full), read before the transaction deletes it. A retry reads the
-		// request again, so it never depends on that row.
-		fbID := r.authorID
-		err := pgx.BeginFunc(ctx, e.DB, func(tx pgx.Tx) error {
-			if err := lockExclusive(ctx, tx); err != nil {
-				return err
-			}
-			if fbID == "" {
-				var stored *string
-				if err := tx.QueryRow(ctx, `SELECT author_id FROM comment_authors WHERE author_key = $1`, r.authorKey).
-					Scan(&stored); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-					return err
-				}
-				if stored != nil && *stored != "" {
-					fbID = *stored
-					// Kept with the request, so a retry after this
-					// transaction (which deletes the row) still has it.
-					if _, err := tx.Exec(ctx, `UPDATE erasure_requests SET input = input || jsonb_build_object('author_id', $2::text) WHERE id = $1`,
-						r.id, fbID); err != nil {
-						return err
-					}
-				}
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO suppression (subject_type, subject_key) VALUES ('author', $1) ON CONFLICT DO NOTHING`,
-				hex.EncodeToString(r.authorKey)); err != nil {
-				return err
-			}
-			rows, err := tx.Query(ctx, `UPDATE comments SET text = NULL, text_ranges = NULL, attachments = NULL, author_id = NULL,
-				url = NULL, extra = NULL, redacted = true WHERE author_key = $1 RETURNING comment_id`, r.authorKey)
-			if err != nil {
-				return err
-			}
-			commentIDs, err = pgx.CollectRows(rows, pgx.RowTo[int64])
-			if err != nil {
-				return err
-			}
-			tag, err := tx.Exec(ctx, `DELETE FROM comment_authors WHERE author_key = $1`, r.authorKey)
-			stats["authors_deleted"] = tag.RowsAffected()
-			if err != nil {
-				return err
-			}
-			return e.eraseMentionedPerson(ctx, tx, fbID, r, stats)
-		})
-		if err != nil {
-			return nil, err
-		}
-		stats["comments_redacted"] = int64(len(commentIDs))
-		// By author key too: the media of a comment not stored yet.
-		n, err := e.deleteMedia(ctx, `(author_key = $1 OR comment_id = ANY($2))`, r.authorKey, commentIDs)
-		if err != nil {
-			return nil, err
-		}
-		stats["media_deleted"] = n
-		if fbID != "" {
-			n, err := e.scrubMentions(ctx, fbID, r.authorKey)
-			if err != nil {
-				return nil, err
-			}
-			stats["mentions_scrubbed"] = n
-		}
-	case "page":
-		if r.pageID == nil {
-			return nil, fmt.Errorf("%w: page erasure without page id", errInvalid)
-		}
-		pid := *r.pageID
-		ev.SubjectType, ev.PageId = fbv1.SubjectType_SUBJECT_TYPE_PAGE, pid
-		// Once this commits, writers drop the page's data (see Guard);
-		// whatever they wrote before is deleted below.
-		if err := pgx.BeginFunc(ctx, e.DB, func(tx pgx.Tx) error {
-			if err := lockExclusive(ctx, tx); err != nil {
-				return err
-			}
-			_, err := tx.Exec(ctx, `INSERT INTO suppression (subject_type, subject_key) VALUES ('page', $1) ON CONFLICT DO NOTHING`,
-				strconv.FormatInt(pid, 10))
-			return err
-		}); err != nil {
-			return nil, err
-		}
-		n, err := e.deleteMedia(ctx, `page_id = $1`, pid)
-		if err != nil {
-			return nil, err
-		}
-		stats["media_deleted"] = n
-		err = pgx.BeginFunc(ctx, e.DB, func(tx pgx.Tx) error {
-			for _, q := range []struct{ name, sql string }{
-				// By page id: every row, including comments of a post that was
-				// never stored. A scan, but a page erasure is rare and holds no
-				// lock writers wait on.
-				{"comments", `DELETE FROM comments WHERE page_id = $1`},
-				{"post_metrics", `DELETE FROM post_metrics WHERE page_id = $1`},
-				{"posts", `DELETE FROM posts WHERE page_id = $1`},
-				{"post_index", `DELETE FROM post_index WHERE page_id = $1`},
-				{"page_snapshots", `DELETE FROM page_snapshots WHERE page_id = $1`},
-				{"crawl_cursors", `DELETE FROM crawl_cursors WHERE scope_type = 'page_timeline' AND scope_id = $1`},
-				// The page in the checked-accounts list, its mentions of
-				// others, and the counts it is in (before "pages" clears the
-				// vanity it may be named by).
-				{"mention_accounts", `DELETE FROM checked_accounts WHERE account_id = $1 OR account_ref = 'id:' || $1::bigint::text
-					OR account_ref = (SELECT 'v:' || lower(vanity) FROM pages WHERE page_id = $1)`},
-				{"mention_page_counts", `UPDATE checked_accounts a SET pages = greatest(a.pages - 1, 0)
-					FROM mention_pages m WHERE m.page_id = $1 AND m.account_ref = a.account_ref`},
-				{"mention_pages", `DELETE FROM mention_pages WHERE page_id = $1 OR account_ref = 'id:' || $1::bigint::text
-					OR account_ref = (SELECT 'v:' || lower(vanity) FROM pages WHERE page_id = $1)`},
-				{"mention_events", `DELETE FROM mention_events WHERE page_id = $1 OR account_id = $1
-					OR account_ref = (SELECT 'v:' || lower(vanity) FROM pages WHERE page_id = $1)`},
-				// Discovery's record of the page's posts (before "pages"
-				// clears the vanity it may be named by).
-				{"discovery_mentions", `DELETE FROM discovery_mentions WHERE owner_id = $1 OR page_ref = 'id:' || $1::bigint::text
-					OR page_ref = (SELECT 'v:' || lower(vanity) FROM pages WHERE page_id = $1)`},
-				// No schedule or job keeps the page's vanity, and none
-				// crawls it: jobs name it by id; a schedule registered under
-				// the vanity (its key) goes, with its registrations; one
-				// under the id is disabled. They read the vanity before
-				// "pages" clears it.
-				{"jobs", `UPDATE jobs SET page_ref = 'id:' || $1::bigint::text WHERE page_ref <> 'id:' || $1::bigint::text
-					AND (page_id = $1 OR page_ref = (SELECT 'v:' || lower(vanity) FROM pages WHERE page_id = $1))`},
-				{"schedules_deleted", `DELETE FROM page_schedule WHERE page_ref LIKE 'v:%'
-					AND (page_id = $1 OR page_ref = (SELECT 'v:' || lower(vanity) FROM pages WHERE page_id = $1))`},
-				{"schedule", `UPDATE page_schedule SET enabled = false WHERE page_id = $1 OR page_ref = 'id:' || $1::bigint::text`},
-				{"pages", `UPDATE pages SET status = 'suppressed', vanity = NULL, url = NULL, name = NULL, categories = NULL,
-					intro = NULL, followers_count = NULL, likes_count = NULL, profile_pic_url = NULL, cover_url = NULL,
-					contact = NULL, extra = NULL WHERE page_id = $1`},
-			} {
-				tag, err := tx.Exec(ctx, q.sql, pid)
-				if err != nil {
-					return fmt.Errorf("%s: %w", q.name, err)
-				}
-				stats[q.name] = tag.RowsAffected()
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-	default:
-		return nil, fmt.Errorf("%w: unknown subject type %q", errInvalid, r.subject)
+// run runs a request's next pass and records the outcome. Logs carry the
+// request's ID and counts, never whom it erases.
+func (e *Eraser) run(ctx context.Context, r request) error {
+	pass := "first"
+	if r.passes >= 1 {
+		pass = "second"
 	}
-	ev.CompletedAt = timestamppb.Now()
+	stats, err := e.process(ctx, r)
+	if err == nil && pass == "second" {
+		err = e.announce(ctx, r)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		n := r.attempts + 1
+		if errors.Is(err, errInvalid) || n >= MaxErasureAttempts {
+			metrics.ErasurePasses.WithLabelValues(pass, "failed").Inc()
+			slog.Error("erasure failed", "request", r.id, "pass", pass, "attempts", n, "err", err)
+			_, _ = e.DB.Exec(ctx, `UPDATE erasure_requests SET status = 'failed', attempts = $2, error = $3 WHERE id = $1`, r.id, n, err.Error())
+			return nil
+		}
+		metrics.ErasurePasses.WithLabelValues(pass, "retry").Inc()
+		slog.Warn("erasure pass will be retried", "request", r.id, "pass", pass, "attempts", n, "err", err)
+		_, _ = e.DB.Exec(ctx, `UPDATE erasure_requests SET attempts = $2, error = $3, next_attempt_at = now() + $4 * interval '1 second' WHERE id = $1`,
+			r.id, n, err.Error(), int64(retryAfter(n)/time.Second))
+		return nil
+	}
+	sb, _ := json.Marshal(stats)
+	if pass == "first" {
+		wait := e.SecondPass
+		if wait <= 0 {
+			wait = 10 * time.Minute
+		}
+		if _, err := e.DB.Exec(ctx, `UPDATE erasure_requests SET passes = 1, attempts = 0, error = NULL,
+			stats = coalesce(stats, '{}') || jsonb_build_object('first', $2::jsonb), next_attempt_at = now() + $3 * interval '1 second'
+			WHERE id = $1`, r.id, sb, int64(wait/time.Second)); err != nil {
+			return err
+		}
+	} else if _, err := e.DB.Exec(ctx, `UPDATE erasure_requests SET status = 'done', passes = 2, error = NULL, completed_at = now(),
+		stats = coalesce(stats, '{}') || jsonb_build_object('second', $2::jsonb),
+		input = input - 'author_id' - 'profile_url' - 'account_ref' - 'refs' WHERE id = $1`, r.id, sb); err != nil {
+		// Done: the request keeps no trace of whom it erased, only the
+		// replacement and the keyed hash.
+		return err
+	}
+	metrics.ErasurePasses.WithLabelValues(pass, "done").Inc()
+	slog.Info("erasure pass done", "request", r.id, "pass", pass, "stats", stats)
+	return nil
+}
+
+// announce sends the request's completion on fb.erasure.v1, by keyed hash.
+func (e *Eraser) announce(ctx context.Context, r request) error {
+	a, err := e.subject(r)
+	if err != nil {
+		return err
+	}
+	ev := &fbv1.ErasureEvent{EventId: r.id.String(), RequestId: r.id.String(), RequestedAt: timestamppb.New(r.created),
+		SubjectType: fbv1.SubjectType_SUBJECT_TYPE_AUTHOR, AuthorKey: a.key, CompletedAt: timestamppb.Now()}
 	b := e.Producer.NewBatch()
 	if err := b.AddProto(ctx, topics.Erasure, r.id.String(), ev); err != nil {
-		return nil, err
+		return err
 	}
-	return stats, b.Wait(ctx)
+	return b.Wait(ctx)
 }
 
-// eraseMentionedPerson removes an erased person from the mentions flow,
-// in the erasure's transaction (under its lock, so a writer either
-// committed before, and its rows go here, or sees the suppression entry):
-// their checked-accounts rows, per-page counts and pending events, by id
-// and by every reference the list knew them by. Those vanity names go into
-// the suppression list (keyed, as author keys are), so a link to them is
-// never checked again. A profile of theirs the flow added to the schedule
-// is erased as a page (a page erasure request): its posts are theirs.
-func (e *Eraser) eraseMentionedPerson(ctx context.Context, tx pgx.Tx, fbID string, r request, stats map[string]int64) error {
-	var id int64
-	if fbID != "" {
-		id, _ = strconv.ParseInt(fbID, 10, 64)
+// subject resolves what the request names, before reading the database.
+func (e *Eraser) subject(r request) (account, error) {
+	var a account
+	switch r.subject {
+	case "author", "account":
+		if len(r.authorKey) == 0 {
+			return a, fmt.Errorf("%w: %s erasure without a key", errInvalid, r.subject)
+		}
+		a.key = r.authorKey
+		a.id, _ = strconv.ParseInt(r.authorID, 10, 64)
+	case "page":
+		if r.pageID == nil || *r.pageID <= 0 {
+			return a, fmt.Errorf("%w: page erasure without page id", errInvalid)
+		}
+		if len(e.HMACKey) == 0 {
+			return a, fmt.Errorf("%w: privacy.author_hmac_key is not set", errInvalid)
+		}
+		a.id, a.key = *r.pageID, AccountKey(e.HMACKey, *r.pageID)
+	default:
+		return a, fmt.Errorf("%w: unknown subject type %q", errInvalid, r.subject)
 	}
-	refs := []string{}
-	if id != 0 {
-		refs = append(refs, "id:"+strconv.FormatInt(id, 10))
+	a.refs = addRef(a.refs, r.refs...)
+	a.refs = addRef(a.refs, r.accountRef)
+	if a.id > 0 {
+		a.refs = addRef(a.refs, "id:"+strconv.FormatInt(a.id, 10))
 	}
-	if r.accountRef != "" {
-		refs = append(refs, r.accountRef)
+	a.rep = r.replacement
+	return a, nil
+}
+
+func addRef(refs []string, add ...string) []string {
+	for _, r := range add {
+		if r != "" && !slices.Contains(refs, r) {
+			refs = append(refs, r)
+		}
 	}
-	rows, err := tx.Query(ctx, `SELECT account_ref FROM checked_accounts WHERE ($1::bigint <> 0 AND account_id = $1) OR account_ref = ANY($2)
-		UNION SELECT page_ref FROM page_schedule WHERE source = 'mention' AND page_ref LIKE 'v:%' AND $1::bigint <> 0 AND page_id = $1`, id, refs)
+	return refs
+}
+
+// NewReplacement makes a replacement ID for an account fbs erases on its
+// own request (the API's); the platform's requests carry theirs.
+func NewReplacement() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return replacementPrefix + hex.EncodeToString(b)
+}
+
+// process runs one pass. Under the erasure lock: the suppression entries
+// (once committed, writers put the replacement in place of the account
+// themselves), the deletions, and the rewrites an index finds. Then,
+// without the lock: the profile pictures' files, the rewrites that need a
+// scan (posts it wrote elsewhere, co-authorships, mentions), and the
+// republishing.
+func (e *Eraser) process(ctx context.Context, r request) (map[string]int64, error) {
+	stats := map[string]int64{}
+	a, err := e.subject(r)
+	if err != nil {
+		return nil, err
+	}
+	err = pgx.BeginFunc(ctx, e.DB, func(tx pgx.Tx) error {
+		if err := lockExclusive(ctx, tx); err != nil {
+			return err
+		}
+		if err := e.resolve(ctx, tx, r, &a); err != nil {
+			return err
+		}
+		if err := e.suppress(ctx, tx, &a); err != nil {
+			return err
+		}
+		if err := e.deletePersonal(ctx, tx, &a, stats); err != nil {
+			return err
+		}
+		return e.replaceIndexed(ctx, tx, &a, stats)
+	})
+	if err != nil {
+		return nil, err
+	}
+	keys := a.keys(e.HMACKey)
+	n, err := e.deleteMedia(ctx, `kind IN ('profile_pic', 'cover') AND (page_id = ANY($1) OR owner_id = ANY($1) OR author_key = ANY($2))`,
+		a.nums(), keys)
+	if err != nil {
+		return nil, err
+	}
+	stats["profile_media_deleted"] = n
+	var ch Changed
+	if err := e.replaceScanned(ctx, &a, &ch, stats); err != nil {
+		return nil, err
+	}
+	if err := e.underReplacement(ctx, &a, keys, &ch); err != nil {
+		return nil, err
+	}
+	for k, v := range stats {
+		op := "replaced"
+		if strings.HasSuffix(k, "_deleted") {
+			op = "deleted"
+		}
+		metrics.ErasureRows.WithLabelValues(op).Add(float64(v))
+	}
+	if e.Republisher == nil {
+		return stats, nil
+	}
+	sent, err := e.Republisher.Republish(ctx, &ch, time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("republish: %w", err)
+	}
+	stats["republished"] = int64(sent)
+	metrics.ErasureRows.WithLabelValues("republished").Add(float64(sent))
+	if a.id > 0 || len(a.refs) > 0 {
+		if err := e.Republisher.Tombstone(ctx, a.id, a.refs); err != nil {
+			return nil, fmt.Errorf("tombstone: %w", err)
+		}
+	}
+	return stats, nil
+}
+
+// nums are the numbers the account's own rows may still carry: its id and,
+// for content an earlier replacement took, that replacement's stand-in.
+func (a *account) nums() []int64 {
+	var ns []int64
+	if a.id > 0 {
+		ns = append(ns, a.id)
+	}
+	return ns
+}
+
+// froms are the ids rewrites replace: the account's own (number and text)
+// and an earlier replacement's.
+func (a *account) froms() []from {
+	var fs []from
+	if a.id > 0 {
+		fs = append(fs, from{a.id, strconv.FormatInt(a.id, 10)})
+	}
+	if a.old != "" {
+		fs = append(fs, from{SyntheticID(a.old), a.old})
+	}
+	return fs
+}
+
+type from struct {
+	num int64
+	id  string
+}
+
+// resolve completes the account from the database, in the pass's
+// transaction: its id from its comment author row (pii_mode full) or the
+// handle it is known by, every reference the mentions and discovery flows
+// knew it by, and its replacement. What it found is kept with the request,
+// so the second pass finds it after the first deleted the rows.
+func (e *Eraser) resolve(ctx context.Context, tx pgx.Tx, r request, a *account) error {
+	if a.id == 0 {
+		var stored *string
+		if err := tx.QueryRow(ctx, `SELECT author_id FROM comment_authors WHERE author_key = $1`, a.key).
+			Scan(&stored); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if stored != nil {
+			a.id, _ = strconv.ParseInt(*stored, 10, 64)
+		}
+	}
+	if a.id == 0 && len(a.refs) > 0 {
+		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT account_id FROM checked_accounts WHERE account_ref = ANY($1) AND account_id > 0 LIMIT 1),
+			(SELECT page_id FROM pages WHERE 'v:' || lower(vanity) = ANY($1) LIMIT 1), 0)`, a.refs).Scan(&a.id); err != nil {
+			return err
+		}
+	}
+	if a.id > 0 {
+		a.refs = addRef(a.refs, "id:"+strconv.FormatInt(a.id, 10))
+	}
+	rows, err := tx.Query(ctx, `SELECT 'v:' || lower(vanity) FROM pages WHERE $1::bigint > 0 AND page_id = $1 AND vanity IS NOT NULL
+		UNION SELECT account_ref FROM checked_accounts WHERE ($1::bigint > 0 AND account_id = $1) OR account_ref = ANY($2)
+		UNION SELECT page_ref FROM page_schedule WHERE $1::bigint > 0 AND page_id = $1
+		UNION SELECT owner_ref FROM discovery_mentions WHERE $1::bigint > 0 AND owner_id = $1 AND owner_ref IS NOT NULL`, a.id, a.refs)
 	if err != nil {
 		return err
 	}
@@ -303,99 +476,199 @@ func (e *Eraser) eraseMentionedPerson(ctx context.Context, tx pgx.Tx, fbID strin
 	if err != nil {
 		return err
 	}
-	refs = append(refs, known...)
-	if len(e.HMACKey) > 0 {
-		for _, ref := range refs {
-			if !strings.HasPrefix(ref, "v:") {
-				continue // an id is suppressed by its author key already
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO suppression (subject_type, subject_key) VALUES ('author', $1) ON CONFLICT DO NOTHING`,
-				hex.EncodeToString(RefKey(e.HMACKey, ref))); err != nil {
-				return err
-			}
-		}
+	a.refs = addRef(a.refs, known...)
+	hexKeys := make([]string, 0, 4)
+	for _, k := range a.keys(e.HMACKey) {
+		hexKeys = append(hexKeys, hex.EncodeToString(k))
 	}
-	tag, err := tx.Exec(ctx, `DELETE FROM checked_accounts WHERE ($1::bigint <> 0 AND account_id = $1) OR account_ref = ANY($2)`, id, refs)
-	if err != nil {
+	var existing string
+	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT replacement_id FROM suppression WHERE subject_type = 'author'
+		AND subject_key = ANY($1) AND replacement_id IS NOT NULL ORDER BY subject_key = $2 DESC LIMIT 1), '')`,
+		hexKeys, hexKeys[0]).Scan(&existing); err != nil {
 		return err
 	}
-	stats["mention_accounts_deleted"] = tag.RowsAffected()
-	if _, err := tx.Exec(ctx, `DELETE FROM mention_pages WHERE account_ref = ANY($1)`, refs); err != nil {
-		return err
+	switch {
+	case existing == "" && a.rep == "":
+		a.rep = NewReplacement()
+	case existing == "":
+	case a.rep == "" || r.source != "lifecycle":
+		a.rep = existing // fbs's own requests keep the replacement the account has
+	case existing != a.rep:
+		a.old = existing // the platform's replacement takes over from fbs's own
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM mention_events WHERE ($1::bigint <> 0 AND account_id = $1) OR account_ref = ANY($2)`, id, refs); err != nil {
-		return err
+	a.syn = SyntheticID(a.rep)
+	in := map[string]any{"refs": a.refs}
+	if a.id > 0 {
+		in["author_id"] = strconv.FormatInt(a.id, 10)
 	}
-	// Profiles of theirs the flow added: erased as pages when crawled
-	// (page id known), else their schedule entry goes. A profile the
-	// mention checker only read (its row's scope set) is erased as a page
-	// too.
-	rows, err = tx.Query(ctx, `SELECT page_ref, coalesce(page_id, nullif($1::bigint, 0)) FROM page_schedule
-		WHERE source = 'mention' AND (page_ref = ANY($2) OR ($1::bigint <> 0 AND page_id = $1))
-		UNION SELECT 'id:' || page_id, page_id FROM pages WHERE $1::bigint <> 0 AND page_id = $1 AND scope <> ''`, id, refs)
-	if err != nil {
-		return err
-	}
-	type sched struct {
-		ref string
-		id  *int64
-	}
-	scheds, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (sched, error) {
-		var x sched
-		return x, r.Scan(&x.ref, &x.id)
-	})
-	if err != nil {
-		return err
-	}
-	for _, x := range scheds {
-		if x.id == nil {
-			if _, err := tx.Exec(ctx, `DELETE FROM page_schedule WHERE page_ref = $1`, x.ref); err != nil {
-				return err
-			}
-			stats["mention_schedules_deleted"]++
-			continue
-		}
-		rid, _ := uuid.NewV7()
-		in, _ := json.Marshal(map[string]any{"page_id": *x.id, "reason": "author erasure"})
-		if _, err := tx.Exec(ctx, `INSERT INTO erasure_requests (id, subject_type, page_id, input, status, created_at)
-			SELECT $1, 'page', $2, $3, 'pending', now()
-			WHERE NOT EXISTS (SELECT 1 FROM erasure_requests WHERE subject_type = 'page' AND page_id = $2 AND status = 'pending')`,
-			rid, *x.id, in); err != nil {
+	b, _ := json.Marshal(in)
+	_, err = tx.Exec(ctx, `UPDATE erasure_requests SET replacement_id = $2, input = input || $3::jsonb WHERE id = $1`, r.id, a.rep, b)
+	return err
+}
+
+// suppress records the account's keyed hashes, mapped to its replacement:
+// from the commit on, writers and crawlers store and send its content
+// under the replacement and never its profile again.
+func (e *Eraser) suppress(ctx context.Context, tx pgx.Tx, a *account) error {
+	for _, k := range a.keys(e.HMACKey) {
+		if _, err := tx.Exec(ctx, `INSERT INTO suppression (subject_type, subject_key, replacement_id, synthetic_id) VALUES ('author', $1, $2, $3)
+			ON CONFLICT (subject_type, subject_key) DO UPDATE SET replacement_id = EXCLUDED.replacement_id, synthetic_id = EXCLUDED.synthetic_id
+			WHERE suppression.replacement_id IS DISTINCT FROM EXCLUDED.replacement_id`, hex.EncodeToString(k), a.rep, a.syn); err != nil {
 			return err
 		}
-		stats["mention_profiles_erased"]++
+	}
+	if a.old != "" {
+		_, err := tx.Exec(ctx, `UPDATE suppression SET replacement_id = $2, synthetic_id = $3 WHERE replacement_id = $1`, a.old, a.rep, a.syn)
+		return err
 	}
 	return nil
 }
 
-// scrubMentions clears the id, profile URL and name of the mentions of a
-// Facebook user in stored text ranges, as ScrubMentions does: in the posts
-// the user commented on (found by author key, which the redacted comments
-// keep), where replies tag the person they answer. A mention anywhere else
-// is cleared when its comment is next scraped (the crawlers scrub erased
-// authors' mentions). The user is also dropped from every stored post's
-// co-authors. It runs outside the erasure lock.
-func (e *Eraser) scrubMentions(ctx context.Context, fbID string, authorKey []byte) (int64, error) {
-	const scrub = `SET text_ranges = (
-			SELECT jsonb_agg(CASE WHEN x.r->>'entity_id' = $1 THEN x.r - 'entity_id' - 'url' - 'name' ELSE x.r END ORDER BY x.i)
-			FROM jsonb_array_elements(text_ranges) WITH ORDINALITY AS x(r, i))`
-	const mentioned = `text_ranges @> jsonb_build_array(jsonb_build_object('entity_id', $1::text))`
-	var n int64
-	for _, q := range []struct{ name, sql string }{
-		{"comments", `UPDATE comments ` + scrub + ` WHERE post_id IN (SELECT DISTINCT post_id FROM comments WHERE author_key = $2) AND ` + mentioned},
-		{"posts", `UPDATE posts ` + scrub + ` WHERE (post_created_at, post_id) IN (SELECT i.post_created_at, i.post_id FROM post_index i
-			WHERE i.post_id IN (SELECT DISTINCT post_id FROM comments WHERE author_key = $2)) AND ` + mentioned},
-		{"co-authors", `UPDATE posts SET coauthors = (SELECT nullif(coalesce(jsonb_agg(x.c ORDER BY x.i), '[]'), '[]'::jsonb)
-			FROM jsonb_array_elements(coauthors) WITH ORDINALITY AS x(c, i) WHERE x.c->>'id' IS DISTINCT FROM $1)
-			WHERE $2::bytea IS NOT NULL AND coauthors @> jsonb_build_array(jsonb_build_object('id', $1::text))`},
+// deletePersonal deletes what describes the account: its profile and its
+// history, its commenter profile, its rows in the mentions and discovery
+// flows (candidates, links, notes), its schedule and crawl state. An
+// erased account is never crawled again.
+func (e *Eraser) deletePersonal(ctx context.Context, tx pgx.Tx, a *account, stats map[string]int64) error {
+	keys := a.keys(e.HMACKey)
+	for _, q := range []struct {
+		name, sql string
+		args      []any
+	}{
+		{"profile_deleted", `DELETE FROM pages WHERE ($1::bigint > 0 AND page_id = $1) OR 'v:' || lower(vanity) = ANY($2)`, []any{a.id, a.refs}},
+		{"profile_history_deleted", `DELETE FROM page_snapshots WHERE $1::bigint > 0 AND page_id = $1`, []any{a.id}},
+		{"commenter_profile_deleted", `DELETE FROM comment_authors WHERE author_key = ANY($1)`, []any{keys}},
+		{"mention_accounts_deleted", `DELETE FROM checked_accounts WHERE ($1::bigint > 0 AND account_id = $1) OR account_ref = ANY($2)`, []any{a.id, a.refs}},
+		{"mention_pages_deleted", `DELETE FROM mention_pages WHERE account_ref = ANY($1)`, []any{a.refs}},
+		{"mention_events_deleted", `DELETE FROM mention_events WHERE ($1::bigint > 0 AND account_id = $1) OR account_ref = ANY($2)`, []any{a.id, a.refs}},
+		{"discovery_mentions_deleted", `DELETE FROM discovery_mentions WHERE ($1::bigint > 0 AND owner_id = $1) OR owner_ref = ANY($2) OR page_ref = ANY($2)`, []any{a.id, a.refs}},
+		// Its registrations go with it.
+		{"schedule_deleted", `DELETE FROM page_schedule WHERE ($1::bigint > 0 AND page_id = $1) OR page_ref = ANY($2)`, []any{a.id, a.refs}},
+		{"post_refresh_deleted", `DELETE FROM post_refresh WHERE $1::bigint > 0 AND page_id = $1`, []any{a.id}},
+		{"crawl_cursors_deleted", `DELETE FROM crawl_cursors WHERE $1::bigint > 0 AND scope_type = 'page_timeline' AND scope_id = $1`, []any{a.id}},
 	} {
-		tag, err := e.DB.Exec(ctx, q.sql, fbID, authorKey)
+		tag, err := tx.Exec(ctx, q.sql, q.args...)
 		if err != nil {
-			return n, fmt.Errorf("mentions in %s: %w", q.name, err)
+			return fmt.Errorf("%s: %w", q.name, err)
 		}
-		n += tag.RowsAffected()
+		stats[q.name] += tag.RowsAffected()
 	}
-	return n, nil
+	return nil
+}
+
+// replaceIndexed puts the replacement in place of the account where an
+// index finds it: its own posts (on its page) and everything that names
+// its page by number, and its comments (by author key). Its posts lose
+// what names it besides the number: the permalink (it holds the handle),
+// the story id and the raw extras; their text is kept.
+func (e *Eraser) replaceIndexed(ctx context.Context, tx pgx.Tx, a *account, stats map[string]int64) error {
+	for _, f := range a.froms() {
+		rows, err := tx.Query(ctx, `SELECT post_id FROM post_index WHERE page_id = $1`, f.num)
+		if err != nil {
+			return err
+		}
+		posts, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+		if err != nil {
+			return err
+		}
+		for _, q := range []struct {
+			name, sql string
+			args      []any
+		}{
+			{"posts", `UPDATE posts SET page_id = $2, permalink = 'https://www.facebook.com/' || post_id, story_id = NULL, extra = NULL,
+				author_id = CASE WHEN author_id = $3 THEN $4 ELSE author_id END,
+				author_name = CASE WHEN author_id IS NULL OR author_id = $3 THEN NULL ELSE author_name END,
+				author_url = CASE WHEN author_id IS NULL OR author_id = $3 THEN NULL ELSE author_url END
+				WHERE page_id = $1`, []any{f.num, a.syn, f.id, a.rep}},
+			{"post_index", `UPDATE post_index SET page_id = $2 WHERE page_id = $1`, []any{f.num, a.syn}},
+			{"post_metrics", `UPDATE post_metrics SET page_id = $2 WHERE post_id = ANY($3) AND page_id = $1`, []any{f.num, a.syn, posts}},
+			{"media", `UPDATE media SET page_id = $2 WHERE page_id = $1 AND kind NOT IN ('profile_pic', 'cover')`, []any{f.num, a.syn}},
+			{"mention_events", `UPDATE mention_events SET page_id = $2 WHERE page_id = $1`, []any{f.num, a.syn}},
+			{"mention_pages", `UPDATE mention_pages SET page_id = $2 WHERE page_id = $1`, []any{f.num, a.syn}},
+			{"mention_first_pages", `UPDATE checked_accounts SET first_page_id = $2 WHERE first_page_id = $1`, []any{f.num, a.syn}},
+			{"jobs", `UPDATE jobs SET page_id = $2, page_ref = $3 WHERE page_id = $1 OR page_ref = ANY($4)`, []any{f.num, a.syn, a.rep, a.refs}},
+		} {
+			tag, err := tx.Exec(ctx, q.sql, q.args...)
+			if err != nil {
+				return fmt.Errorf("%s: %w", q.name, err)
+			}
+			stats[q.name] += tag.RowsAffected()
+		}
+	}
+	tag, err := tx.Exec(ctx, `UPDATE comments SET author_id = $2, extra = NULL WHERE author_key = ANY($1) AND NOT redacted
+		AND (author_id IS DISTINCT FROM $2 OR extra IS NOT NULL)`, a.keys(e.HMACKey), a.rep)
+	if err != nil {
+		return fmt.Errorf("comments by the account: %w", err)
+	}
+	stats["comments"] += tag.RowsAffected()
+	return nil
+}
+
+// replaceScanned puts the replacement in place of the account where only a
+// scan finds it, without the erasure lock (writers already apply the
+// suppression entries): posts it wrote on other pages, co-authorships,
+// mentions by id in posts and comments (their names and links go too), and
+// comments that name its page by number. What changed is republished.
+func (e *Eraser) replaceScanned(ctx context.Context, a *account, ch *Changed, stats map[string]int64) error {
+	const mention = `jsonb_build_array(jsonb_build_object('entity_id', $1::text))`
+	const ranges = `(SELECT jsonb_agg(CASE WHEN x.r->>'entity_id' = $1 THEN jsonb_set(x.r - 'url' - 'name', '{entity_id}', to_jsonb($2::text))
+		ELSE x.r END ORDER BY x.i) FROM jsonb_array_elements(text_ranges) WITH ORDINALITY AS x(r, i))`
+	for _, f := range a.froms() {
+		before := len(ch.PostIDs)
+		if err := ch.posts(e.DB.Query(ctx, `UPDATE posts SET
+			author_id = CASE WHEN author_id = $1 THEN $2 ELSE author_id END,
+			author_name = CASE WHEN author_id = $1 THEN NULL ELSE author_name END,
+			author_url = CASE WHEN author_id = $1 THEN NULL ELSE author_url END,
+			coauthors = CASE WHEN coauthors @> jsonb_build_array(jsonb_build_object('id', $1::text)) THEN
+				(SELECT jsonb_agg(CASE WHEN x.c->>'id' = $1 THEN jsonb_strip_nulls(jsonb_build_object('id', $2::text, 'type', x.c->'type'))
+					ELSE x.c END ORDER BY x.i) FROM jsonb_array_elements(coauthors) WITH ORDINALITY AS x(c, i))
+				ELSE coauthors END,
+			text_ranges = CASE WHEN text_ranges @> `+mention+` THEN `+ranges+` ELSE text_ranges END
+			WHERE author_id = $1 OR coauthors @> jsonb_build_array(jsonb_build_object('id', $1::text)) OR text_ranges @> `+mention+`
+			RETURNING post_created_at, post_id`, f.id, a.rep)); err != nil {
+			return fmt.Errorf("posts naming the account: %w", err)
+		}
+		stats["posts_naming"] += int64(len(ch.PostIDs) - before)
+		before = len(ch.CommentIDs)
+		if err := ch.comments(e.DB.Query(ctx, `UPDATE comments SET
+			page_id = CASE WHEN page_id = $3 THEN $4 ELSE page_id END,
+			url = CASE WHEN page_id = $3 AND url IS NOT NULL THEN 'https://www.facebook.com/' || post_id || '?comment_id=' || comment_id ELSE url END,
+			text_ranges = CASE WHEN text_ranges @> `+mention+` THEN `+ranges+` ELSE text_ranges END
+			WHERE page_id = $3 OR text_ranges @> `+mention+`
+			RETURNING post_created_at, post_id, comment_id`, f.id, a.rep, f.num, a.syn)); err != nil {
+			return fmt.Errorf("comments naming the account: %w", err)
+		}
+		stats["comments_naming"] += int64(len(ch.CommentIDs) - before)
+	}
+	return nil
+}
+
+// underReplacement adds everything already under the replacement: the
+// account's posts and their comments, its comments, and the posts and
+// comments that name it. Republishing all of it each pass sends what an
+// earlier, failed pass rewrote but didn't send (the publisher skips what
+// is unchanged).
+func (e *Eraser) underReplacement(ctx context.Context, a *account, keys [][]byte, ch *Changed) error {
+	var own Changed
+	if err := own.posts(e.DB.Query(ctx, `SELECT post_created_at, post_id FROM post_index WHERE page_id = $1`, a.syn)); err != nil {
+		return err
+	}
+	ch.PostCreated, ch.PostIDs = append(ch.PostCreated, own.PostCreated...), append(ch.PostIDs, own.PostIDs...)
+	if len(own.PostIDs) > 0 {
+		if err := ch.comments(e.DB.Query(ctx, `SELECT post_created_at, post_id, comment_id FROM comments
+			WHERE (post_created_at, post_id) IN (SELECT * FROM unnest($1::timestamptz[], $2::bigint[]))`, own.PostCreated, own.PostIDs)); err != nil {
+			return err
+		}
+	}
+	if err := ch.comments(e.DB.Query(ctx, `SELECT post_created_at, post_id, comment_id FROM comments
+		WHERE author_key = ANY($1) AND NOT redacted`, keys)); err != nil {
+		return err
+	}
+	const mention = `jsonb_build_array(jsonb_build_object('entity_id', $1::text))`
+	if err := ch.posts(e.DB.Query(ctx, `SELECT post_created_at, post_id FROM posts WHERE author_id = $1
+		OR coauthors @> jsonb_build_array(jsonb_build_object('id', $1::text)) OR text_ranges @> `+mention, a.rep)); err != nil {
+		return err
+	}
+	return ch.comments(e.DB.Query(ctx, `SELECT post_created_at, post_id, comment_id FROM comments WHERE text_ranges @> `+mention, a.rep))
 }
 
 // deleteMedia removes the stored objects matching where, announces their

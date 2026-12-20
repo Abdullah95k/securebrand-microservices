@@ -52,7 +52,7 @@ func Candidates(b Batch, m Meta) []Event {
 		for _, l := range pg.SocialLinks {
 			links = append(links, l.Url)
 		}
-		out = append(out, candidates(m, links, discoveryv1.Source_SOURCE_PROFILE_LINK, pageAccount(pg.PageId), pg.Url,
+		out = append(out, candidates(m, links, discoveryv1.Source_SOURCE_PROFILE_LINK, m.pageAccount(pg.PageId), pg.Url,
 			"profile_links", nil, pg.Obs, func() *contentv1.Relevance { return relevance.Page(pg).Proto() })...)
 	}
 	for _, p := range b.Posts {

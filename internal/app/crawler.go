@@ -161,7 +161,7 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 			taskv1.Kind_KIND_POST:   &stage.PostStage{D: deps},
 			taskv1.Kind_KIND_THREAD: &stage.ThreadStage{D: deps},
 			taskv1.Kind_KIND_SEARCH: &stage.SearchStage{D: deps, Source: o.SearchSource,
-				Sink: &discovery.Sink{DB: db, Cfg: cfg.Discovery, Interval: cfg.Scheduler.DefaultInterval, Suppressed: supp.PageSuppressed}},
+				Sink: &discovery.Sink{DB: db, Cfg: cfg.Discovery, Interval: cfg.Scheduler.DefaultInterval, Suppressed: deps.Emit.PageErased}},
 		}}
 	check := stage.NewCheckStage(deps, cfg)
 	check.Share = mentions.NewShare(rdb, cfg.Kafka.TopicPrefix, cfg.Mentions.PageLoadShare, cfg.FB.Proxy.StaticExits("check"),

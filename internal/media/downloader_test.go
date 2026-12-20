@@ -25,8 +25,10 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/topics"
 )
 
-// Media of an erased page or author is never downloaded, and media erased
-// while it downloads is not kept.
+// Media of a page erased before D-098 and an erased account's profile
+// pictures are never downloaded, and a profile picture erased while it
+// downloads is not kept; the photos in an erased author's comments are
+// (D-098: their content stays).
 func TestDownloaderSkipsSuppressedMedia(t *testing.T) {
 	db := testenv.Postgres(t)
 	ctx := context.Background()
@@ -61,9 +63,10 @@ func TestDownloaderSkipsSuppressedMedia(t *testing.T) {
 	}
 
 	d := &Downloader{DB: db, S3: s3, Bucket: "media", Producer: prod, HTTP: cdn.Client(), TTL: time.Hour, MaxBytes: 1 << 20}
-	handle := func(id, path string, page int64, author []byte) {
+	const photo, picture = fbv1.MediaKind_MEDIA_KIND_PHOTO, fbv1.MediaKind_MEDIA_KIND_PROFILE_PIC
+	handle := func(id, path string, page int64, author []byte, kind fbv1.MediaKind) {
 		t.Helper()
-		m := &fbv1.Media{MediaId: id, FbMediaId: "f" + id[len(id)-1:], Variant: "orig", Kind: fbv1.MediaKind_MEDIA_KIND_PHOTO,
+		m := &fbv1.Media{MediaId: id, FbMediaId: "f" + id[len(id)-1:], Variant: "orig", Kind: kind,
 			OwnerType: "comment", PostId: 1, PageId: page, SourceUrl: cdn.URL + path, AuthorKey: author}
 		v, err := proto.Marshal(task.NewMedia("", m))
 		if err != nil {
@@ -73,13 +76,14 @@ func TestDownloaderSkipsSuppressedMedia(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	handle("00000000-0000-0000-0000-000000000001", "/page", 7, nil)
-	handle("00000000-0000-0000-0000-000000000002", "/author", 8, []byte{1, 2})
+	handle("00000000-0000-0000-0000-000000000001", "/page", 7, nil, photo)
+	handle("00000000-0000-0000-0000-000000000002", "/author", 8, []byte{1, 2}, picture)
 	if n := fetches.Load(); n != 0 {
 		t.Fatalf("suppressed media was fetched %d times", n)
 	}
-	handle("00000000-0000-0000-0000-000000000003", "/erased-meanwhile", 8, []byte{2, 3})
-	handle("00000000-0000-0000-0000-000000000004", "/kept", 8, []byte{3, 4})
+	handle("00000000-0000-0000-0000-000000000005", "/photo", 8, []byte{1, 2}, photo)
+	handle("00000000-0000-0000-0000-000000000003", "/erased-meanwhile", 8, []byte{2, 3}, picture)
+	handle("00000000-0000-0000-0000-000000000004", "/kept", 8, []byte{3, 4}, photo)
 
 	var stored []string
 	rows, err := db.Query(ctx, `SELECT media_id::text FROM media WHERE status = 'ready' ORDER BY 1`)
@@ -91,8 +95,8 @@ func TestDownloaderSkipsSuppressedMedia(t *testing.T) {
 		_ = rows.Scan(&id)
 		stored = append(stored, id)
 	}
-	if len(stored) != 1 || stored[0] != "00000000-0000-0000-0000-000000000004" {
-		t.Fatalf("stored %v, want only the kept media", stored)
+	if len(stored) != 2 || stored[0] != "00000000-0000-0000-0000-000000000004" || stored[1] != "00000000-0000-0000-0000-000000000005" {
+		t.Fatalf("stored %v, want the kept media and the erased author's photo", stored)
 	}
 	var objects int
 	for o := range s3.ListObjects(ctx, "media", minio.ListObjectsOptions{Recursive: true}) {
@@ -101,8 +105,8 @@ func TestDownloaderSkipsSuppressedMedia(t *testing.T) {
 		}
 		objects++
 	}
-	if objects != 1 {
-		t.Fatalf("%d objects in the bucket, want 1: one erased while it downloaded was kept", objects)
+	if objects != 2 {
+		t.Fatalf("%d objects in the bucket, want 2: one erased while it downloaded was kept", objects)
 	}
 }
 
@@ -294,7 +298,12 @@ func fakeS3(t *testing.T) *minio.Client {
 
 func mediaTask(t *testing.T, id, src string, author []byte) *kgo.Record {
 	t.Helper()
-	m := &fbv1.Media{MediaId: id, FbMediaId: "f" + id[len(id)-2:], Variant: "orig", Kind: fbv1.MediaKind_MEDIA_KIND_PHOTO,
+	return mediaTaskOf(t, id, src, author, fbv1.MediaKind_MEDIA_KIND_PHOTO)
+}
+
+func mediaTaskOf(t *testing.T, id, src string, author []byte, kind fbv1.MediaKind) *kgo.Record {
+	t.Helper()
+	m := &fbv1.Media{MediaId: id, FbMediaId: "f" + id[len(id)-2:], Variant: "orig", Kind: kind,
 		OwnerType: "comment", PostId: 1, PageId: 8, SourceUrl: src, AuthorKey: author}
 	v, err := proto.Marshal(task.NewMedia("", m))
 	if err != nil {
@@ -310,9 +319,9 @@ func mediaStatus(t *testing.T, db *pgxpool.Pool, id string) string {
 	return s
 }
 
-// A download that fails for good (the CDN answers 403) of media erased
-// while it was fetched writes no row back: it would keep the signed URL and
-// the author's key.
+// A download that fails for good (the CDN answers 403) of a profile
+// picture erased while it was fetched writes no row back: it would keep the
+// signed URL and the author's key.
 func TestFailedDownloadOfErasedMedia(t *testing.T) {
 	db := testenv.Postgres(t)
 	ctx := context.Background()
@@ -325,7 +334,7 @@ func TestFailedDownloadOfErasedMedia(t *testing.T) {
 	defer cdn.Close()
 	d := &Downloader{DB: db, S3: fakeS3(t), Bucket: "media", HTTP: cdn.Client(), TTL: time.Hour, MaxBytes: 1 << 20}
 	const id = "00000000-0000-0000-0000-0000000000e1"
-	if err := d.Handle(ctx, mediaTask(t, id, cdn.URL+"/p.jpg?oh=sig", []byte{4, 5})); err != nil {
+	if err := d.Handle(ctx, mediaTaskOf(t, id, cdn.URL+"/p.jpg?oh=sig", []byte{4, 5}, fbv1.MediaKind_MEDIA_KIND_PROFILE_PIC)); err != nil {
 		t.Fatal(err)
 	}
 	if s := mediaStatus(t, db, id); s != "" {

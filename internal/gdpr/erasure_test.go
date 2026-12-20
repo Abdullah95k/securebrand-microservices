@@ -3,11 +3,13 @@ package gdpr
 import (
 	"context"
 	"encoding/hex"
-	"strings"
+	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
@@ -23,8 +25,11 @@ func TestRetryAfter(t *testing.T) {
 	}
 }
 
-// A request that fails on a passing error stays pending and is retried
-// once its backoff is over; a request no retry can complete fails at once.
+// Apply runs requests; record (the default) leaves them alone. The first
+// pass needs no Kafka when there is no media to withdraw; the second
+// announces the request, so it waits for Kafka like any failing pass: it
+// stays pending and is retried once its backoff is over. A request no
+// retry can complete fails at once.
 func TestErasureRetries(t *testing.T) {
 	db := testenv.Postgres(t)
 	brokers := testenv.Kafka(t)
@@ -53,52 +58,66 @@ func TestErasureRetries(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	state := func(id uuid.UUID) (status string, attempts int, due bool) {
+	state := func(id uuid.UUID) (status string, passes, attempts int, due bool) {
 		t.Helper()
-		if err := db.QueryRow(ctx, `SELECT status, attempts, coalesce(next_attempt_at <= now(), true) FROM erasure_requests WHERE id = $1`,
-			id).Scan(&status, &attempts, &due); err != nil {
+		if err := db.QueryRow(ctx, `SELECT status, passes, attempts, coalesce(next_attempt_at <= now(), true) FROM erasure_requests WHERE id = $1`,
+			id).Scan(&status, &passes, &attempts, &due); err != nil {
 			t.Fatal(err)
 		}
 		return
 	}
+	makeDue := func(id uuid.UUID) {
+		t.Helper()
+		if _, err := db.Exec(ctx, `UPDATE erasure_requests SET next_attempt_at = now() - interval '1 second' WHERE id = $1`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply := func(p *kafka.Producer) {
+		t.Helper()
+		if err := (&Eraser{DB: db, Producer: p, Mode: ModeApply}).Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
 
-	if err := (&Eraser{DB: db, Producer: down}).Tick(ctx); err != nil {
+	if err := (&Eraser{DB: db, Producer: up}).Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if s, n, due := state(author); s != "pending" || n != 1 || due {
-		t.Fatalf("after a passing failure: %s, %d attempts, due %v", s, n, due)
+	if s, p, n, _ := state(author); s != "pending" || p != 0 || n != 0 {
+		t.Fatalf("record mode ran a request: %s, %d passes, %d attempts", s, p, n)
 	}
-	if s, n, _ := state(bogus); s != "failed" || n != 1 {
+
+	apply(down)
+	if s, p, n, due := state(author); s != "pending" || p != 1 || n != 0 || due {
+		t.Fatalf("after the first pass: %s, %d passes, %d attempts, due %v", s, p, n, due)
+	}
+	if s, _, n, _ := state(bogus); s != "failed" || n != 1 {
 		t.Fatalf("an invalid request: %s, %d attempts", s, n)
+	}
+	makeDue(author)
+	apply(down)
+	if s, p, n, due := state(author); s != "pending" || p != 1 || n != 1 || due {
+		t.Fatalf("after a passing failure: %s, %d passes, %d attempts, due %v", s, p, n, due)
 	}
 
 	// Not due yet: nothing happens, even with Kafka back.
-	if err := (&Eraser{DB: db, Producer: up}).Tick(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if s, n, _ := state(author); s != "pending" || n != 1 {
+	apply(up)
+	if s, _, n, _ := state(author); s != "pending" || n != 1 {
 		t.Fatalf("retried before its backoff: %s, %d", s, n)
 	}
-	if _, err := db.Exec(ctx, `UPDATE erasure_requests SET next_attempt_at = now() - interval '1 second' WHERE id = $1`, author); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&Eraser{DB: db, Producer: up}).Tick(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if s, _, _ := state(author); s != "done" {
-		t.Fatalf("after the retry: %s", s)
+	makeDue(author)
+	apply(up)
+	if s, p, _, _ := state(author); s != "done" || p != 2 {
+		t.Fatalf("after the retry: %s, %d passes", s, p)
 	}
 
 	// The last allowed attempt fails the request for good.
 	last := uuid.New()
-	if _, err := db.Exec(ctx, `INSERT INTO erasure_requests (id, subject_type, author_key, input, status, attempts)
-		VALUES ($1, 'author', '\x0103'::bytea, '{}', 'pending', $2)`, last, MaxErasureAttempts-1); err != nil {
+	if _, err := db.Exec(ctx, `INSERT INTO erasure_requests (id, subject_type, author_key, input, status, passes, attempts)
+		VALUES ($1, 'author', '\x0103'::bytea, '{}', 'pending', 1, $2)`, last, MaxErasureAttempts-1); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&Eraser{DB: db, Producer: down}).Tick(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if s, n, _ := state(last); s != "failed" || n != MaxErasureAttempts {
+	apply(down)
+	if s, _, n, _ := state(last); s != "failed" || n != MaxErasureAttempts {
 		t.Fatalf("after the last attempt: %s, %d", s, n)
 	}
 }
@@ -154,10 +173,83 @@ func TestGuardWaitsForErasure(t *testing.T) {
 	}
 }
 
-// An author erasure deletes the author's media even when the comment isn't
-// stored yet, and scrubs the author's mentions in other people's text; a
-// page erasure deletes the page's comments and metrics through its posts.
-func TestErasureReachesEverything(t *testing.T) {
+// recorder is a Republisher that records what it was given; fail makes
+// Republish fail, as when Kafka is down.
+type recorder struct {
+	fail            error
+	posts, comments []int64
+	accounts        []int64
+	refs            [][]string
+}
+
+func (r *recorder) Republish(_ context.Context, ch *Changed, _ time.Time) (int, error) {
+	if r.fail != nil {
+		return 0, r.fail
+	}
+	r.posts, r.comments = append(r.posts, ch.PostIDs...), append(r.comments, ch.CommentIDs...)
+	return len(ch.PostIDs) + len(ch.CommentIDs), nil
+}
+
+func (r *recorder) Tombstone(_ context.Context, account int64, refs []string) error {
+	r.accounts, r.refs = append(r.accounts, account), append(r.refs, refs)
+	return nil
+}
+
+type query struct {
+	sql  string
+	args []any
+}
+
+func run(t *testing.T, db *pgxpool.Pool, qs ...query) {
+	t.Helper()
+	for _, q := range qs {
+		if _, err := db.Exec(context.Background(), q.sql, q.args...); err != nil {
+			t.Fatalf("%s: %v", q.sql, err)
+		}
+	}
+}
+
+// check runs count queries and reports those that differ from want.
+func check(t *testing.T, db *pgxpool.Pool, want int, qs ...query) {
+	t.Helper()
+	for _, q := range qs {
+		var n int
+		if err := db.QueryRow(context.Background(), q.sql, q.args...).Scan(&n); err != nil || n != want {
+			t.Errorf("%s %v = %d (%v), want %d", q.sql, q.args, n, err, want)
+		}
+	}
+}
+
+// pass runs the passes that are due, then makes every pending request due.
+func pass(t *testing.T, db *pgxpool.Pool, e *Eraser) {
+	t.Helper()
+	if err := e.Tick(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	run(t, db, query{sql: `UPDATE erasure_requests SET next_attempt_at = now() - interval '1 second' WHERE status = 'pending'`})
+}
+
+func replacement(t *testing.T, db *pgxpool.Pool, where string, args ...any) string {
+	t.Helper()
+	var rep string
+	if err := db.QueryRow(context.Background(), `SELECT replacement_id FROM erasure_requests WHERE `+where, args...).Scan(&rep); err != nil {
+		t.Fatal(err)
+	}
+	if !IsReplacement(rep) {
+		t.Fatalf("replacement %q", rep)
+	}
+	return rep
+}
+
+// D-098: an erasure deletes the account's personal data and keeps its
+// content under its replacement ID. The person (100001): their commenter
+// profile and profile picture go; their comment and its photo, the post
+// they wrote on another page, their co-authorship and their mentions stay,
+// naming the replacement. The page (8): its profile and history, cover,
+// schedule and discovery rows go; its posts, their comments, metrics and
+// photos stay, under the page's stand-in number. A pass whose republishing
+// failed is retried and finds again what it had rewritten.
+func TestErasureKeepsContentUnderTheReplacement(t *testing.T) {
 	db := testenv.Postgres(t)
 	ctx := context.Background()
 	prod, err := kafka.NewProducer(kafka.ClientConfig{Brokers: testenv.Kafka(t), TopicPrefix: testenv.TopicPrefix()})
@@ -165,100 +257,136 @@ func TestErasureReachesEverything(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer prod.Close()
+	key := []byte("secret")
+	person := AuthorKey(key, "100001")
 	created := time.Now().UTC().Add(-time.Hour)
 	for _, table := range []string{"posts", "comments"} {
 		if err := store.EnsurePartitionFor(ctx, db, table, created); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := store.EnsurePartitionFor(ctx, db, "post_metrics", time.Now()); err != nil {
-		t.Fatal(err)
+	for _, table := range []string{"post_metrics", "page_snapshots"} {
+		if err := store.EnsurePartitionFor(ctx, db, table, time.Now()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	mention := `[{"offset":0,"length":6,"entity_type":"User","entity_id":"100001","name":"Erased","url":"u"},{"entity_type":"User","entity_id":"100002","name":"Kept"}]`
-	for _, q := range []string{
-		`INSERT INTO posts (post_created_at, post_id, page_id, post_type, text, text_ranges, content_hash, first_seen_at, last_seen_at)
-			VALUES ($1, 1, 9, 'status', 'hi Erased', $2, '\x01', now(), now()), ($1, 2, 8, 'status', 'other page', NULL, '\x01', now(), now())`,
-		// A post the erased person co-authored, beside a page and another person.
-		`INSERT INTO posts (post_created_at, post_id, page_id, post_type, coauthors, content_hash, first_seen_at, last_seen_at)
-			VALUES ($1, 3, 7, 'status', '[{"id":"100064000000505","type":"Page"},{"id":"100001","name":"Erased","type":"User"},{"id":"100002","type":"User"}]', '\x01', now(), now())`,
-		// The erased person's profile, as the mention checker read it.
-		`INSERT INTO pages (page_id, name, kind, scope) VALUES (100001, 'Erased', 'profile', 'not_monitored')`,
-		`INSERT INTO post_index (post_id, page_id, post_created_at) VALUES (1, 9, $1), (2, 8, $1)`,
-		`INSERT INTO comments (post_created_at, post_id, comment_id, page_id, depth, author_key, text, text_ranges, content_hash, first_seen_at, last_seen_at)
-			VALUES ($1, 1, 10, 9, 0, '\xbb', 'Erased: thanks', $2, '\x01', now(), now()), ($1, 2, 20, 8, 0, '\xbb', 'stays', NULL, '\x01', now(), now()),
-				($1, 1, 11, 9, 0, '\xaa', 'the erased author, in the thread', NULL, '\x01', now(), now())`,
-		`INSERT INTO post_metrics (post_id, captured_at, page_id) VALUES (1, now(), 9), (2, now(), 8)`,
-		`INSERT INTO media (media_id, fb_media_id, variant, kind, owner_type, comment_id, page_id, status, author_key, alt_text)
-			VALUES ('00000000-0000-0000-0000-0000000000a1', 'f', 'orig', 'photo', 'comment', 999, 7, 'discovered', '\xaa', 'a person smiling')`,
+	run(t, db,
+		query{`INSERT INTO posts (post_created_at, post_id, page_id, post_type, text, text_ranges, content_hash, first_seen_at, last_seen_at)
+			VALUES ($1, 1, 9, 'status', 'hi Erased', $2, '\x01', now(), now())`, []any{created, mention}},
+		query{`INSERT INTO posts (post_created_at, post_id, page_id, post_type, text, permalink, story_id, extra, content_hash, first_seen_at, last_seen_at)
+			VALUES ($1, 2, 8, 'status', 'the page speaks', 'https://www.facebook.com/Brand8/posts/2', 's2', '{"k":1}', '\x01', now(), now())`, []any{created}},
+		// A post the person co-authored, beside a page and another person,
+		// and one they wrote on another page.
+		query{`INSERT INTO posts (post_created_at, post_id, page_id, post_type, coauthors, content_hash, first_seen_at, last_seen_at)
+			VALUES ($1, 3, 7, 'status', '[{"id":"100064000000505","type":"Page"},{"id":"100001","name":"Erased","type":"User"},{"id":"100002","type":"User"}]', '\x01', now(), now())`, []any{created}},
+		query{`INSERT INTO posts (post_created_at, post_id, page_id, post_type, text, author_id, author_name, author_url, content_hash, first_seen_at, last_seen_at)
+			VALUES ($1, 4, 7, 'status', 'my words', '100001', 'Erased', 'https://www.facebook.com/erased', '\x01', now(), now())`, []any{created}},
+		query{`INSERT INTO post_index (post_id, page_id, post_created_at) VALUES (1, 9, $1), (2, 8, $1), (3, 7, $1), (4, 7, $1)`, []any{created}},
+		query{`INSERT INTO comments (post_created_at, post_id, comment_id, page_id, depth, author_key, author_id, text, text_ranges, url, extra, content_hash, first_seen_at, last_seen_at)
+			VALUES ($1, 1, 10, 9, 0, '\xbb', NULL, 'Erased: thanks', $2, NULL, NULL, '\x01', now(), now()),
+				($1, 2, 20, 8, 0, '\xbb', NULL, 'on the page', NULL, 'https://www.facebook.com/Brand8/posts/2?comment_id=20', NULL, '\x01', now(), now()),
+				($1, 1, 11, 9, 0, $3, '100001', 'the person, in the thread', NULL, NULL, '{"k":1}', '\x01', now(), now())`, []any{created, mention, person}},
+		query{`INSERT INTO comment_authors (author_key, author_id, name, profile_url, avatar_url, first_seen_at, last_seen_at)
+			VALUES ($1, '100001', 'Erased', 'https://www.facebook.com/erased', 'https://example.com/a.jpg', now(), now())`, []any{person}},
+		query{`INSERT INTO post_metrics (post_id, captured_at, page_id) VALUES (1, now(), 9), (2, now(), 8)`, nil},
+		query{`INSERT INTO pages (page_id, name, kind, scope) VALUES (100001, 'Erased', 'profile', 'not_monitored')`, nil},
+		query{`INSERT INTO pages (page_id, vanity, name) VALUES (8, 'Brand8', 'Brand')`, nil},
+		query{`INSERT INTO page_snapshots (page_id, captured_at, name) VALUES (8, now(), 'Brand')`, nil},
+		query{`INSERT INTO media (media_id, fb_media_id, variant, kind, owner_type, owner_id, post_id, comment_id, page_id, status, author_key) VALUES
+			('00000000-0000-0000-0000-0000000000a1', 'f1', 'orig', 'profile_pic', 'account', 100001, NULL, NULL, NULL, 'discovered', $1),
+			('00000000-0000-0000-0000-0000000000a2', 'f2', 'orig', 'photo', 'comment', NULL, NULL, 11, 9, 'discovered', $1),
+			('00000000-0000-0000-0000-0000000000a3', 'f3', 'orig', 'cover', 'page', 8, NULL, NULL, 8, 'discovered', NULL),
+			('00000000-0000-0000-0000-0000000000a4', 'f4', 'orig', 'photo', 'post', NULL, 2, NULL, 8, 'discovered', NULL)`, []any{person}},
 		// Page 8, scheduled under its vanity (before its id was known) and
 		// under its id, with a job that names it by vanity.
-		`INSERT INTO pages (page_id, vanity, name) VALUES (8, 'Brand8', 'Brand')`,
-		`INSERT INTO page_schedule (page_ref, page_id, interval_seconds, next_run_at) VALUES ('v:brand8', NULL, 3600, now()), ('id:8', 8, 3600, now())`,
-		`INSERT INTO jobs (job_id, kind, lane, mode, page_ref, params, status) VALUES (gen_random_uuid(), 'scheduled', 1, 'full', 'v:brand8', '{}', 'completed')`,
+		query{`INSERT INTO page_schedule (page_ref, page_id, interval_seconds, next_run_at) VALUES ('v:brand8', NULL, 3600, now()), ('id:8', 8, 3600, now())`, nil},
+		query{`INSERT INTO jobs (job_id, kind, lane, mode, page_ref, params, status) VALUES (gen_random_uuid(), 'scheduled', 1, 'full', 'v:brand8', '{}', 'completed')`, nil},
 		// Discovery's mentions of page 8 (by id, by its vanity) and of another.
-		`INSERT INTO discovery_keywords (id, term, normalized, language) VALUES (1, 'Erbil', 'erbil', 'en')`,
-		`INSERT INTO discovery_mentions (keyword_id, post_fb_id, owner_id, owner_ref, owner_kind, page_ref, matched_existing)
+		query{`INSERT INTO discovery_keywords (id, term, normalized, language) VALUES (1, 'Erbil', 'erbil', 'en')`, nil},
+		query{`INSERT INTO discovery_mentions (keyword_id, post_fb_id, owner_id, owner_ref, owner_kind, page_ref, matched_existing)
 			VALUES (1, 'p1', 8, 'id:8', 'page', 'id:8', true), (1, 'p2', NULL, 'v:brand8', 'page', 'v:brand8', true),
-				(1, 'p3', 7, 'v:other', 'page', 'v:other', false)`,
-	} {
-		var args []any
-		if strings.Contains(q, "$2") {
-			args = []any{created, mention}
-		} else if strings.Contains(q, "$1") {
-			args = []any{created}
-		}
-		if _, err := db.Exec(ctx, q, args...); err != nil {
-			t.Fatalf("%s: %v", q, err)
-		}
-	}
-	for _, q := range []string{
-		// The author row is already gone (a retry after the transaction that
-		// deleted it): the Facebook id comes from the request.
-		`INSERT INTO erasure_requests (id, subject_type, author_key, input, status) VALUES (gen_random_uuid(), 'author', '\xaa', '{"author_id":"100001"}', 'pending')`,
-		`INSERT INTO erasure_requests (id, subject_type, page_id, input, status) VALUES (gen_random_uuid(), 'page', 8, '{}', 'pending')`,
-	} {
-		if _, err := db.Exec(ctx, q); err != nil {
-			t.Fatal(err)
+				(1, 'p3', 7, 'v:other', 'page', 'v:other', false)`, nil},
+		// The person's request (their commenter row has their id) and the page's.
+		query{`INSERT INTO erasure_requests (id, subject_type, author_key, input, status) VALUES (gen_random_uuid(), 'author', $1, '{}', 'pending')`, []any{person}},
+		query{`INSERT INTO erasure_requests (id, subject_type, page_id, input, status) VALUES (gen_random_uuid(), 'page', 8, '{}', 'pending')`, nil},
+	)
+
+	rec := &recorder{fail: errors.New("kafka is down")}
+	e := &Eraser{DB: db, Producer: prod, HMACKey: key, Mode: ModeApply, Republisher: rec}
+	pass(t, db, e)
+	check(t, db, 2, query{`SELECT count(*) FROM erasure_requests WHERE status = 'pending' AND passes = 0 AND attempts = 1`, nil})
+	rec.fail = nil
+	pass(t, db, e)
+	check(t, db, 2, query{`SELECT count(*) FROM erasure_requests WHERE status = 'pending' AND passes = 1 AND attempts = 0`, nil})
+	for _, id := range []int64{1, 2, 3, 4} {
+		if !slices.Contains(rec.posts, id) {
+			t.Errorf("post %d not republished: %v", id, rec.posts)
 		}
 	}
-	// The second tick runs the page erasure the first queued for the
-	// profile the mention checker read.
-	for range 2 {
-		if err := (&Eraser{DB: db, Producer: prod}).Tick(ctx); err != nil {
-			t.Fatal(err)
+	for _, id := range []int64{10, 11, 20} {
+		if !slices.Contains(rec.comments, id) {
+			t.Errorf("comment %d not republished: %v", id, rec.comments)
 		}
 	}
-	for q, want := range map[string]int{
-		`SELECT count(*) FROM erasure_requests WHERE status = 'done'`:     3,
-		`SELECT count(*) FROM erasure_requests WHERE input ? 'author_id'`: 0,
-		`SELECT count(*) FROM media`:                                      0,
-		`SELECT count(*) FROM comments WHERE comment_id = 10 AND text_ranges->0->>'entity_id' IS NULL
-			AND text_ranges->0->>'name' IS NULL AND text_ranges->1->>'entity_id' = '100002' AND text = 'Erased: thanks'`: 1,
-		`SELECT count(*) FROM posts WHERE post_id = 1 AND text_ranges->0->>'entity_id' IS NULL AND text_ranges->0->>'offset' = '0'`: 1,
-		`SELECT count(*) FROM comments WHERE page_id = 8`:                                  0,
-		`SELECT count(*) FROM post_metrics WHERE page_id = 8`:                              0,
-		`SELECT count(*) FROM post_metrics WHERE page_id = 9`:                              1,
-		`SELECT count(*) FROM comments WHERE page_id = 9`:                                  2,
-		`SELECT count(*) FROM page_schedule WHERE enabled`:                                 0,
-		`SELECT count(*) FROM page_schedule WHERE page_ref LIKE 'v:%'`:                     0,
-		`SELECT count(*) FROM page_schedule WHERE page_ref = 'id:8'`:                       1,
-		`SELECT count(*) FROM jobs WHERE page_ref = 'id:8'`:                                1,
-		`SELECT count(*) FROM pages WHERE page_id = 8 AND vanity IS NULL AND name IS NULL`: 1,
-		`SELECT count(*) FROM discovery_mentions`:                                          1,
-		`SELECT count(*) FROM posts WHERE post_id = 3 AND jsonb_array_length(coauthors) = 2
-			AND NOT coauthors @> '[{"id":"100001"}]'`: 1,
-		`SELECT count(*) FROM pages WHERE page_id = 100001 AND name IS NULL`: 1,
-	} {
-		var n int
-		if err := db.QueryRow(ctx, q).Scan(&n); err != nil || n != want {
-			t.Errorf("%s = %d (%v), want %d", q, n, err, want)
-		}
+	if !slices.Contains(rec.accounts, 100001) || !slices.Contains(rec.accounts, 8) {
+		t.Errorf("tombstones: %v", rec.accounts)
 	}
+	pass(t, db, e)
+
+	repP, rep8 := replacement(t, db, `subject_type = 'author'`), replacement(t, db, `subject_type = 'page'`)
+	if repP == rep8 {
+		t.Fatal("two accounts share a replacement")
+	}
+	synP, syn8 := SyntheticID(repP), SyntheticID(rep8)
+	check(t, db, 2, query{`SELECT count(*) FROM erasure_requests WHERE status = 'done' AND passes = 2
+		AND NOT input ?| array['author_id', 'account_ref', 'refs'] AND stats ? 'first' AND stats ? 'second'`, nil})
+	check(t, db, 1,
+		query{`SELECT count(*) FROM suppression WHERE subject_type = 'author' AND subject_key = $1 AND replacement_id = $2 AND synthetic_id = $3`,
+			[]any{hexKey(person), repP, synP}},
+		query{`SELECT count(*) FROM suppression WHERE subject_type = 'author' AND subject_key = $1 AND replacement_id = $2 AND synthetic_id = $3`,
+			[]any{hexKey(AccountKey(key, 8)), rep8, syn8}},
+		// The person's content, naming the replacement.
+		query{`SELECT count(*) FROM comments WHERE comment_id = 11 AND author_id = $1 AND extra IS NULL AND text = 'the person, in the thread'`, []any{repP}},
+		query{`SELECT count(*) FROM comments WHERE comment_id = 10 AND text_ranges->0->>'entity_id' = $1 AND NOT text_ranges->0 ?| array['name', 'url']
+			AND text_ranges->0->>'offset' = '0' AND text_ranges->1->>'entity_id' = '100002' AND text = 'Erased: thanks'`, []any{repP}},
+		query{`SELECT count(*) FROM posts WHERE post_id = 1 AND text_ranges->0->>'entity_id' = $1 AND text = 'hi Erased'`, []any{repP}},
+		query{`SELECT count(*) FROM posts WHERE post_id = 3 AND jsonb_array_length(coauthors) = 3
+			AND coauthors->1 = jsonb_build_object('id', $1::text, 'type', 'User') AND coauthors->>2 IS NOT NULL`, []any{repP}},
+		query{`SELECT count(*) FROM posts WHERE post_id = 4 AND page_id = 7 AND author_id = $1 AND author_name IS NULL AND author_url IS NULL
+			AND text = 'my words'`, []any{repP}},
+		query{`SELECT count(*) FROM media WHERE media_id = '00000000-0000-0000-0000-0000000000a2' AND page_id = 9`, nil},
+		// The page's content, under its stand-in number.
+		query{`SELECT count(*) FROM posts WHERE post_id = 2 AND page_id = $1 AND permalink = 'https://www.facebook.com/2' AND story_id IS NULL
+			AND extra IS NULL AND text = 'the page speaks'`, []any{syn8}},
+		query{`SELECT count(*) FROM post_index WHERE post_id = 2 AND page_id = $1`, []any{syn8}},
+		query{`SELECT count(*) FROM post_metrics WHERE page_id = $1`, []any{syn8}},
+		query{`SELECT count(*) FROM post_metrics WHERE page_id = 9`, nil},
+		query{`SELECT count(*) FROM comments WHERE comment_id = 20 AND page_id = $1 AND url = 'https://www.facebook.com/2?comment_id=20'
+			AND text = 'on the page'`, []any{syn8}},
+		query{`SELECT count(*) FROM media WHERE media_id = '00000000-0000-0000-0000-0000000000a4' AND page_id = $1`, []any{syn8}},
+		query{`SELECT count(*) FROM jobs WHERE page_ref = $1 AND page_id = $2`, []any{rep8, syn8}},
+		query{`SELECT count(*) FROM discovery_mentions WHERE owner_ref = 'v:other'`, nil},
+	)
+	// Their personal data, and every trace of their plain ids.
+	check(t, db, 0,
+		query{`SELECT count(*) FROM pages`, nil},
+		query{`SELECT count(*) FROM page_snapshots`, nil},
+		query{`SELECT count(*) FROM comment_authors`, nil},
+		query{`SELECT count(*) FROM media WHERE kind IN ('profile_pic', 'cover')`, nil},
+		query{`SELECT count(*) FROM page_schedule`, nil},
+		query{`SELECT count(*) FROM discovery_mentions WHERE owner_ref <> 'v:other'`, nil},
+		query{`SELECT count(*) FROM posts WHERE page_id = 8 OR author_id = '100001' OR coauthors @> '[{"id":"100001"}]'
+			OR text_ranges @> '[{"entity_id":"100001"}]' OR author_name IS NOT NULL`, nil},
+		query{`SELECT count(*) FROM comments WHERE page_id = 8 OR author_id = '100001' OR text_ranges @> '[{"entity_id":"100001"}]'`, nil},
+		query{`SELECT count(*) FROM post_metrics WHERE page_id = 8`, nil},
+		query{`SELECT count(*) FROM jobs WHERE page_ref LIKE 'v:%' OR page_id = 8`, nil},
+	)
 }
 
-// An erasure that couldn't send a media's deletion event leaves the row as
-// it was, so the retried erasure finds the media again, sends it, and
-// deletes the row.
+// An erasure that couldn't send a profile picture's deletion event leaves
+// the row as it was, so the retried pass finds the picture again, sends
+// it, and deletes the row. The photo in the author's comment stays.
 func TestErasureMediaEventsAreNotLost(t *testing.T) {
 	db := testenv.Postgres(t)
 	ctx := context.Background()
@@ -272,129 +400,130 @@ func TestErasureMediaEventsAreNotLost(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer up.Close()
-	for _, q := range []string{
-		`INSERT INTO media (media_id, fb_media_id, variant, kind, owner_type, page_id, status, author_key, s3_bucket, s3_key)
-			VALUES ('00000000-0000-0000-0000-0000000000b1', 'f', 'orig', 'photo', 'comment', 7, 'ready', '\xcc', 'media', 'media/00/b1.jpg')`,
-		`INSERT INTO erasure_requests (id, subject_type, author_key, input, status) VALUES (gen_random_uuid(), 'author', '\xcc', '{}', 'pending')`,
-	} {
-		if _, err := db.Exec(ctx, q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	status := func() (media, request string) {
-		_ = db.QueryRow(ctx, `SELECT status FROM media`).Scan(&media)
-		_ = db.QueryRow(ctx, `SELECT status FROM erasure_requests`).Scan(&request)
+	run(t, db,
+		query{`INSERT INTO media (media_id, fb_media_id, variant, kind, owner_type, page_id, status, author_key, s3_bucket, s3_key) VALUES
+			('00000000-0000-0000-0000-0000000000b1', 'f1', 'orig', 'profile_pic', 'account', NULL, 'ready', '\xcc', 'media', 'media/00/b1.jpg'),
+			('00000000-0000-0000-0000-0000000000b2', 'f2', 'orig', 'photo', 'comment', 7, 'ready', '\xcc', 'media', 'media/00/b2.jpg')`, nil},
+		query{`INSERT INTO erasure_requests (id, subject_type, author_key, input, status) VALUES (gen_random_uuid(), 'author', '\xcc', '{}', 'pending')`, nil},
+	)
+	status := func() (picture, photo, request string, passes int) {
+		_ = db.QueryRow(ctx, `SELECT status FROM media WHERE kind = 'profile_pic'`).Scan(&picture)
+		_ = db.QueryRow(ctx, `SELECT status FROM media WHERE kind = 'photo'`).Scan(&photo)
+		_ = db.QueryRow(ctx, `SELECT status, passes FROM erasure_requests`).Scan(&request, &passes)
 		return
 	}
-	if err := (&Eraser{DB: db, Producer: down}).Tick(ctx); err != nil {
-		t.Fatal(err)
+	pass(t, db, &Eraser{DB: db, Producer: down, Mode: ModeApply})
+	if m, p, r, n := status(); m != "ready" || p != "ready" || r != "pending" || n != 0 {
+		t.Fatalf("with Kafka down: picture %q, photo %q, request %q after %d passes", m, p, r, n)
 	}
-	if m, r := status(); m != "ready" || r != "pending" {
-		t.Fatalf("with Kafka down: media %q, request %q", m, r)
-	}
-	if _, err := db.Exec(ctx, `UPDATE erasure_requests SET next_attempt_at = now()`); err != nil {
-		t.Fatal(err)
-	}
-	if err := (&Eraser{DB: db, Producer: up}).Tick(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if m, r := status(); m != "" || r != "done" {
-		t.Fatalf("after the retry: media %q, request %q", m, r)
+	pass(t, db, &Eraser{DB: db, Producer: up, Mode: ModeApply})
+	if m, p, r, n := status(); m != "" || p != "ready" || r != "pending" || n != 1 {
+		t.Fatalf("after the retry: picture %q, photo %q, request %q after %d passes", m, p, r, n)
 	}
 }
 
-// An author erasure removes the person from the mentions flow: their rows
-// by id and by every vanity name the list knew them by (or the request's
-// profile link), those names suppressed (keyed), and a profile of theirs the
-// flow added erased as a page. A page erasure removes the page's rows and
-// its mentions of others. Other accounts stay.
+// An erasure removes the account from the mentions flow: its rows by id and
+// by every handle the flow knew it by (or the request named), its profile
+// and schedule, and those handles suppressed (keyed) under its
+// replacement. The second pass finds what came in since by the references
+// the first kept, and the request drops them once done. A page's mentions
+// of others stay, under its stand-in number; other accounts stay.
 func TestErasureCoversMentions(t *testing.T) {
 	db := testenv.Postgres(t)
-	brokers := testenv.Kafka(t)
-	ctx := context.Background()
-	prod, err := kafka.NewProducer(kafka.ClientConfig{Brokers: brokers, TopicPrefix: testenv.TopicPrefix()})
+	prod, err := kafka.NewProducer(kafka.ClientConfig{Brokers: testenv.Kafka(t), TopicPrefix: testenv.TopicPrefix()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer prod.Close()
 	key := []byte("secret")
-	e := &Eraser{DB: db, Producer: prod, HMACKey: key}
-	const person, page, other = int64(100000000000111), int64(100064000000222), int64(100000000000333)
-	for _, q := range []string{
-		`INSERT INTO checked_accounts (account_ref, account_id, source, status, first_seen_at, last_seen_at) VALUES
+	e := &Eraser{DB: db, Producer: prod, HMACKey: key, Mode: ModeApply}
+	const page, other = int64(100064000000222), int64(100000000000333)
+	run(t, db,
+		query{`INSERT INTO checked_accounts (account_ref, account_id, source, status, first_seen_at, last_seen_at) VALUES
 			('id:100000000000111', 100000000000111, 'mention', 'public', now(), now()),
 			('v:the.person', 100000000000111, 'mention', 'private', now(), now()),
 			('v:linked.only', NULL, 'mention', 'unchecked', now(), now()),
 			('id:100064000000222', 100064000000222, 'mention', 'listed', now(), now()),
 			('v:the.page', NULL, 'mention', 'unchecked', now(), now()),
-			('id:100000000000333', 100000000000333, 'mention', 'unchecked', now(), now())`,
-		`UPDATE checked_accounts SET pages = 2 WHERE account_ref = 'id:100000000000333'`,
-		`INSERT INTO mention_pages (account_ref, page_id, mentions, last_seen_at) VALUES
-			('v:the.person', 9, 1, now()), ('id:100000000000333', 100064000000222, 1, now()), ('id:100000000000333', 9, 1, now())`,
-		`INSERT INTO mention_events (account_ref, account_id, kind, via, page_id, post_id, seen_at) VALUES
-			('v:the.person', NULL, 'profile', 'link', 9, 1, now()), ('id:100000000000333', 100000000000333, 'profile', 'tag', 100064000000222, 2, now())`,
-		`INSERT INTO pages (page_id, vanity, status) VALUES (100064000000222, 'The.Page', 'active')`,
-		`INSERT INTO page_schedule (page_ref, page_id, interval_seconds, next_run_at, source) VALUES
-			('id:100000000000111', 100000000000111, 3600, now(), 'mention'), ('v:linked.only', NULL, 3600, now(), 'mention')`,
-	} {
-		if _, err := db.Exec(ctx, q); err != nil {
-			t.Fatal(err)
-		}
-	}
-	count := func(q string, args ...any) int {
-		t.Helper()
-		var n int
-		if err := db.QueryRow(ctx, q, args...).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
-	}
+			('id:100000000000333', 100000000000333, 'mention', 'unchecked', now(), now())`, nil},
+		query{`UPDATE checked_accounts SET pages = 2 WHERE account_ref = 'id:100000000000333'`, nil},
+		query{`INSERT INTO mention_pages (account_ref, page_id, mentions, last_seen_at) VALUES
+			('v:the.person', 9, 1, now()), ('id:100000000000333', 100064000000222, 1, now()), ('id:100000000000333', 9, 1, now())`, nil},
+		query{`INSERT INTO mention_events (account_ref, account_id, kind, via, page_id, post_id, seen_at) VALUES
+			('v:the.person', NULL, 'profile', 'link', 9, 1, now()), ('id:100000000000333', 100000000000333, 'profile', 'tag', 100064000000222, 2, now())`, nil},
+		query{`INSERT INTO pages (page_id, vanity, status) VALUES (100064000000222, 'The.Page', 'active'), (100000000000111, 'The.Person', 'active')`, nil},
+		query{`INSERT INTO page_schedule (page_ref, page_id, interval_seconds, next_run_at, source) VALUES
+			('id:100000000000111', 100000000000111, 3600, now(), 'mention'), ('v:linked.only', NULL, 3600, now(), 'mention')`, nil},
+	)
 	request := func(subject string, authorKey []byte, pageID *int64, input string) {
 		t.Helper()
-		if _, err := db.Exec(ctx, `INSERT INTO erasure_requests (id, subject_type, author_key, page_id, input, status)
-			VALUES ($1, $2, $3, $4, $5, 'pending')`, uuid.New(), subject, authorKey, pageID, input); err != nil {
-			t.Fatal(err)
-		}
-		if err := e.Tick(ctx); err != nil {
-			t.Fatal(err)
-		}
+		run(t, db, query{`INSERT INTO erasure_requests (id, subject_type, author_key, page_id, input, status)
+			VALUES ($1, $2, $3, $4, $5, 'pending')`, []any{uuid.New(), subject, authorKey, pageID, input}})
 	}
+
 	request("author", AuthorKey(key, "100000000000111"), nil, `{"author_id": "100000000000111"}`)
-	if n := count(`SELECT count(*) FROM checked_accounts WHERE account_ref IN ('id:100000000000111', 'v:the.person')`); n != 0 {
-		t.Fatalf("%d of the person's rows kept", n)
-	}
-	if n := count(`SELECT count(*) FROM mention_pages WHERE account_ref = 'v:the.person'`) +
-		count(`SELECT count(*) FROM mention_events WHERE account_ref = 'v:the.person'`); n != 0 {
-		t.Fatal("the person's counts or events kept")
-	}
-	if n := count(`SELECT count(*) FROM suppression WHERE subject_type = 'author' AND subject_key = $1`,
-		hexKey(RefKey(key, "v:the.person"))); n != 1 {
-		t.Fatal("the person's vanity is not suppressed")
-	}
-	if n := count(`SELECT count(*) FROM erasure_requests WHERE subject_type = 'page' AND page_id = $1 AND status = 'pending'`, person); n != 1 {
-		t.Fatal("the profile the flow added is not queued for a page erasure")
-	}
+	pass(t, db, e)
+	rep := replacement(t, db, `author_key = $1`, AuthorKey(key, "100000000000111"))
+	check(t, db, 0,
+		query{`SELECT count(*) FROM checked_accounts WHERE account_ref IN ('id:100000000000111', 'v:the.person')`, nil},
+		query{`SELECT count(*) FROM mention_pages WHERE account_ref = 'v:the.person'`, nil},
+		query{`SELECT count(*) FROM mention_events WHERE account_ref = 'v:the.person'`, nil},
+		query{`SELECT count(*) FROM pages WHERE page_id = 100000000000111`, nil},
+		query{`SELECT count(*) FROM page_schedule WHERE page_ref = 'id:100000000000111'`, nil},
+	)
+	check(t, db, 1, query{`SELECT count(*) FROM suppression WHERE subject_type = 'author' AND subject_key = $1 AND replacement_id = $2`,
+		[]any{hexKey(RefKey(key, "v:the.person")), rep}})
+	// The mention checker saw the person's link again before the second pass.
+	run(t, db, query{`INSERT INTO checked_accounts (account_ref, source, status, first_seen_at, last_seen_at)
+		VALUES ('v:the.person', 'mention', 'unchecked', now(), now())`, nil})
+	pass(t, db, e)
+	check(t, db, 0, query{`SELECT count(*) FROM checked_accounts WHERE account_ref = 'v:the.person'`, nil})
+	check(t, db, 1, query{`SELECT count(*) FROM erasure_requests WHERE status = 'done' AND NOT input ?| array['author_id', 'refs']`, nil})
+
 	// A person known by a link only: the request names it.
 	request("author", RefKey(key, "v:linked.only"), nil, `{"account_ref": "v:linked.only"}`)
-	if n := count(`SELECT count(*) FROM checked_accounts WHERE account_ref = 'v:linked.only'`) +
-		count(`SELECT count(*) FROM page_schedule WHERE page_ref = 'v:linked.only'`); n != 0 {
-		t.Fatal("a person known by a link only is kept")
-	}
-	// The page: its rows, by id and vanity, and its mentions of others.
+	pass(t, db, e)
+	pass(t, db, e)
+	check(t, db, 0,
+		query{`SELECT count(*) FROM checked_accounts WHERE account_ref = 'v:linked.only'`, nil},
+		query{`SELECT count(*) FROM page_schedule WHERE page_ref = 'v:linked.only'`, nil},
+	)
+
+	// The page: its rows, by id and vanity, go; its mentions of others stay.
 	pid := page
 	request("page", nil, &pid, `{"page_id": 100064000000222}`)
-	if n := count(`SELECT count(*) FROM checked_accounts WHERE account_ref IN ('id:100064000000222', 'v:the.page')`); n != 0 {
-		t.Fatalf("%d of the page's rows kept", n)
-	}
-	if n := count(`SELECT count(*) FROM mention_pages WHERE page_id = $1`, page) + count(`SELECT count(*) FROM mention_events WHERE page_id = $1`, page); n != 0 {
-		t.Fatal("the page's mentions of others kept")
-	}
-	if n := count(`SELECT count(*) FROM checked_accounts WHERE account_id = $1`, other) + count(`SELECT count(*) FROM mention_pages WHERE page_id = 9`); n != 2 {
-		t.Fatalf("other accounts' rows touched: %d", n)
-	}
-	// The other account no longer counts the erased page among its pages.
-	if n := count(`SELECT pages FROM checked_accounts WHERE account_id = $1`, other); n != 1 {
-		t.Fatalf("other account's pages = %d, want 1", n)
+	pass(t, db, e)
+	pass(t, db, e)
+	syn := SyntheticID(replacement(t, db, `page_id = $1`, page))
+	check(t, db, 0,
+		query{`SELECT count(*) FROM checked_accounts WHERE account_ref IN ('id:100064000000222', 'v:the.page')`, nil},
+		query{`SELECT count(*) FROM mention_pages WHERE page_id = $1`, []any{page}},
+		query{`SELECT count(*) FROM mention_events WHERE page_id = $1`, []any{page}},
+		query{`SELECT count(*) FROM pages`, nil},
+	)
+	check(t, db, 1,
+		query{`SELECT count(*) FROM mention_pages WHERE page_id = $1 AND account_ref = 'id:100000000000333'`, []any{syn}},
+		query{`SELECT count(*) FROM mention_events WHERE page_id = $1 AND account_id = $2`, []any{syn, other}},
+		query{`SELECT count(*) FROM mention_pages WHERE page_id = 9`, nil},
+	)
+	check(t, db, 2, query{`SELECT pages FROM checked_accounts WHERE account_id = $1`, []any{other}})
+	check(t, db, 3, query{`SELECT count(*) FROM erasure_requests WHERE status = 'done'`, nil})
+}
+
+// The migration gives existing entries the stand-in number Go gives.
+func TestSyntheticIDMatchesTheMigration(t *testing.T) {
+	db := testenv.Postgres(t)
+	for _, rep := range []string{"fb:account:erased:00000000000000000000000000000000", NewReplacement(), NewReplacement(), NewReplacement()} {
+		var got int64
+		// The expression in 00022_erasure_personal_data.sql.
+		if err := db.QueryRow(context.Background(), `SELECT -greatest(
+			(('x' || encode(substring(sha256(convert_to($1::text, 'UTF8')) FROM 1 FOR 8), 'hex'))::bit(64)::bigint >> 1)
+				& 9223372036854775807, 1)`, rep).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if want := SyntheticID(rep); got != want || got >= 0 {
+			t.Errorf("%s: SQL %d, Go %d", rep, got, want)
+		}
 	}
 }
 
