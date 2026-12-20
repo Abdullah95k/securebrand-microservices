@@ -114,8 +114,11 @@ type erasureReq struct {
 	PageID      int64  `json:"page_id,omitempty"`
 }
 
-// createErasure queues a GDPR erasure. Authors are identified by Facebook id
-// or profile URL and resolved locally (no Facebook request is made).
+// createErasure queues an erasure (D-098): the account's personal data
+// goes, its posts, comments and media stay under a replacement ID. Authors
+// are identified by Facebook id or profile URL and resolved locally (no
+// Facebook request is made); a page is an account like any other. Nothing
+// is carried out while privacy.erasure_mode is record.
 func (s *Server) createErasure(w http.ResponseWriter, r *http.Request) {
 	var req erasureReq
 	if err := decode(r, &req); err != nil {
@@ -184,7 +187,12 @@ func (s *Server) createErasure(w http.ResponseWriter, r *http.Request) {
 			problem(w, http.StatusBadRequest, "invalid page", "page_id is required")
 			return
 		}
-		e, err := s.insertErasure(r.Context(), c, "page", nil, req.PageID, map[string]any{"page_id": req.PageID})
+		if req.PageID < 0 {
+			problem(w, http.StatusBadRequest, "invalid page", "page_id is a Facebook page id")
+			return
+		}
+		e, err := s.insertErasure(r.Context(), c, "page", gdpr.AccountKey([]byte(s.Cfg.Privacy.AuthorHMACKey), req.PageID), req.PageID,
+			map[string]any{"page_id": req.PageID})
 		if err != nil {
 			serverError(w, err)
 			return

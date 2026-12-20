@@ -174,11 +174,11 @@ func (b *Backfill) read(ctx context.Context, s schema, stage string, pos cursor)
 			ps, next, err = readPageSnapshots(ctx, b.Source, pos, b.Since, b.Batch)
 		}
 		for _, p := range ps {
-			if b.sup.PageSuppressed(p.PageId) {
+			if b.sup.PageSuppressed(p.PageId) || !b.erased().Page(p.PageId) {
 				skipped++
 				continue
 			}
-			for _, e := range Account(p, b.Meta) {
+			for _, e := range Account(p, b.meta()) {
 				if stage == "pages" || e.Topic == TopicAccountSnapshot {
 					evs = append(evs, e)
 				}
@@ -197,8 +197,8 @@ func (b *Backfill) read(ctx context.Context, s schema, stage string, pos cursor)
 				skipped++
 				continue
 			}
-			gdpr.ScrubSuppressedMentions(b.sup, p.TextRanges, gdpr.MentionedKeys(b.HMACKey, p.TextRanges))
-			for _, e := range Post(p, b.Meta) {
+			b.erased().Post(p)
+			for _, e := range Post(p, b.meta()) {
 				if stage == "posts" || e.Topic == TopicMetrics {
 					evs = append(evs, e)
 				}
@@ -212,27 +212,36 @@ func (b *Backfill) read(ctx context.Context, s schema, stage string, pos cursor)
 				skipped++
 				continue
 			}
-			if b.authorErased(c.Author) {
-				gdpr.Redact(c)
-			}
-			gdpr.ScrubSuppressedMentions(b.sup, c.TextRanges, gdpr.MentionedKeys(b.HMACKey, c.TextRanges))
-			evs = append(evs, Comment(c, b.Meta)...)
+			b.authorKey(c.Author)
+			b.erased().Comment(c)
+			evs = append(evs, Comment(c, b.meta())...)
 		}
 		return evs, next, len(cs), skipped, err
 	}
 	return nil, pos, 0, 0, fmt.Errorf("contract: backfill: unknown stage %q", stage)
 }
 
-// authorErased: by the stored key, or by the ID under fbs's key (another
-// database's keys may have been made with another).
-func (b *Backfill) authorErased(a *fbv1.Author) bool {
-	if a == nil {
-		return false
+// erased applies D-098 with fbs's suppression set: erased accounts give way
+// to their replacement IDs, and their profiles are left out.
+func (b *Backfill) erased() gdpr.Erased { return gdpr.Erased{S: b.sup, Key: b.HMACKey, Pages: true} }
+
+// meta is Meta with the erased accounts' replacement IDs.
+func (b *Backfill) meta() Meta {
+	m := b.Meta
+	m.Erased = b.sup
+	return m
+}
+
+// authorKey sets a comment author's key to fbs's when the stored one isn't
+// an erased account's but fbs's is: another database's keys may have been
+// made with another secret.
+func (b *Backfill) authorKey(a *fbv1.Author) {
+	if a == nil || a.Id == "" || len(b.HMACKey) == 0 || b.sup.AuthorSuppressed(a.AuthorKey) {
+		return
 	}
-	if len(a.AuthorKey) > 0 && b.sup.AuthorSuppressed(a.AuthorKey) {
-		return true
+	if k := gdpr.AuthorKey(b.HMACKey, a.Id); b.sup.AuthorSuppressed(k) {
+		a.AuthorKey = k
 	}
-	return a.Id != "" && len(b.HMACKey) > 0 && b.sup.AuthorSuppressed(gdpr.AuthorKey(b.HMACKey, a.Id))
 }
 
 // dedupeHistory leaves out a reading whose counts are those of the item's

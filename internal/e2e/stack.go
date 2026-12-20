@@ -215,7 +215,9 @@ func Start(t *testing.T, o Options) *Stack {
 	s.Dispatch = &dispatch.Dispatcher{DB: db, Jobs: s.tracker, Producer: producer, BaseURL: cfg.FB.BaseURL}
 	s.Adaptive = &scheduler.Adaptive{DB: db, Cfg: cfg}
 	s.Planner = &scheduler.Planner{DB: db, Dispatch: s.Dispatch, Cfg: cfg, Adaptive: s.Adaptive}
-	s.Eraser = &gdpr.Eraser{DB: db, S3: s3, Producer: producer, HMACKey: []byte(cfg.Privacy.AuthorHMACKey)}
+	// Both passes of a request in two ticks: no wait between them.
+	s.Eraser = &gdpr.Eraser{DB: db, S3: s3, Producer: producer, HMACKey: []byte(cfg.Privacy.AuthorHMACKey),
+		Mode: gdpr.ModeApply, SecondPass: time.Nanosecond}
 	s.Mentions = scheduler.NewMentions(db, producer, cfg)
 	dl := &media.Downloader{DB: db, S3: s3, Bucket: cfg.S3.MediaBucket, Producer: producer, HTTP: media.NewHTTPClient(),
 		TTL: cfg.Media.TTL, MaxBytes: cfg.Media.MaxBytes}

@@ -47,6 +47,25 @@ type Downloader struct {
 	PresignTTL time.Duration
 	// Prefix is the key prefix of every stored file (ObjectKey).
 	Prefix string
+	// HMACKey (privacy.author_hmac_key) finds erased accounts' keys.
+	HMACKey []byte
+}
+
+// lookup reads the suppression entries that concern m.
+func (d *Downloader) lookup(ctx context.Context, q gdpr.Querier, m *fbv1.Media, guard bool) (*gdpr.Suppression, error) {
+	keys := gdpr.Erased{Key: d.HMACKey}.MediaKeys(m)
+	if tx, ok := q.(pgx.Tx); ok && guard {
+		return gdpr.Guard(ctx, tx, keys, []int64{m.PageId})
+	}
+	return gdpr.Lookup(ctx, q, keys, []int64{m.PageId})
+}
+
+// keep applies erasure to media about to be downloaded, stored or
+// announced (D-098): an erased account's profile pictures and banners
+// never are, nor anything of a page erased before D-098; the media of an
+// erased account's content is kept, under its page's stand-in number.
+func (d *Downloader) keep(sup *gdpr.Suppression, m *fbv1.Media) bool {
+	return !sup.PageSuppressed(m.PageId) && gdpr.Erased{S: sup, Key: d.HMACKey, Pages: true}.Media(m)
 }
 
 // NewHTTPClient returns a client for CDN downloads.
@@ -121,11 +140,11 @@ func (d *Downloader) Handle(ctx context.Context, rec *kgo.Record) error {
 		}
 		return d.announce(ctx, &t, m, kind, &obj, storedAt, deleteAfter, time.Now())
 	}
-	// Media of an erased page or author is never downloaded (checked again
-	// under the erasure lock when stored).
-	if sup, err := gdpr.Lookup(ctx, d.DB, [][]byte{m.AuthorKey}, []int64{m.PageId}); err != nil {
+	// An erased account's profile pictures are never downloaded (checked
+	// again under the erasure lock when stored).
+	if sup, err := d.lookup(ctx, d.DB, m, false); err != nil {
 		return err
-	} else if sup.PageSuppressed(m.PageId) || sup.AuthorSuppressed(m.AuthorKey) {
+	} else if !d.keep(sup, m) {
 		metrics.MediaOutcome.WithLabelValues(kind, "suppressed").Inc()
 		return nil
 	}
@@ -154,11 +173,11 @@ func (d *Downloader) Handle(ctx context.Context, rec *kgo.Record) error {
 	deleteAfter := now.Add(d.TTL)
 	var suppressed, taken, shared bool
 	err = pgx.BeginFunc(ctx, d.DB, func(tx pgx.Tx) error {
-		sup, err := gdpr.Guard(ctx, tx, [][]byte{m.AuthorKey}, []int64{m.PageId})
+		sup, err := d.lookup(ctx, tx, m, true)
 		if err != nil {
 			return err
 		}
-		if suppressed = sup.PageSuppressed(m.PageId) || sup.AuthorSuppressed(m.AuthorKey); suppressed {
+		if suppressed = !d.keep(sup, m); suppressed {
 			return nil
 		}
 		// Another copy of the task (two jobs on one page) may have stored
@@ -220,17 +239,17 @@ func (d *Downloader) Handle(ctx context.Context, rec *kgo.Record) error {
 // (the event id is stable, so consumers see it once).
 func (d *Downloader) announce(ctx context.Context, t *taskv1.Task, m *fbv1.Media, kind string, obj *fbv1.S3Object,
 	storedAt, deleteAfter, start time.Time) error {
-	// Erased since it was stored: nothing is announced (the erasure deletes
-	// the object and the row).
-	if sup, err := gdpr.Lookup(ctx, d.DB, [][]byte{m.AuthorKey}, []int64{m.PageId}); err != nil {
+	// A profile picture erased since it was stored is not announced (the
+	// erasure deletes the object and the row).
+	if sup, err := d.lookup(ctx, d.DB, m, false); err != nil {
 		return err
-	} else if sup.PageSuppressed(m.PageId) || sup.AuthorSuppressed(m.AuthorKey) {
+	} else if !d.keep(sup, m) {
 		metrics.MediaOutcome.WithLabelValues(kind, "suppressed").Inc()
 		return nil
 	}
 	ready := &fbv1.MediaReady{
 		EventId: m.MediaId + ":ready:1", MediaId: m.MediaId, FbMediaId: m.FbMediaId, Kind: m.Kind, Variant: m.Variant,
-		PageId: m.PageId, PostId: m.PostId, CommentId: m.CommentId, Object: obj, Width: m.Width, Height: m.Height,
+		PageId: max(m.PageId, 0), PostId: m.PostId, CommentId: m.CommentId, Object: obj, Width: m.Width, Height: m.Height,
 		DurationMs: m.DurationMs, AltText: m.AltText, DiscoveredAt: m.GetObs().GetObservedAt(), StoredAt: timestamppb.New(storedAt),
 		DeleteAfter: timestamppb.New(deleteAfter), Attempt: 1, OwnerType: m.OwnerType, OwnerId: m.OwnerId,
 	}
@@ -331,8 +350,8 @@ func (d *Downloader) download(ctx context.Context, m *fbv1.Media) (*fbv1.S3Objec
 func (d *Downloader) markFailed(ctx context.Context, m *fbv1.Media, status, reason string) error {
 	kind := strings.ToLower(strings.TrimPrefix(m.Kind.String(), "MEDIA_KIND_"))
 	return pgx.BeginFunc(ctx, d.DB, func(tx pgx.Tx) error {
-		sup, err := gdpr.Guard(ctx, tx, [][]byte{m.AuthorKey}, []int64{m.PageId})
-		if err != nil || sup.PageSuppressed(m.PageId) || sup.AuthorSuppressed(m.AuthorKey) {
+		sup, err := d.lookup(ctx, tx, m, true)
+		if err != nil || !d.keep(sup, m) {
 			return err
 		}
 		_, err = tx.Exec(ctx, `

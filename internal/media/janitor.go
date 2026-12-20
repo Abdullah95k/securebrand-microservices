@@ -127,7 +127,9 @@ func (j *Janitor) fillReady(ctx context.Context, r *fbv1.MediaReady) error {
 	}
 	r.FbMediaId, r.Variant = fbID, variant
 	r.Kind = fbv1.MediaKind(fbv1.MediaKind_value["MEDIA_KIND_"+strings.ToUpper(kind)])
-	r.PostId, r.PageId, r.CommentId = derefInt(post), derefInt(page), comment
+	// An erased account's stand-in number (D-098) isn't sent: the media is
+	// linked through its post.
+	r.PostId, r.PageId, r.CommentId = derefInt(post), max(derefInt(page), 0), comment
 	r.Width, r.Height, r.DurationMs = derefInt32(w), derefInt32(h), derefInt(dur)
 	r.Object.Sha256, r.Object.ContentType, r.AltText = sha, deref(ct), deref(alt)
 	if deleteAfter != nil {

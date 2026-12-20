@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 	"github.com/abdullah95k/securebrand-microservices/internal/relevance"
 )
 
@@ -33,7 +34,23 @@ func PostID(id int64) string         { return "fb:post:" + strconv.FormatInt(id,
 func CommentID(id int64) string      { return "fb:comment:" + strconv.FormatInt(id, 10) }
 func MediaID(native string) string   { return "fb:media:" + native }
 
-func pageAccount(pageID int64) string { return AccountID(strconv.FormatInt(pageID, 10)) }
+// pageAccount is the account ID of a page: an erased account's replacement
+// ID for its stand-in number (D-098; gdpr.SyntheticID), "" if that is
+// unknown (the event then fails the contract's checks and isn't sent).
+func (m Meta) pageAccount(pageID int64) string {
+	if pageID < 0 {
+		return m.Erased.Synthetic(pageID)
+	}
+	return AccountID(strconv.FormatInt(pageID, 10))
+}
+
+// pageNative is a page's native id; none for an erased account's.
+func pageNative(pageID int64) string {
+	if pageID < 0 {
+		return ""
+	}
+	return strconv.FormatInt(pageID, 10)
+}
 
 // Meta is what every event says about who produced it.
 type Meta struct {
@@ -47,6 +64,13 @@ type Meta struct {
 	// ParserVersion overrides the observations' own (stored rows don't keep
 	// theirs: the backfill says "unknown").
 	ParserVersion string
+	// Erased gives the replacement IDs of erased accounts' stand-in numbers
+	// (D-098), for the page of their posts and comments.
+	Erased *gdpr.Suppression
+	// Version overrides every event's version (else its observation time):
+	// an erasure sends what it changed again with a higher one, so it
+	// replaces what consumers hold.
+	Version int64
 }
 
 // Event is one message for a content.* topic.
@@ -99,6 +123,9 @@ var crawlModes = map[fbv1.CrawlMode]contentv1.CrawlMode{
 func envelope(m Meta, kind, id, native string, o *fbv1.Observation, hash []byte, partial bool) *contentv1.Envelope {
 	at := observedAt(o)
 	version := at.UnixMicro()
+	if m.Version > 0 {
+		version = m.Version
+	}
 	if version <= 0 {
 		version = 1
 	}
@@ -225,8 +252,12 @@ func handleOf(raw string) string {
 var notHandles = map[string]bool{"people": true, "pages": true, "groups": true, "watch": true, "events": true,
 	"photo": true, "photos": true, "story": true, "share": true, "reel": true, "hashtag": true, "search": true}
 
-// ref is an account named on an item, with everything fbs read of it.
+// ref is an account named on an item, with everything fbs read of it. An
+// erased account (D-098) is its replacement ID alone.
 func ref(id, name, link, typename, picture string, verified *bool) *contentv1.AccountRef {
+	if gdpr.IsReplacement(id) {
+		return &contentv1.AccountRef{Platform: Platform, Id: id, Type: refType(typename)}
+	}
 	r := &contentv1.AccountRef{Platform: Platform, DisplayName: name, Url: link, Handle: handleOf(link),
 		PictureUrl: picture, Verified: verified, Type: refType(typename)}
 	if id != "" {
@@ -307,7 +338,7 @@ var postTypes = map[fbv1.PostType]struct {
 // counts event.
 func Post(p *fbv1.Post, m Meta) []Event {
 	id, native := PostID(p.PostId), strconv.FormatInt(p.PostId, 10)
-	account := pageAccount(p.PageId)
+	account := m.pageAccount(p.PageId)
 	key := id
 	if p.Status == fbv1.PostStatus_POST_STATUS_UNAVAILABLE {
 		// What fbs knows of a post it can no longer read is its status: a
@@ -329,7 +360,7 @@ func Post(p *fbv1.Post, m Meta) []Event {
 		Text:        body,
 		Hashtags:    p.Hashtags,
 		Mentions:    mentions,
-		Account:     &contentv1.AccountRef{Id: account, Platform: Platform, NativeId: strconv.FormatInt(p.PageId, 10)},
+		Account:     &contentv1.AccountRef{Id: account, Platform: Platform, NativeId: pageNative(p.PageId)},
 		Status:      &contentv1.Status{Availability: contentv1.Availability_AVAILABILITY_VISIBLE},
 	}
 	if cp.Type == contentv1.PostType_POST_TYPE_UNSPECIFIED {
@@ -365,7 +396,7 @@ func Post(p *fbv1.Post, m Meta) []Event {
 	if p.IsPaidPartnership != nil {
 		cp.Labels = &contentv1.ContentLabels{PaidPartnership: p.IsPaidPartnership}
 	}
-	if p.AuthorId != "" && p.AuthorId != strconv.FormatInt(p.PageId, 10) {
+	if p.AuthorId != "" && p.AuthorId != pageNative(p.PageId) {
 		cp.Author = ref(p.AuthorId, p.AuthorName, p.AuthorUrl, p.AuthorType, "", nil)
 	}
 	for _, a := range p.Coauthors {
@@ -398,7 +429,7 @@ var attachmentTypes = map[string]contentv1.MediaType{
 func Comment(c *fbv1.Comment, m Meta) []Event {
 	id, native := CommentID(c.CommentId), strconv.FormatInt(c.CommentId, 10)
 	post := PostID(c.PostId)
-	cc := &contentv1.Comment{PostId: post, AccountId: pageAccount(c.PageId), Depth: c.Depth}
+	cc := &contentv1.Comment{PostId: post, AccountId: m.pageAccount(c.PageId), Depth: c.Depth}
 	if c.Depth > 0 {
 		parent, root := c.ParentCommentId, c.RootCommentId
 		if root == nil {

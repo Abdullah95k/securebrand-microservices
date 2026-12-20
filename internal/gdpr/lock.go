@@ -38,8 +38,9 @@ type Querier interface {
 }
 
 // Lookup returns the suppressed subset of the given authors and pages, as a
-// Suppression holding only those entries. Without the lock it is a hint:
-// an erasure may commit right after it.
+// Suppression holding only those entries. A negative page id is an erased
+// account's stand-in number (SyntheticID), looked up for its replacement.
+// Without the lock it is a hint: an erasure may commit right after it.
 func Lookup(ctx context.Context, q Querier, authorKeys [][]byte, pageIDs []int64) (*Suppression, error) {
 	s := NewSuppression(nil)
 	authors := make([]string, 0, len(authorKeys))
@@ -48,31 +49,33 @@ func Lookup(ctx context.Context, q Querier, authorKeys [][]byte, pageIDs []int64
 			authors = append(authors, hex.EncodeToString(k))
 		}
 	}
-	pages := make([]string, 0, len(pageIDs))
+	var pages []string
+	var synthetic []int64
 	for _, id := range pageIDs {
-		if id != 0 {
+		switch {
+		case id > 0:
 			pages = append(pages, strconv.FormatInt(id, 10))
+		case id < 0:
+			synthetic = append(synthetic, id)
 		}
 	}
-	if len(authors) == 0 && len(pages) == 0 {
+	if len(authors) == 0 && len(pages) == 0 && len(synthetic) == 0 {
 		return s, nil
 	}
-	rows, err := q.Query(ctx, `SELECT subject_type, subject_key FROM suppression
-		WHERE (subject_type = 'author' AND subject_key = ANY($1)) OR (subject_type = 'page' AND subject_key = ANY($2))`, authors, pages)
+	rows, err := q.Query(ctx, `SELECT `+suppressionCols+` FROM suppression
+		WHERE (subject_type = 'author' AND (subject_key = ANY($1) OR synthetic_id = ANY($3)))
+			OR (subject_type = 'page' AND subject_key = ANY($2))`, authors, pages, synthetic)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var typ, key string
-		if err := rows.Scan(&typ, &key); err != nil {
+		var typ, key, rep string
+		var syn *int64
+		if err := rows.Scan(&typ, &key, &rep, &syn); err != nil {
 			return nil, err
 		}
-		if typ == "author" {
-			s.authors[key] = true
-		} else if id, err := strconv.ParseInt(key, 10, 64); err == nil {
-			s.pages[id] = true
-		}
+		s.add(typ, key, rep, syn)
 	}
 	return s, rows.Err()
 }

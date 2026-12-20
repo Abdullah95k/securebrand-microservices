@@ -64,21 +64,38 @@ func (e *Emitter) stamp(src Source, entityKey string, msg proto.Message, set fun
 	})
 }
 
-// Page publishes a page profile.
+// erased applies D-098 with the crawlers' suppression set: page ids stay
+// (tasks route by them; the persister replaces them).
+func (e *Emitter) erased() gdpr.Erased { return gdpr.Erased{S: e.Suppression, Key: e.HMACKey} }
+
+// PageErased reports whether a page is no longer crawled: an erased
+// account's (D-098) or a page erased before D-098.
+func (e *Emitter) PageErased(id int64) bool {
+	return e.Suppression.PageSuppressed(id) || !e.erased().Page(id)
+}
+
+// Page publishes a page profile, except an erased account's (D-098: its
+// profile is never stored again).
 func (e *Emitter) Page(ctx context.Context, b *kafka.Batch, src Source, p *fbv1.Page) error {
+	if !e.erased().Page(p.PageId) {
+		return nil
+	}
 	e.stamp(src, "page:"+strconv.FormatInt(p.PageId, 10), p, func(o *fbv1.Observation) { p.Obs = o })
 	return b.AddProto(ctx, topics.Page, strconv.FormatInt(p.PageId, 10), p)
 }
 
-// Post publishes a post and an engagement sample. A post of an erased page
-// is not published (a task already running when the erasure came).
+// Post publishes a post and an engagement sample. A post of a page erased
+// before D-098 is not published (a task already running when the erasure
+// came); erased accounts in a post give way to their replacement IDs.
 func (e *Emitter) Post(ctx context.Context, b *kafka.Batch, src Source, p *fbv1.Post) error {
 	if e.Suppression.PageSuppressed(p.PageId) {
 		return nil
 	}
-	e.scrubMentions(p.TextRanges)
-	e.scrubSharedOwner(p)
-	e.scrubCoauthors(p)
+	if e.Pseudonymize {
+		gdpr.ScrubMentions(p.TextRanges)
+		e.pseudonymizePost(p)
+	}
+	e.erased().Post(p)
 	e.stamp(src, "post:"+strconv.FormatInt(p.PostId, 10), p, func(o *fbv1.Observation) { p.Obs = o })
 	key := strconv.FormatInt(p.PostId, 10)
 	if err := b.AddProto(ctx, topics.Post, key, p); err != nil {
@@ -93,8 +110,9 @@ func (e *Emitter) Post(ctx context.Context, b *kafka.Batch, src Source, p *fbv1.
 }
 
 // Comment applies privacy rules and publishes a comment. It returns false
-// when the comment was redacted (its media must not be downloaded). A
-// comment of an erased page is not published at all, as its post isn't.
+// when the comment was redacted (its media must not be downloaded): a
+// comment of a page erased before D-098 is not published at all, as its
+// post isn't.
 func (e *Emitter) Comment(ctx context.Context, b *kafka.Batch, src Source, c *fbv1.Comment) (bool, error) {
 	if e.Suppression.PageSuppressed(c.PageId) {
 		return false, nil
@@ -114,68 +132,47 @@ func (e *Emitter) CommentDeleted(ctx context.Context, b *kafka.Batch, src Source
 	return b.AddProto(ctx, topics.Comment, strconv.FormatInt(c.PostId, 10), d)
 }
 
-// scrubMentions clears person mentions: all of them when pseudonymising,
-// else those of erased authors.
-func (e *Emitter) scrubMentions(rs []*fbv1.TextRange) {
-	if e.Pseudonymize {
-		gdpr.ScrubMentions(rs)
-		return
-	}
-	gdpr.ScrubSuppressedMentions(e.Suppression, rs, gdpr.MentionedKeys(e.HMACKey, rs))
-}
-
-// scrubSharedOwner clears the owner of a shared post as a person mention
-// is cleared: always when pseudonymising, else when erased. A Page's
-// stays.
-func (e *Emitter) scrubSharedOwner(p *fbv1.Post) {
-	if (p.SharedOwnerId == "" && p.SharedOwnerUrl == "") || !gdpr.PersonEntity(p.SharedOwnerType) {
-		return
-	}
-	if e.Pseudonymize || e.Suppression.AuthorSuppressed(gdpr.AuthorKey(e.HMACKey, p.SharedOwnerId)) {
+// pseudonymizePost clears the people a post names besides its text: the
+// shared post's owner and co-authors who may be people. Pages stay.
+func (e *Emitter) pseudonymizePost(p *fbv1.Post) {
+	if (p.SharedOwnerId != "" || p.SharedOwnerUrl != "") && gdpr.PersonEntity(p.SharedOwnerType) {
 		p.SharedOwnerId, p.SharedOwnerUrl = "", ""
 	}
-}
-
-// scrubCoauthors drops co-authors who may be people as a person mention
-// is cleared: all of them when pseudonymising, else the erased ones.
-// Pages stay.
-func (e *Emitter) scrubCoauthors(p *fbv1.Post) {
 	kept := p.Coauthors[:0]
 	for _, a := range p.Coauthors {
-		if gdpr.PersonEntity(a.Type) && (e.Pseudonymize || e.Suppression.AuthorSuppressed(gdpr.AuthorKey(e.HMACKey, a.Id))) {
-			continue
+		if !gdpr.PersonEntity(a.Type) {
+			kept = append(kept, a)
 		}
-		kept = append(kept, a)
 	}
 	p.Coauthors = kept
 }
 
-// Privatize sets the author key, applies pseudonymisation and redacts
-// comments of suppressed authors and pages. It returns false if the comment
-// was redacted.
+// Privatize sets the author key, applies pseudonymisation and puts erased
+// accounts' replacement IDs in place of theirs (D-098: the comment and its
+// text stay). A comment of a page erased before D-098 is redacted; it
+// returns false then.
 func (e *Emitter) Privatize(c *fbv1.Comment) bool {
 	if e.Suppression.PageSuppressed(c.PageId) {
 		gdpr.Redact(c)
 		return false
 	}
-	e.scrubMentions(c.TextRanges)
-	if c.Author == nil {
-		return true
-	}
-	c.Author.AuthorKey = gdpr.AuthorKey(e.HMACKey, c.Author.Id)
-	if e.Suppression.AuthorSuppressed(c.Author.AuthorKey) {
-		gdpr.Redact(c)
-		return false
-	}
 	if e.Pseudonymize {
-		c.Author.Id, c.Author.Name, c.Author.Url, c.Author.AvatarUrl = "", "", "", ""
+		gdpr.ScrubMentions(c.TextRanges)
 	}
+	if c.Author != nil {
+		c.Author.AuthorKey = gdpr.AuthorKey(e.HMACKey, c.Author.Id)
+		if e.Pseudonymize {
+			c.Author.Id, c.Author.Name, c.Author.Url, c.Author.AvatarUrl = "", "", "", ""
+		}
+	}
+	e.erased().Comment(c)
 	return true
 }
 
-// Media publishes discovered media metadata, except of an erased page.
+// Media publishes discovered media metadata, except of a page erased before
+// D-098 and an erased account's profile pictures and banners.
 func (e *Emitter) Media(ctx context.Context, b *kafka.Batch, src Source, m *fbv1.Media) error {
-	if e.Suppression.PageSuppressed(m.PageId) {
+	if e.Suppression.PageSuppressed(m.PageId) || !e.erased().Media(m) {
 		return nil
 	}
 	e.stamp(src, "media:"+m.MediaId, m, func(o *fbv1.Observation) { m.Obs = o })

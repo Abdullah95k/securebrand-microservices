@@ -11,6 +11,7 @@ import (
 
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
 	"github.com/abdullah95k/securebrand-microservices/internal/contract"
+	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 	"github.com/abdullah95k/securebrand-microservices/internal/handoff"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
 )
@@ -77,4 +78,24 @@ func KeywordConsumer(cfg *config.Config, group, topic string, handle func(contex
 	kc.TopicPrefix = cfg.Contract.TopicPrefix
 	return kafka.NewConsumer(kafka.ConsumerConfig{ClientConfig: kc, Group: group, Topics: []string{topic},
 		MaxInflight: 4, MaxInflightPerPartition: 1, CommitInterval: 5 * time.Second, DrainTimeout: 10 * time.Second}, handle)
+}
+
+// Consumer groups that read lifecycle.erasure.v1: fbs-erasure queues the
+// requests (privacy.erasure_mode apply), fbs-erasure-record only counts
+// them, so the switch to apply reads the topic from the start again and no
+// request is missed.
+const (
+	ErasureGroup       = "fbs-erasure"
+	ErasureRecordGroup = "fbs-erasure-record"
+)
+
+// ErasureConsumer reads lifecycle.erasure.v1 (the platform's, with
+// contract.topic_prefix) from the start: compacted and kept for good, it
+// holds every request ever accepted.
+func ErasureConsumer(cfg *config.Config, l *gdpr.Lifecycle) (*kafka.Consumer, error) {
+	group := ErasureRecordGroup
+	if cfg.Privacy.ErasureMode == gdpr.ModeApply {
+		group = ErasureGroup
+	}
+	return KeywordConsumer(cfg, group, gdpr.TopicLifecycleErasure, l.Handle)
 }

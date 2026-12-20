@@ -299,9 +299,9 @@ func TestRestoreBringsBackRepliesDeletedWithTheComment(t *testing.T) {
 }
 
 // Data still in flight when an erasure ran never lands after it: posts,
-// comments, media and profiles of a suppressed page are dropped, and a
-// suppressed author's new comments are stored redacted, without an author
-// row.
+// comments, media and profiles of a page erased before D-098 are dropped,
+// and an erased author's new comments are stored with their text and
+// photos under the author's replacement ID (D-098), without an author row.
 func TestSuppressedDataInFlight(t *testing.T) {
 	db := testenv.Postgres(t)
 	ctx := context.Background()
@@ -315,8 +315,12 @@ func TestSuppressedDataInFlight(t *testing.T) {
 	erasedAuthor := []byte{0xab, 0xcd}
 	f := int64(5)
 	// Page 7 was erased: its row is left suppressed and stripped.
-	if _, err := db.Exec(ctx, `INSERT INTO suppression (subject_type, subject_key) VALUES ('page', '7'), ('author', 'abcd');
+	const rep = "fb:account:erased:0000000000000000000000000000abcd"
+	if _, err := db.Exec(ctx, `INSERT INTO suppression (subject_type, subject_key) VALUES ('page', '7');
 		INSERT INTO pages (page_id, status) VALUES (7, 'suppressed')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO suppression (subject_type, subject_key, replacement_id, synthetic_id) VALUES ('author', 'abcd', $1, -5)`, rep); err != nil {
 		t.Fatal(err)
 	}
 
@@ -363,16 +367,16 @@ func TestSuppressedDataInFlight(t *testing.T) {
 		`SELECT count(*) FROM posts WHERE page_id = 8`:                           1,
 		`SELECT count(*) FROM comments WHERE page_id = 7`:                        0,
 		`SELECT count(*) FROM comments WHERE comment_id = 801 AND text = 'kept'`: 1,
-		`SELECT count(*) FROM comments WHERE comment_id = 800 AND redacted AND text IS NULL AND url IS NULL
-			AND text_ranges IS NULL AND author_id IS NULL AND author_key = '\xabcd'::bytea`: 1,
+		`SELECT count(*) FROM comments WHERE comment_id = 800 AND NOT redacted AND text = 'by an erased author'
+			AND author_id = '` + rep + `' AND author_key = '\xabcd'::bytea`: 1,
 		`SELECT count(*) FROM comment_authors WHERE author_key = '\xabcd'::bytea`:                 0,
 		`SELECT count(*) FROM comment_authors WHERE author_key = '\x02'::bytea`:                   1,
 		`SELECT count(*) FROM media WHERE page_id = 7`:                                            0,
-		`SELECT count(*) FROM media WHERE page_id = 8`:                                            1,
+		`SELECT count(*) FROM media WHERE page_id = 8`:                                            2,
 		`SELECT count(*) FROM pages WHERE page_id = 7 AND status = 'suppressed' AND name IS NULL`: 1,
 		`SELECT count(*) FROM page_snapshots WHERE page_id = 7`:                                   0,
 		`SELECT count(*) FROM pages WHERE page_id = 6`:                                            0,
-		`SELECT count(*) FROM media WHERE media_id = '00000000-0000-0000-0000-000000000009'`:      0,
+		`SELECT count(*) FROM media WHERE media_id = '00000000-0000-0000-0000-000000000009'`:      1,
 	} {
 		var n int
 		if err := db.QueryRow(ctx, q).Scan(&n); err != nil {
@@ -384,14 +388,15 @@ func TestSuppressedDataInFlight(t *testing.T) {
 	}
 
 	// Nothing of an erased page reaches the contract's topics, and an
-	// erased author's comment goes without its text or author.
+	// erased author's comment goes with its text, under the replacement.
 	if len(sent.Pages) != 0 || len(sent.Posts) != 1 || sent.Posts[0].PostId != 80 || len(sent.Comments) != 2 {
 		t.Fatalf("collected: %d pages, %d posts, %d comments", len(sent.Pages), len(sent.Posts), len(sent.Comments))
 	}
 	for _, c := range sent.Comments {
 		evs := contract.Comment(c, contract.Meta{Collector: "fbs", CollectorVersion: "test"})
 		cm := evs[0].Msg.(*contentv1.Comment)
-		if c.CommentId == 800 && (!cm.Author.GetHidden() || cm.Author.GetAccount() != nil || cm.Text != nil) {
+		if c.CommentId == 800 && (cm.Author.GetHidden() || cm.Author.GetAccount().GetId() != rep ||
+			cm.Author.GetAccount().GetDisplayName() != "" || cm.Text.GetText() != "by an erased author") {
 			t.Errorf("an erased author's comment carries %+v", cm)
 		}
 		if c.CommentId == 801 && cm.Author.GetAccount().GetId() != "fb:account:y" {
@@ -622,8 +627,9 @@ func TestErasedAuthorsMentionsAreNotWritten(t *testing.T) {
 
 // Mentions are recorded once per post or comment, when it is first stored:
 // a later scrape of the same items records nothing again. Comment authors
-// count only with the switch on; erased people and pages, and redacted
-// comments, are never recorded; old items are left out.
+// count only with the switch on; erased people and pages are never
+// recorded (an erased author's comment is kept, D-098, and its links to
+// others count); old items are left out.
 func TestMentionsRecordedOncePerNewItem(t *testing.T) {
 	db := testenv.Postgres(t)
 	ctx := context.Background()
@@ -688,7 +694,7 @@ func TestMentionsRecordedOncePerNewItem(t *testing.T) {
 	want := map[string]int{
 		"v:linked.page/link/0": 1, "id:100064000000888/share/0": 1,
 		"v:linked.page/link/10": 1, "id:100000000000111/author/10": 1,
-		"id:100000000000222/author/12": 1,
+		"id:100000000000222/author/12": 1, "v:some.page/link/11": 1,
 	}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("events\n got %v\nwant %v", got, want)
@@ -698,7 +704,7 @@ func TestMentionsRecordedOncePerNewItem(t *testing.T) {
 	post.Obs, comments[0].Obs = obs(now.Add(time.Minute), "p1b"), obs(now.Add(time.Minute), "c10b")
 	comments[0].Text = "edited facebook.com/another.page"
 	write()
-	if n := count(`SELECT count(*) FROM mention_events`); n != 5 {
+	if n := count(`SELECT count(*) FROM mention_events`); n != 6 {
 		t.Fatalf("%d events after the second scrape", n)
 	}
 	// Without the switch, a new comment's author is no mention.

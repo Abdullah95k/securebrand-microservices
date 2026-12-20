@@ -154,6 +154,12 @@ var (
 	AuthorPictures = counterVec("author_pictures_total", "Commenters' profile pictures by outcome (queued, known).", "outcome")
 	MediaDeleted   = counterVec("media_deleted_total", "Media objects deleted by reason.", "reason")
 
+	// Erasure (D-098): counts only, never who.
+	ErasureRecords = counterVec("erasure_records_total", "lifecycle.erasure.v1 records by outcome (invalid, other_platform, person, recorded, queued, replay).", "outcome")
+	ErasurePending = gauge("erasure_pending", "Erasure requests waiting for a pass (in record mode, all of them).")
+	ErasurePasses  = counterVec("erasure_passes_total", "Erasure passes by pass (first, second) and outcome (done, retry, failed).", "pass", "outcome")
+	ErasureRows    = counterVec("erasure_rows_total", "Rows an erasure changed, by what was done (deleted, replaced, republished).", "op")
+
 	// Persistence and jobs.
 	PersistRows = counterVec("persist_rows_total", "Rows written by the persister.", "entity", "op")
 	// ContractEvents counts the unified contract's events (content.*) by

@@ -81,7 +81,7 @@ func (w *Worker) Run(ctx context.Context, t *taskv1.Task) error {
 	// Tasks queued before their page was erased (backlog, retries,
 	// continuations, threads) stop before anything is requested. A page task
 	// whose page id isn't known yet is checked by its stage once resolved.
-	if d.Suppression.PageSuppressed(scopePage(t)) {
+	if d.pageErased(scopePage(t)) {
 		metrics.Tasks.WithLabelValues(name, lane, "suppressed").Inc()
 		return w.finish(ctx, t, map[string]int64{"pages_suppressed": 1})
 	}

@@ -311,29 +311,62 @@ Sends what is already stored: pages, posts, comments and their count history (`d
   over (`deleted`, `expired`) stay then, as the record that it was, so a later
   scrape doesn't download and announce it again; they lose the URL, the alt
   text, the comment, the author key, the hash and the object key. An erasure
-  deletes its subject's media rows outright.
+  deletes its subject's profile pictures and banners outright, and keeps
+  the media of its content (D-098).
 
 ## Erasure requests
 
-`POST /v1/erasure-requests` (admin) queues the request; the scheduler leader
-processes it within ~10s: suppression entry, comment redaction (rows stay as
-tombstones so coverage numbers stay correct), author row deletion, media
-deletion and an `fb.erasure.v1` event downstream must honour. Crawlers refresh
-the suppression set every `crawler.suppression_refresh` (60s) and redact
-before publishing, so re-scrapes never reintroduce the data; the persister
-also checks the suppression table on every write, so data crawled before the
-crawlers' last refresh and still in flight is dropped (a suppressed page) or
-stored redacted (a suppressed author). Kafka topics age out by retention (7
-days). Raw payloads are never deleted by fbs: a positive
-`privacy.retention.raw_payload_days` would install a lifecycle rule on the
-raw bucket, and the default is 0 (the platform adds its own 30-day rule on
-`fbs/30d/` only).
+Erasure follows D-098 (the owner, 20 Dec 2026): an account's personal data
+goes, and its posts, comments, replies, media and metrics stay, with the
+text as written, under a replacement ID (`fb:account:erased:<random>`).
+Requests come from the platform on `lifecycle.erasure.v1` (with
+`contract.erasures`; the client portal is the only sender, the request
+carries the replacement used by every service) or from
+`POST /v1/erasure-requests` (admin; fbs picks the replacement). Another
+platform's account or a person known only by face is counted and left.
 
-An author erasure also deletes the author's media whose comment isn't
-stored yet (comment media carry the author key), and clears the author's
-mentions (profile id, URL, name) in other people's comments and posts; the
-crawlers clear them in later scrapes too. A page erasure deletes the page's
-comments and metrics through its post ids.
+`privacy.erasure_mode` starts at `record`: requests are counted
+(`fbs_erasure_records_total{outcome}`, `fbs_erasure_pending`) and nothing
+is changed or stored about them (the topic is read by group
+`fbs-erasure-record`). The platform switches every service to `apply` in
+one change; group `fbs-erasure` then reads the topic from the start, so no
+request is missed, and a request seen again changes nothing.
+
+In `apply`, the scheduler leader runs each request twice,
+`privacy.erasure_second_pass` (10m) apart, to catch what was in flight. A
+pass:
+
+- records the account's keyed hashes (its id's, and those of the handles it
+  is known by) in `suppression`, mapped to the replacement and its stand-in
+  number (a negative id, where a column needs a number). From the commit,
+  the crawlers (within `crawler.suppression_refresh`) and the persister
+  (on every write) store and send its content under the replacement, never
+  its profile or pictures, and its page is no longer crawled;
+- deletes its profile and its history (`pages`, `page_snapshots`,
+  `comment_authors`), its rows in the mentions and discovery flows
+  (candidates, links, counts), its schedule with its registrations, its
+  crawl cursor and refresh state;
+- deletes its profile pictures and banners (object, row and a
+  `fb.media.deleted.v1` event);
+- replaces its id in kept content: its own posts (moved to its stand-in
+  number; the permalink, story id and raw extras go, the text stays), their
+  metrics, comments, media and index rows, its comments, posts it wrote on
+  other pages, co-authorships, and mentions by id (their names and links
+  go). Posts and mentions elsewhere are found by a scan, run outside the
+  erasure lock so writers never wait on it;
+- with `contract.enabled`, sends every changed post and comment again on
+  `content.*` with a higher version, and a tombstone for the account on
+  `content.account.v1` and `content.account_snapshot.v1`. A send that fails
+  retries the pass; the contract backfill also sends what differs.
+
+After the second pass the request is `done`, keeps only the replacement and
+the keyed hash (the id, links and handles it named are dropped), and an
+`fb.erasure.v1` event (by keyed hash) goes out. Logs and metrics carry
+counts and the request ID, never whom it erases. Pages and comments
+erased before D-098 stay as they were (deleted, or redacted).
+
+Not rewritten: Kafka topics, which age out by retention (7 days), and raw
+payloads kept for good, rewritten by a follow-up change.
 
 A request that fails on a passing error (database, object store, Kafka)
 stays `pending` and is retried after 1m, 2m, 4m, ... up to 4h between
@@ -560,7 +593,7 @@ A candidate is one more mention of its account and goes through the same checks,
 - `GET /v1/discovery/accounts?added=true` or `GET /v1/pages?source=mention` (admin): what was added, and why (`discovered_via`).
 
 **Identities (the owner, 20 Dec, replacing the writer-hidden rule).** The list keeps references (`id:<n>`, `v:<name>`), kinds, states, dates, counts and what first brought each account in (the post or comment, a candidate's keyword and evidence), whatever its check finds. Every profile a check reads and doesn't add to the schedule goes out as an account record (`fb.page.v1` with `scope`, then `content.account.v1` and `content.account_snapshot.v1`): a private one as `COLLECTION_SCOPE_PROFILE_ONLY` (`is_private`), a public one the add cap held back as `COLLECTION_SCOPE_NOT_MONITORED`; name, handle, intro, links, contact and counts as the profile shows them. An added one gets its record from its first crawl. Posts carry their author's link and type and their co-authors (every actor after the first), who are mentions (`via` coauthor) and so checked too. The API still shows people's references only with `pii:read`.
-- **Erasure:** an author erasure (`POST /v1/erasure-requests`) removes the person's rows (by id, and by every vanity name the list or the request's `profile_url` knew them by), puts those vanity names in the suppression list (keyed, as author keys are) so links to them are never checked again, drops them from stored posts' co-authors, and erases as a page any profile of theirs the flow added or a check read. A page erasure removes the page and its mentions of others. Erased people and pages are never recorded, checked or added again.
+- **Erasure:** an erasure (D-098, "Erasure requests" above) removes the account's rows here (by id, and by every vanity name the list or the request's `profile_url` knew them by) and puts those vanity names in the suppression list (keyed, as author keys are) so links to them are never checked again; mentions of it in kept content carry its replacement ID. Erased accounts are never recorded, checked or added again.
 - **Retention:** `retention_days` (180) deletes accounts nobody mentioned or checked for that long, hourly, whether the flow is on or off.
 
 **Signals:**

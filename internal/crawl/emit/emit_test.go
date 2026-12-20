@@ -38,13 +38,16 @@ func TestHashIgnoresSignedURLParams(t *testing.T) {
 func TestPrivatize(t *testing.T) {
 	key := []byte("secret")
 	s := gdpr.NewSuppression(nil)
-	s.Add(gdpr.AuthorKey(key, "erased"), 0)
+	s.AddReplacement(gdpr.AuthorKey(key, "erased"), "fb:account:erased:x", 0)
 	e := &Emitter{HMACKey: key, Suppression: s}
 
-	c := &fbv1.Comment{Text: "secret text", Author: &fbv1.Author{Id: "erased", Name: "X"},
+	// D-098: an erased author's comment is kept, text and attachments, under
+	// the replacement; nothing that describes the author stays.
+	c := &fbv1.Comment{Text: "kept text", Author: &fbv1.Author{Id: "erased", Name: "X", AvatarUrl: "a"},
 		Attachments: []*fbv1.Attachment{{Url: "u"}}}
-	if e.Privatize(c) || !c.Redacted || c.Text != "" || c.Author.Name != "" || len(c.Author.AuthorKey) == 0 || c.Attachments != nil {
-		t.Fatalf("suppressed author not redacted: %+v", c)
+	if !e.Privatize(c) || c.Redacted || c.Text != "kept text" || c.Author.Id != "fb:account:erased:x" || c.Author.Name != "" ||
+		c.Author.AvatarUrl != "" || len(c.Author.AuthorKey) == 0 || len(c.Attachments) != 1 {
+		t.Fatalf("erased author not replaced: %+v", c)
 	}
 	e.Pseudonymize = true
 	d := &fbv1.Comment{Text: "ok", Author: &fbv1.Author{Id: "someone", Name: "Y", Url: "u"}}
@@ -91,24 +94,59 @@ func TestPostMentionsArePseudonymized(t *testing.T) {
 	}
 }
 
-// Without pseudonymisation, the mentions of an erased author are still
-// scrubbed; other people's stay.
-func TestErasedAuthorMentionsAreScrubbed(t *testing.T) {
+// An erased account's content is kept under its replacement ID (D-098):
+// its comment keeps its text, with the author replaced; mentions of it lose
+// their name and link; its profile and pictures are dropped. Other
+// people's stay.
+func TestErasedAccountsAreReplaced(t *testing.T) {
+	prod, err := kafka.NewProducer(kafka.ClientConfig{Brokers: []string{"127.0.0.1:1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prod.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
 	key := []byte("secret")
+	const rep, rep3 = "fb:account:erased:aa", "fb:account:erased:cc"
 	s := gdpr.NewSuppression(nil)
-	s.Add(gdpr.AuthorKey(key, "100001"), 0)
+	s.AddReplacement(gdpr.AuthorKey(key, "100001"), rep, 0)
+	s.AddReplacement(gdpr.AuthorKey(key, "100003"), rep3, 0)
 	e := &Emitter{HMACKey: key, Suppression: s}
 	mentions := func() []*fbv1.TextRange {
-		return []*fbv1.TextRange{{EntityType: "User", EntityId: "100001", Name: "Erased"}, {EntityType: "User", EntityId: "100002", Name: "Kept"}}
+		return []*fbv1.TextRange{{EntityType: "User", EntityId: "100001", Name: "Erased", Url: "https://www.facebook.com/erased"},
+			{EntityType: "User", EntityId: "100002", Name: "Kept"}}
 	}
-	c := &fbv1.Comment{Text: "Erased Kept", TextRanges: mentions(), Author: &fbv1.Author{Id: "100003"}}
-	e.Privatize(c)
-	p := &fbv1.Post{TextRanges: mentions()}
-	e.scrubMentions(p.TextRanges)
+	c := &fbv1.Comment{Text: "Erased Kept", TextRanges: mentions(), Author: &fbv1.Author{Id: "100003", Name: "C", Url: "u", AvatarUrl: "a"}}
+	if !e.Privatize(c) || c.Redacted || c.Text != "Erased Kept" {
+		t.Fatalf("an erased author's comment must be kept: %+v", c)
+	}
+	if a := c.Author; a.Id != rep3 || a.Name != "" || a.Url != "" || a.AvatarUrl != "" || len(a.AuthorKey) == 0 {
+		t.Fatalf("author: %+v", a)
+	}
+	p := &fbv1.Post{PostId: 1, PageId: 5, TextRanges: mentions(), AuthorId: "100001", AuthorName: "Erased"}
+	_ = e.Post(ctx, prod.NewBatch(), Source{}, p)
+	if p.AuthorId != rep || p.AuthorName != "" {
+		t.Fatalf("post author: %+v", p)
+	}
 	for _, rs := range [][]*fbv1.TextRange{c.TextRanges, p.TextRanges} {
-		if rs[0].EntityId != "" || rs[0].Name != "" || rs[1].EntityId != "100002" || rs[1].Name != "Kept" {
+		if rs[0].EntityId != rep || rs[0].Name != "" || rs[0].Url != "" || rs[1].EntityId != "100002" || rs[1].Name != "Kept" {
 			t.Errorf("mentions: %+v", rs)
 		}
+	}
+	s.AddReplacement(gdpr.AccountKey(key, 7), "fb:account:erased:pp", 0)
+	if err := e.Page(ctx, prod.NewBatch(), Source{}, &fbv1.Page{PageId: 7, Name: "N"}); err != nil {
+		t.Fatal(err)
+	}
+	pic := &fbv1.Media{MediaId: "p", PageId: 7, OwnerType: "page", OwnerId: 7, Kind: fbv1.MediaKind_MEDIA_KIND_PROFILE_PIC}
+	photo := &fbv1.Media{MediaId: "f", PageId: 7, PostId: 3, OwnerType: "post", OwnerId: 3, Kind: fbv1.MediaKind_MEDIA_KIND_PHOTO}
+	_ = e.Media(ctx, prod.NewBatch(), Source{}, pic)
+	_ = e.Media(ctx, prod.NewBatch(), Source{}, photo)
+	if pic.Obs != nil || photo.Obs == nil || photo.PageId != 7 {
+		t.Fatalf("an erased account's picture must be dropped and its post's photo kept (page id untouched by crawlers): %v %v %d",
+			pic.Obs, photo.Obs, photo.PageId)
+	}
+	if !e.PageErased(7) || e.PageErased(8) {
+		t.Fatal("an erased account's page must no longer be crawled, and only its")
 	}
 }
 
@@ -149,12 +187,27 @@ func TestErasedPageIsNotPublished(t *testing.T) {
 	}
 }
 
+// post runs a post through the emitter (nothing is sent).
+func post(t *testing.T, e *Emitter, p *fbv1.Post) {
+	t.Helper()
+	prod, err := kafka.NewProducer(kafka.ClientConfig{Brokers: []string{"127.0.0.1:1"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prod.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = e.Post(ctx, prod.NewBatch(), Source{}, p)
+}
+
 // A shared post's owner is a mention like any other: a person is cleared
-// when pseudonymising or erased; a Page stays.
+// when pseudonymising, and replaced when erased (D-098); a Page stays.
 func TestSharedOwnerScrubbed(t *testing.T) {
 	key := []byte("secret")
 	erased := gdpr.NewSuppression(nil)
 	erased.Add(gdpr.AuthorKey(key, "100009"), 0)
+	replaced := gdpr.NewSuppression(nil)
+	replaced.AddReplacement(gdpr.AuthorKey(key, "100009"), "fb:account:erased:9", 0)
 	cases := []struct {
 		name    string
 		e       *Emitter
@@ -164,24 +217,32 @@ func TestSharedOwnerScrubbed(t *testing.T) {
 		{"person kept", &Emitter{HMACKey: key}, "100001", "User", false},
 		{"person pseudonymized", &Emitter{HMACKey: key, Pseudonymize: true}, "100001", "User", true},
 		{"page kept when pseudonymized", &Emitter{HMACKey: key, Pseudonymize: true}, "100002", "Page", false},
-		{"erased person", &Emitter{HMACKey: key, Suppression: erased}, "100009", "User", true},
+		{"erased person without a replacement", &Emitter{HMACKey: key, Suppression: erased}, "100009", "User", true},
 		{"other person beside an erasure", &Emitter{HMACKey: key, Suppression: erased}, "100001", "User", false},
 	}
 	for _, c := range cases {
 		p := &fbv1.Post{SharedOwnerId: c.id, SharedOwnerUrl: "https://www.facebook.com/x", SharedOwnerType: c.typ}
-		c.e.scrubSharedOwner(p)
+		post(t, c.e, p)
 		if cleared := p.SharedOwnerId == "" && p.SharedOwnerUrl == ""; cleared != c.cleared {
 			t.Errorf("%s: %+v", c.name, p)
 		}
 	}
+	p := &fbv1.Post{SharedOwnerId: "100009", SharedOwnerUrl: "https://www.facebook.com/x", SharedOwnerType: "User"}
+	post(t, &Emitter{HMACKey: key, Suppression: replaced}, p)
+	if p.SharedOwnerId != "fb:account:erased:9" || p.SharedOwnerUrl != "" {
+		t.Errorf("erased person: %+v", p)
+	}
 }
 
 // Co-authors are named in full (the owner, 20 Dec); an erased person among
-// them is dropped, as are people when pseudonymising. Pages stay.
+// them is replaced (D-098; dropped without a replacement), people are
+// dropped when pseudonymising. Pages stay.
 func TestCoauthorsScrubbed(t *testing.T) {
 	key := []byte("secret")
 	erased := gdpr.NewSuppression(nil)
 	erased.Add(gdpr.AuthorKey(key, "100009"), 0)
+	replaced := gdpr.NewSuppression(nil)
+	replaced.AddReplacement(gdpr.AuthorKey(key, "100009"), "fb:account:erased:9", 0)
 	coauthors := func() []*fbv1.Actor {
 		return []*fbv1.Actor{{Id: "100002", Name: "Co Page", Type: "Page"}, {Id: "100009", Name: "Erased", Type: "User"},
 			{Id: "100001", Name: "Kept", Type: "User"}}
@@ -198,11 +259,12 @@ func TestCoauthorsScrubbed(t *testing.T) {
 		want []string
 	}{
 		{"full", &Emitter{HMACKey: key}, []string{"100002", "100009", "100001"}},
-		{"erased person", &Emitter{HMACKey: key, Suppression: erased}, []string{"100002", "100001"}},
+		{"erased person without a replacement", &Emitter{HMACKey: key, Suppression: erased}, []string{"100002", "100001"}},
+		{"erased person", &Emitter{HMACKey: key, Suppression: replaced}, []string{"100002", "fb:account:erased:9", "100001"}},
 		{"pseudonymized", &Emitter{HMACKey: key, Pseudonymize: true}, []string{"100002"}},
 	} {
 		p := &fbv1.Post{Coauthors: coauthors()}
-		c.e.scrubCoauthors(p)
+		post(t, c.e, p)
 		if got := ids(p.Coauthors); strings.Join(got, ",") != strings.Join(c.want, ",") {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}

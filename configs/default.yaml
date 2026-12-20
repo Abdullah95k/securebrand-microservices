@@ -358,11 +358,21 @@ privacy:
   # CDN; no request to Facebook). Never for an erased author, nor with
   # pii_mode pseudonymized.
   download_author_avatars: true
+  # Erasure (D-098, the owner, 20 Dec): an account's personal data goes
+  # (profile and its history, profile pictures and banners, notes,
+  # discovery candidates and links, schedule); its posts, comments, replies,
+  # media and metrics stay, text as written, under the replacement ID the
+  # request carries. record counts requests and changes nothing; apply
+  # carries them out. The platform switches every service to apply in one
+  # change: leave record until then.
+  erasure_mode: record
+  # Each request is run twice this far apart, to catch what was in flight.
+  erasure_second_pass: 10m
   # Days each kind of data is kept; 0 keeps it for good. The owner keeps
   # every processed record and every version of it (decision D-004): all 0.
   # Nothing is deleted from fbs's database until the platform's permanent
-  # store holds it. Erasure (dormant: only on the owner's written order)
-  # removes a person's or a page's data whatever these say.
+  # store holds it. Erasure (privacy.erasure_mode) removes an account's
+  # personal data whatever these say, and keeps its content.
   retention:
     comments_days: 0
     authors_inactive_days: 0
@@ -476,3 +486,7 @@ contract:
   # next to tracked brands (group fbs-discovered-keywords). Off until the
   # platform confirms the topic.
   discovered_keywords: false
+  # lifecycle.erasure.v1: people's accepted requests from the client portal
+  # (D-098), taken in as privacy.erasure_mode says (group fbs-erasure;
+  # fbs-erasure-record while recording). Independent of enabled.
+  erasures: false

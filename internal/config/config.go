@@ -103,6 +103,12 @@ type Contract struct {
 	// search keywords (group fbs-discovered-keywords). Off until the
 	// platform confirms the topic.
 	DiscoveredKeywords bool `koanf:"discovered_keywords"`
+	// Erasures takes in lifecycle.erasure.v1 (D-098): the people's requests
+	// the client portal sends, queued for the eraser as privacy.erasure_mode
+	// says (group fbs-erasure; fbs-erasure-record while recording). It
+	// doesn't need Enabled: a request is honoured whether or not fbs
+	// publishes content.
+	Erasures bool `koanf:"erasures"`
 }
 
 type Mentions struct {
@@ -572,8 +578,14 @@ type Privacy struct {
 	AuthorHMACKey string `koanf:"author_hmac_key"`
 	// DownloadAuthorAvatars queues commenters' and reply authors' profile
 	// pictures for analysis (D-097), each once until it changes.
-	DownloadAuthorAvatars bool      `koanf:"download_author_avatars"`
-	Retention             Retention `koanf:"retention"`
+	DownloadAuthorAvatars bool `koanf:"download_author_avatars"`
+	// ErasureMode is record (count requests, change nothing; the default)
+	// or apply (carry them out). The platform switches every service to
+	// apply in one change (D-098).
+	ErasureMode string `koanf:"erasure_mode"`
+	// ErasureSecondPass is the wait between a request's two passes.
+	ErasureSecondPass time.Duration `koanf:"erasure_second_pass"`
+	Retention         Retention     `koanf:"retention"`
 }
 
 type Retention struct {
@@ -629,6 +641,12 @@ func (c *Config) Validate() error {
 	}
 	if c.FB.RawSample < 0 || c.FB.RawSample > 1 {
 		errs = append(errs, errors.New("fb.raw_sample must be between 0 and 1"))
+	}
+	if m := c.Privacy.ErasureMode; m != "record" && m != "apply" {
+		errs = append(errs, fmt.Errorf("privacy.erasure_mode %q must be record or apply", m))
+	}
+	if c.Privacy.ErasureSecondPass <= 0 {
+		errs = append(errs, errors.New("privacy.erasure_second_pass must be positive"))
 	}
 	switch c.Privacy.PIIMode {
 	case "full", "pseudonymized":

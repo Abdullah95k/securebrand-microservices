@@ -126,7 +126,7 @@ func (s *PageStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 			}
 			metrics.ParseTotal.WithLabelValues("page_html", "1", "ok").Inc()
 			metrics.PageKinds.WithLabelValues("crawl", page.Kind, rep.KindSignal).Inc()
-			if d.Suppression.PageSuppressed(page.PageId) {
+			if d.pageErased(page.PageId) {
 				c["pages_suppressed"]++
 				return done(c)
 			}
@@ -157,7 +157,7 @@ timeline:
 	if sc.PageId == 0 {
 		return Outcome{Result: Fail, Reason: "page id unresolved", Counters: c}
 	}
-	if d.Suppression.PageSuppressed(sc.PageId) {
+	if d.pageErased(sc.PageId) {
 		c["pages_suppressed"]++
 		return done(c)
 	}

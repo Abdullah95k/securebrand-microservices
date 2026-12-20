@@ -394,12 +394,14 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("incremental used %d requests, full used %d: expected far fewer", j2.Counters["requests"], j.Counters["requests"])
 	}
 
-	// 6. Erasure of an author redacts their comments and survives a re-scrape.
+	// 6. Erasure of an author (D-098): their profile goes, their comments
+	// stay under their replacement ID, and a re-scrape keeps it that way.
 	var authorID string
 	if err := s.DB.QueryRow(ctx, `SELECT a.author_id FROM comment_authors a JOIN comments c ON c.author_key = a.author_key
 		WHERE c.page_id = $1 AND NOT c.is_op GROUP BY a.author_id ORDER BY count(*) DESC LIMIT 1`, page.ID).Scan(&authorID); err != nil {
 		t.Fatal(err)
 	}
+	authored := count(t, s, `SELECT count(*) FROM comments c JOIN comment_authors a ON a.author_key = c.author_key WHERE a.author_id = $1`, authorID)
 	// A profile link where the id goes would match nothing: refused. The
 	// id with spaces around it (pasted) is the same id.
 	if r := s.Do(t, adminKey, "POST", "/v1/erasure-requests",
@@ -410,13 +412,19 @@ func TestEndToEnd(t *testing.T) {
 	}
 	er := decodeBody[api.Erasure](t, s.Do(t, adminKey, "POST", "/v1/erasure-requests",
 		[]byte(fmt.Sprintf(`{"subject_type":"author","author_id":" %s "}`, authorID))), http.StatusAccepted)
-	if err := s.Eraser.Tick(ctx); err != nil {
-		t.Fatal(err)
+	for range 2 { // both passes
+		if err := s.Eraser.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
 	done := decodeBody[api.Erasure](t, s.Do(t, adminKey, "GET", "/v1/erasure-requests/"+er.ID.String(), nil), http.StatusOK)
-	redacted := count(t, s, `SELECT count(*) FROM comments WHERE redacted AND text IS NULL`)
-	if done.Status != "done" || redacted == 0 {
-		t.Fatalf("erasure = %+v, redacted = %d", done, redacted)
+	var rep string
+	if err := s.DB.QueryRow(ctx, `SELECT replacement_id FROM erasure_requests WHERE id = $1`, er.ID).Scan(&rep); err != nil {
+		t.Fatal(err)
+	}
+	replaced := count(t, s, `SELECT count(*) FROM comments WHERE author_id = $1 AND NOT redacted`, rep)
+	if done.Status != "done" || authored == 0 || replaced != authored {
+		t.Fatalf("erasure = %+v, %d comments by the author, %d under the replacement", done, authored, replaced)
 	}
 	if err := s.Crawler.Suppression.Load(ctx); err != nil {
 		t.Fatal(err)
@@ -425,8 +433,11 @@ func TestEndToEnd(t *testing.T) {
 	if j3.Status != "completed" {
 		t.Fatalf("re-scrape job = %+v", j3)
 	}
-	if n := count(t, s, `SELECT count(*) FROM comments WHERE redacted AND text IS NULL`); n != redacted {
-		t.Fatalf("re-scrape restored erased data: redacted %d -> %d", redacted, n)
+	if n := count(t, s, `SELECT count(*) FROM comments WHERE author_id = $1 AND NOT redacted`, rep); n < replaced {
+		t.Fatalf("re-scrape took comments from under the replacement: %d -> %d", replaced, n)
+	}
+	if n := count(t, s, `SELECT count(*) FROM comments WHERE author_id = $1`, authorID); n != 0 {
+		t.Fatalf("re-scrape restored the author's id on %d comments", n)
 	}
 	if n := count(t, s, `SELECT count(*) FROM comment_authors WHERE author_id = $1`, authorID); n != 0 {
 		t.Fatal("erased author re-created")

@@ -441,3 +441,12 @@ func (d *Deps) savePageWatermark(ctx context.Context, pageID int64, newest, olde
 			updated_at = now()`, pageID, nw, ol, state, reason, full)
 	return err
 }
+
+// pageErased reports whether a page is no longer crawled: an erased
+// account's (D-098) or a page erased before D-098.
+func (d *Deps) pageErased(id int64) bool {
+	if d.Emit != nil && d.Emit.Suppression != nil {
+		return d.Emit.PageErased(id)
+	}
+	return d.Suppression.PageSuppressed(id)
+}
