@@ -568,8 +568,10 @@ type API struct {
 }
 
 type Privacy struct {
-	PIIMode               string    `koanf:"pii_mode"`
-	AuthorHMACKey         string    `koanf:"author_hmac_key"`
+	PIIMode       string `koanf:"pii_mode"`
+	AuthorHMACKey string `koanf:"author_hmac_key"`
+	// DownloadAuthorAvatars queues commenters' and reply authors' profile
+	// pictures for analysis (D-097), each once until it changes.
 	DownloadAuthorAvatars bool      `koanf:"download_author_avatars"`
 	Retention             Retention `koanf:"retention"`
 }

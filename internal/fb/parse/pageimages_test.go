@@ -29,3 +29,27 @@ func TestPageImagesFollowThePicture(t *testing.T) {
 		t.Fatalf("a page without pictures: %+v", got)
 	}
 }
+
+// A commenter's picture (D-097) belongs to their account, keeps its media
+// ID while the picture is the same and is left out without a numeric id or
+// a link.
+func TestAuthorPictureFollowsThePicture(t *testing.T) {
+	a := AuthorPicture(&fbv1.Author{Id: "42", AvatarUrl: "https://scontent.example/v/t39/777_888_n.jpg?stp=c0&oe=AAAA", AuthorKey: []byte("k")})
+	b := AuthorPicture(&fbv1.Author{Id: "42", AvatarUrl: "https://scontent.example/v/t39/777_888_n.jpg?stp=c0&oe=BBBB"})
+	c := AuthorPicture(&fbv1.Author{Id: "42", AvatarUrl: "https://scontent.example/v/t39/999_000_n.jpg?oe=BBBB"})
+	if a == nil || a.Kind != fbv1.MediaKind_MEDIA_KIND_PROFILE_PIC || a.OwnerType != OwnerAccount || a.OwnerId != 42 ||
+		a.PageId != 42 || string(a.AuthorKey) != "k" || a.SourceUrl == "" {
+		t.Fatalf("%+v", a)
+	}
+	if b == nil || a.MediaId != b.MediaId {
+		t.Fatal("the same picture under a new signed link got a new media ID")
+	}
+	if c == nil || c.MediaId == a.MediaId {
+		t.Fatal("a changed picture kept its media ID")
+	}
+	for _, au := range []*fbv1.Author{nil, {Id: "42"}, {Id: "pfbid0abc", AvatarUrl: "https://scontent.example/x.jpg"}, {Id: "0", AvatarUrl: "https://scontent.example/x.jpg"}} {
+		if got := AuthorPicture(au); got != nil {
+			t.Fatalf("%+v: %+v", au, got)
+		}
+	}
+}

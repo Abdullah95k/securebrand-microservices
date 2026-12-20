@@ -30,7 +30,7 @@ message Media {
   MediaKind kind = 4;
   // original | sd | hd | thumbnail
   string variant = 5;
-  // post | comment | page
+  // post | comment | page | account (a commenter's profile picture)
   string owner_type = 6;
   int64 owner_id = 7;
   int64 post_id = 8;
@@ -84,6 +84,13 @@ message MediaReady {
   // Set only when presigned URLs are enabled.
   string presigned_url = 18;
   repeated string job_ids = 19;
+  // Who the media belongs to, as in Media: post, comment, page, or account
+  // (a commenter's profile picture, D-097).
+  string owner_type = 20;
+  int64 owner_id = 21;
+  // For a profile picture or cover: the account it shows, in the unified
+  // contract's form (fb:account:<id>).
+  string account_id = 22;
 }
 
 enum ProcessStatus {

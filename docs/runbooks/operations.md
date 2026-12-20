@@ -290,7 +290,11 @@ Sends what is already stored: pages, posts, comments and their count history (`d
 * **Captions (D-056):** a post up to 7 days old whose video links to caption files has them read once, in the timeline read that finds it: one request each to Facebook's file servers, not GraphQL. They're stored on the post (`posts.captions`, `captions_state`) and sent with it on `content.post.v1` (`captions`).
   * `fbs_fb_requests_total{query="video_captions"}` by class: `ok`, `none` (no file, empty, or refused; not tried again), `transport` or `error` (tried again on the next read).
   * `fbs_caption_fields_total` and `fbs_video_nodes_total` show where caption links appear in the video data fbs reads.
-* **Page pictures (D-061):** each daily profile read of a monitored page (kind `page`) queues its profile picture and cover for analysis, as media kinds `profile_pic` and `cover` with owner `page`. A picture's media ID follows its file, so an unchanged picture is never downloaded again. People's profiles and comment authors are never downloaded.
+* **Page pictures (D-061):** each daily profile read of a monitored page (kind `page`) queues its profile picture and cover for analysis, as media kinds `profile_pic` and `cover` with owner `page`. A picture's media ID follows its file, so an unchanged picture is never downloaded again. People's profiles are never downloaded.
+* **Commenters' pictures (D-097):** each page of comments or replies queues the profile pictures of its authors, from the link the comment data already carries (no extra Facebook request), as media kind `profile_pic` with owner `account` (`account_id` `fb:account:<id>` on `fb.media.ready.v1`). As with page pictures, the media ID follows the file, so a picture already downloaded is skipped and a changed one is downloaded again; a failed or expired one is tried again. Authors who are erased, and redacted or deleted comments, are left out.
+  * `fbs_author_pictures_total{outcome}`: `queued` or `known` (already downloaded). Downloads show in `fbs_media_download_total{kind="profile_pic"}`.
+  * Switch: `privacy.download_author_avatars` (on by default). Without it, only page pictures are downloaded.
+  * The size is the one the comment data carries (the comments query asks for `scale: 1`, about 32 px).
 
 ## Media backlog / TTL expiries
 

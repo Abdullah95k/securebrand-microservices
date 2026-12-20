@@ -148,7 +148,11 @@ var (
 	// Media.
 	MediaDiscoveryToStored = histVec("media_discovery_to_stored_seconds", "Time from media discovery to object stored.", prometheus.ExponentialBuckets(1, 2, 14), "kind")
 	MediaOutcome           = counterVec("media_download_total", "Media downloads by outcome.", "kind", "outcome")
-	MediaDeleted           = counterVec("media_deleted_total", "Media objects deleted by reason.", "reason")
+	// AuthorPictures counts commenters' and reply authors' profile pictures
+	// (D-097) by outcome: queued (new or changed), known (already stored
+	// or handed over).
+	AuthorPictures = counterVec("author_pictures_total", "Commenters' profile pictures by outcome (queued, known).", "outcome")
+	MediaDeleted   = counterVec("media_deleted_total", "Media objects deleted by reason.", "reason")
 
 	// Persistence and jobs.
 	PersistRows = counterVec("persist_rows_total", "Rows written by the persister.", "entity", "op")

@@ -352,7 +352,12 @@ api:
 privacy:
   pii_mode: full        # full | pseudonymized
   author_hmac_key: "dev-only-change-me"
-  download_author_avatars: false
+  # Commenters' and reply authors' profile pictures go to analysis (D-097,
+  # the owner, 20 Dec): each picture once, again only when it changes, from
+  # the link the comment carries (the media downloader fetches it from the
+  # CDN; no request to Facebook). Never for an erased author, nor with
+  # pii_mode pseudonymized.
+  download_author_avatars: true
   # Days each kind of data is kept; 0 keeps it for good. The owner keeps
   # every processed record and every version of it (decision D-004): all 0.
   # Nothing is deleted from fbs's database until the platform's permanent

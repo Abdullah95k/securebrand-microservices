@@ -23,10 +23,12 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/task"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/detect"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/graphql"
+	"github.com/abdullah95k/securebrand-microservices/internal/fb/parse"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/proxy"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/session"
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
+	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
 	"github.com/abdullah95k/securebrand-microservices/internal/topics"
 )
 
@@ -303,6 +305,77 @@ func (d *Deps) media(ctx context.Context, b *kafka.Batch, t *taskv1.Task, src em
 		}
 		b.Add(ctx, rec)
 		queued++
+	}
+	return queued, nil
+}
+
+// authorPictures queues the profile pictures of the authors of one page
+// of comments and replies (D-097, privacy.download_author_avatars): each
+// picture once, from the link the comment carries (no request to Facebook;
+// the media downloader fetches it from the CDN). A picture already known
+// (its media row exists and didn't fail) is skipped, so it is downloaded
+// again only when it changes, which gives it a new ID. Authors whose
+// comment was redacted (erased) or pseudonymised (no link) are left out.
+// Only counts are recorded.
+func (d *Deps) authorPictures(ctx context.Context, b *kafka.Batch, t *taskv1.Task, src emit.Source, cs []parse.CommentBundle) (int64, error) {
+	if d.Cfg == nil || !d.Cfg.Privacy.DownloadAuthorAvatars {
+		return 0, nil
+	}
+	var pics []*fbv1.Media
+	seen := map[string]bool{}
+	for _, cb := range cs {
+		cm := cb.Comment
+		if cm.Redacted || cm.Status == fbv1.CommentStatus_COMMENT_STATUS_DELETED {
+			continue
+		}
+		m := parse.AuthorPicture(cm.GetAuthor())
+		if m == nil || seen[m.MediaId] {
+			continue
+		}
+		if s := d.Emit.Suppression; s.AuthorSuppressed(m.AuthorKey) || s.PageSuppressed(m.PageId) {
+			continue
+		}
+		seen[m.MediaId] = true
+		pics = append(pics, m)
+	}
+	if len(pics) == 0 {
+		return 0, nil
+	}
+	known := map[string]bool{}
+	if d.DB != nil {
+		ids := make([]string, len(pics))
+		for i, m := range pics {
+			ids[i] = m.MediaId
+		}
+		rows, err := d.DB.Query(ctx, `SELECT media_id::text FROM media WHERE media_id = ANY($1::uuid[])
+			AND status NOT IN ('failed', 'source_expired')`, ids)
+		if err != nil {
+			return 0, err
+		}
+		have, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return 0, err
+		}
+		for _, id := range have {
+			known[id] = true
+		}
+	}
+	var queued int64
+	for _, m := range pics {
+		if known[m.MediaId] {
+			metrics.AuthorPictures.WithLabelValues("known").Inc()
+			continue
+		}
+		if err := d.Emit.Media(ctx, b, src, m); err != nil {
+			return queued, err
+		}
+		rec, err := d.Producer.Record(topics.TaskMedia, m.MediaId, task.NewMedia(t.JobId, m))
+		if err != nil {
+			return queued, err
+		}
+		b.Add(ctx, rec)
+		queued++
+		metrics.AuthorPictures.WithLabelValues("queued").Inc()
 	}
 	return queued, nil
 }

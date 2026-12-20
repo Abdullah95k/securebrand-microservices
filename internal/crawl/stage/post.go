@@ -315,6 +315,11 @@ func emitComments(ctx context.Context, d *Deps, b *kafka.Batch, t *taskv1.Task, 
 		}
 		c["media_queued"] += n
 	}
+	n, err := d.authorPictures(ctx, b, t, src, res.Comments)
+	if err != nil {
+		return 0, 0, err
+	}
+	c["author_pictures_queued"] += n
 	return len(res.Comments), older, nil
 }
 
