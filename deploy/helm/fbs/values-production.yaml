@@ -96,6 +96,15 @@ config:
   discovery:
     enabled: true
     max_new_per_day: 0
+  # Raw files (D-098 item e, the owner, 21 Dec): after an erasure's second
+  # pass the scheduler rewrites, in place, the raw files under fbs/ that
+  # name the erased account, at most 5 MB/s, one sweep a day at most. It
+  # runs only once privacy.erasure_mode is apply (the platform's switch).
+  # The raw bucket (Garage) keeps no old versions; the nightly copy to
+  # Backblaze B2 is the platform's to handle (the master, 21 Dec).
+  privacy:
+    raw_erasure:
+      enabled: true
   # fbs-registry-sync finds the real query ids on these public pages, which
   # post daily and get reply threads, and follows them when they rotate. A
   # new database starts with placeholder ids: without canary pages nothing

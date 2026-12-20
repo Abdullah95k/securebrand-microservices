@@ -365,8 +365,55 @@ the keyed hash (the id, links and handles it named are dropped), and an
 counts and the request ID, never whom it erases. Pages and comments
 erased before D-098 stay as they were (deleted, or redacted).
 
-Not rewritten: Kafka topics, which age out by retention (7 days), and raw
-payloads kept for good, rewritten by a follow-up change.
+Not rewritten: Kafka topics, which age out by retention (7 days).
+
+**Raw files (D-098 item e, the owner, 21 Dec).** Raw responses
+(`fb.capture_raw`, under `fbs/keep/` and `fbs/30d/` in the raw bucket) are
+cleaned two ways:
+
+- crawlers clean each response before keeping it, with their suppression
+  set (so from `crawler.suppression_refresh` after a pass);
+- after a request's second pass, the scheduler leader sweeps the raw files
+  written before it (`privacy.raw_erasure`, on in production; only in
+  `apply`). One sweep covers every request waiting, at most once a day
+  (`interval`, 24h), reading and writing at most `bytes_per_second`
+  (5 MB/s together). It rewrites in place each file that names an erased
+  account, removes a file left with nothing, and marks the requests that
+  finished before it started (`erasure_requests.raw_done_at`).
+  `raw_erasure_sweeps` holds each sweep's counts and cursor: a sweep cut
+  short (a new leader, a restart) goes on from its cursor within the hour.
+
+What cleaning does to a response:
+
+- the erased account's object (an `id` with a `__typename` or a `name`)
+  keeps its type, its replacement ID and the lists it holds (a page's
+  posts, which are content); its name, username, link and pictures go;
+- its id anywhere else (a string, a number, JSON written inside a string)
+  and a link to it (its profile, or one of its posts or photos) become its
+  replacement ID; text stays as written;
+- a page load (HTML) that names it anywhere is dropped, since it has no
+  structure to rewrite, and so is a response naming a page erased before
+  D-098 (whose content was deleted).
+
+Accounts are found by keyed hash: every id, username and facebook.com link
+is hashed and looked up in `suppression`; no plain id is kept. Ids written
+inside other ids (a post id that starts with its page's id, base64 graph
+ids) are left, as they are in the database. A file that is not zstd JSONL
+is left and counted (`failed`); a line that doesn't parse is kept as it is.
+
+Signals, counts only: `fbs_raw_erasure_pending` (finished requests
+waiting for a sweep), `fbs_raw_erasure_objects_total{outcome}` (scanned,
+rewritten, removed, failed) and `fbs_raw_erasure_lines_total{where,op}`
+(capture or sweep; rewritten or dropped). Logs name a file only when it
+can't be read; never whom.
+
+Not fbs's: the raw bucket on the new server (Garage) keeps no old versions,
+so a rewrite leaves no older copy there. The platform's nightly copy to
+Backblaze B2 adds new and changed files, so B2 can keep the older copy of a
+rewritten file; the platform handles that on the B2 side, with the owner's
+approval at the erasure switch (the master, 21 Dec). The pilot's copy in
+the backups bucket (`fbs/shared-server/2026-11-07/`, its database dump and
+`raw/`) is not swept either.
 
 A request that fails on a passing error (database, object store, Kafka)
 stays `pending` and is retried after 1m, 2m, 4m, ... up to 4h between

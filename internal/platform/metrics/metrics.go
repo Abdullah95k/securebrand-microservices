@@ -159,6 +159,10 @@ var (
 	ErasurePending = gauge("erasure_pending", "Erasure requests waiting for a pass (in record mode, all of them).")
 	ErasurePasses  = counterVec("erasure_passes_total", "Erasure passes by pass (first, second) and outcome (done, retry, failed).", "pass", "outcome")
 	ErasureRows    = counterVec("erasure_rows_total", "Rows an erasure changed, by what was done (deleted, replaced, republished).", "op")
+	// Raw files (D-098 item e): counts only, never who or which file.
+	RawErasureLines   = counterVec("raw_erasure_lines_total", "Raw responses cleaned of erased accounts, by where (capture, sweep) and what was done (rewritten, dropped).", "where", "op")
+	RawErasureObjects = counterVec("raw_erasure_objects_total", "Raw files the sweep read, by outcome (scanned, rewritten, removed, failed).", "outcome")
+	RawErasurePending = gauge("raw_erasure_pending", "Finished erasure requests whose raw files wait for the sweep.")
 
 	// Persistence and jobs.
 	PersistRows = counterVec("persist_rows_total", "Rows written by the persister.", "entity", "op")

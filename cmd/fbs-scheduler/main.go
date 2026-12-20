@@ -13,11 +13,12 @@ import (
 
 	"github.com/abdullah95k/securebrand-microservices/internal/app"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
+	"github.com/abdullah95k/securebrand-microservices/internal/contract"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
+	"github.com/abdullah95k/securebrand-microservices/internal/crawl/rawsink"
 	"github.com/abdullah95k/securebrand-microservices/internal/discovery"
 	"github.com/abdullah95k/securebrand-microservices/internal/dispatch"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/ratelimit"
-	"github.com/abdullah95k/securebrand-microservices/internal/contract"
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 	"github.com/abdullah95k/securebrand-microservices/internal/handoff"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/httpserver"
@@ -194,6 +195,16 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 		disc := &scheduler.Discovery{DB: db, Producer: producer, Cfg: cfg.Discovery}
 		leaderLoops = append(leaderLoops, func(ctx context.Context) error {
 			return scheduler.Every(ctx, "discovery", cfg.Discovery.Interval, disc.Tick)
+		})
+	}
+	// The raw files written before an erasure finished (D-098 item e): the
+	// same keys reach the raw bucket (s3.raw_bucket).
+	if r := cfg.Privacy.RawErasure; r.Enabled && cfg.S3.RawBucket != "" {
+		sweeper := &rawsink.Sweeper{DB: db, S3: s3, Bucket: cfg.S3.RawBucket, Prefix: cfg.S3.RawPrefix,
+			Key: []byte(cfg.Privacy.AuthorHMACKey), Mode: cfg.Privacy.ErasureMode, Every: r.Interval,
+			BytesPerSecond: r.BytesPerSecond}
+		leaderLoops = append(leaderLoops, func(ctx context.Context) error {
+			return scheduler.Every(ctx, "raw-erasure", time.Hour, sweeper.Tick)
 		})
 	}
 	if cfg.FB.AIMD.Enabled {

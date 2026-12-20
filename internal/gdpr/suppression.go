@@ -87,6 +87,16 @@ func (s *Suppression) Synthetic(id int64) string {
 	return s.synthetic[id]
 }
 
+// Empty reports whether nothing is erased.
+func (s *Suppression) Empty() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.authors) == 0 && len(s.pages) == 0
+}
+
 // PageSuppressed reports whether the page was erased before D-098 (its
 // content deleted).
 func (s *Suppression) PageSuppressed(id int64) bool {

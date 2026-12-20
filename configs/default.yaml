@@ -368,6 +368,19 @@ privacy:
   erasure_mode: record
   # Each request is run twice this far apart, to catch what was in flight.
   erasure_second_pass: 10m
+  # Raw responses (D-098 item e, the owner, 21 Dec). Crawlers clean each
+  # response of erased accounts before keeping it. After a request's second
+  # pass, the scheduler leader sweeps the raw files written before it and
+  # rewrites, in place, those naming an erased account: its object keeps
+  # its type, its replacement ID and the lists it holds (a page's posts);
+  # its id elsewhere and links to it become the replacement ID; text stays
+  # as written. A page load (HTML) naming one is removed. One sweep covers
+  # every request waiting, at most once per interval, only in apply mode.
+  # Logs and metrics carry counts only.
+  raw_erasure:
+    enabled: false
+    interval: 24h
+    bytes_per_second: 5000000   # reads and writes together
   # Days each kind of data is kept; 0 keeps it for good. The owner keeps
   # every processed record and every version of it (decision D-004): all 0.
   # Nothing is deleted from fbs's database until the platform's permanent

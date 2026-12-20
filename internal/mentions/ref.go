@@ -72,6 +72,10 @@ func vanityRef(s string) string {
 	return "v:" + s
 }
 
+// VanityRef is the reference of a username ("v:<name>", "id:<n>" for one
+// written in digits), or "" when s is not one.
+func VanityRef(s string) string { return vanityRef(s) }
+
 // URLRef returns the account reference a facebook.com link names: its
 // profile or page (also for a link to one of its posts or photos), or ""
 // when the link names none (groups, events, hashtags, search, share links,
