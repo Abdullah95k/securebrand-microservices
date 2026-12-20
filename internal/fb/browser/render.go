@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -67,6 +68,9 @@ type Options struct {
 	// BlockMedia fails image, media and font requests: they cost proxy
 	// bandwidth and carry nothing a bootstrap or capture needs.
 	BlockMedia bool
+	// DeviceScaleFactor is the identity's screen pixel ratio
+	// (window.devicePixelRatio); 0 leaves Chromium's own.
+	DeviceScaleFactor float64
 }
 
 // ClientHints is the user-agent metadata of a fingerprint.
@@ -166,6 +170,9 @@ func Render(ctx context.Context, binary string, opts Options) (*Result, error) {
 	var args []string
 	if opts.UserAgent != "" {
 		args = append(args, "--user-agent="+opts.UserAgent)
+	}
+	if opts.DeviceScaleFactor > 0 {
+		args = append(args, "--force-device-scale-factor="+strconv.FormatFloat(opts.DeviceScaleFactor, 'f', -1, 64))
 	}
 	if opts.AcceptLanguage != "" {
 		args = append(args, "--lang="+strings.SplitN(opts.AcceptLanguage, ",", 2)[0])

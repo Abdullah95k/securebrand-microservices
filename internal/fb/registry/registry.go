@@ -404,6 +404,13 @@ var placeholder = regexp.MustCompile(`^\{\{(\w+)\}\}$`)
 // Render fills the variables template. Placeholders without a value become
 // JSON null.
 func Render(tmpl json.RawMessage, vars map[string]any) ([]byte, error) {
+	return RenderScale(tmpl, vars, 0)
+}
+
+// RenderScale renders tmpl like Render and, when the template has a
+// top-level scale variable and scale is set, sends scale in its place:
+// the screen pixel ratio of the identity making the request.
+func RenderScale(tmpl json.RawMessage, vars map[string]any, scale float64) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(tmpl))
 	dec.UseNumber()
 	var v any
@@ -411,6 +418,11 @@ func Render(tmpl json.RawMessage, vars map[string]any) ([]byte, error) {
 		return nil, fmt.Errorf("registry: template: %w", err)
 	}
 	v = fill(v, vars)
+	if m, ok := v.(map[string]any); ok && scale > 0 {
+		if _, ok := m["scale"]; ok {
+			m["scale"] = scale
+		}
+	}
 	return json.Marshal(v)
 }
 

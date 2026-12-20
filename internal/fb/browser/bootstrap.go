@@ -153,7 +153,7 @@ func (b *Bootstrapper) Bootstrap(ctx context.Context, id *session.Identity, rawU
 // hints, its cookies, media blocked.
 func (b *Bootstrapper) options(id *session.Identity, rawURL string) (Options, error) {
 	opts := Options{URL: rawURL, UserAgent: id.FP.UserAgent, AcceptLanguage: b.AcceptLanguage,
-		Cookies: id.Doer.Cookies(id.Base), NoSandbox: b.NoSandbox, BlockMedia: true,
+		Cookies: id.Doer.Cookies(id.Base), NoSandbox: b.NoSandbox, BlockMedia: true, DeviceScaleFactor: id.DPR(),
 		Hints: HintsFrom(id.FP.SecChUa, id.FP.SecChUaPlatform, id.FP.SecChUaMobile)}
 	if id.Endpoint.URL != "" {
 		p, err := url.Parse(id.Endpoint.URL)

@@ -299,3 +299,19 @@ func browserProcesses(t *testing.T) int {
 	}
 	return n
 }
+
+// The browser has the identity's screen: the page sees its pixel ratio.
+func TestRenderUsesTheIdentitysScreen(t *testing.T) {
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, `<html><body><script>document.body.setAttribute("data-dpr", String(window.devicePixelRatio))</script></body></html>`)
+	}))
+	t.Cleanup(hs.Close)
+	res, err := render(t, Options{URL: hs.URL, UserAgent: "Mozilla/5.0 fbs-test", DeviceScaleFactor: 1.5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(res.HTML), `data-dpr="1.5"`) {
+		t.Fatalf("the page saw another screen: %.300s", res.HTML)
+	}
+}
