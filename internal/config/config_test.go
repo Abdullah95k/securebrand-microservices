@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -72,7 +73,7 @@ func TestSchedulingDefaults(t *testing.T) {
 		len(pr.RecrawlAt) != 2 || pr.RecrawlMinComments != 20 {
 		t.Fatalf("post refresh: %+v", pr)
 	}
-	if !s.Budget.Enabled || s.Budget.Stretch != 2 || len(s.Budget.StretchTiers) != 3 {
+	if !s.Budget.Enabled || s.Budget.Stretch != 2 || strings.Join(s.Budget.StretchTiers, ",") != "T4,T3,T2,dormant,long_tail" {
 		t.Fatalf("budget: %+v", s.Budget)
 	}
 	c.Scheduler.Tiers[1].MinPostsPerDay = 50
