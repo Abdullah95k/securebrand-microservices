@@ -18,6 +18,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
 	"github.com/abdullah95k/securebrand-microservices/internal/topics"
@@ -112,23 +113,31 @@ func (j *Janitor) retry(ctx context.Context, mediaID string) error {
 }
 
 func (j *Janitor) fillReady(ctx context.Context, r *fbv1.MediaReady) error {
-	var kind, variant, fbID string
-	var post, page, comment *int64
+	var kind, variant, fbID, ownerType string
+	var owner, post, page, comment *int64
 	var w, h *int32
 	var dur *int64
 	var sha []byte
 	var ct, alt *string
 	var deleteAfter *time.Time
-	err := j.DB.QueryRow(ctx, `SELECT fb_media_id, kind, variant, post_id, page_id, comment_id, width, height, duration_ms, sha256,
-		mime, alt_text, delete_after FROM media WHERE media_id = $1`, r.MediaId).
-		Scan(&fbID, &kind, &variant, &post, &page, &comment, &w, &h, &dur, &sha, &ct, &alt, &deleteAfter)
+	err := j.DB.QueryRow(ctx, `SELECT fb_media_id, kind, variant, owner_type, owner_id, post_id, page_id, comment_id, width, height,
+		duration_ms, sha256, mime, alt_text, delete_after FROM media WHERE media_id = $1`, r.MediaId).
+		Scan(&fbID, &kind, &variant, &ownerType, &owner, &post, &page, &comment, &w, &h, &dur, &sha, &ct, &alt, &deleteAfter)
 	if err != nil {
 		return err
 	}
 	r.FbMediaId, r.Variant = fbID, variant
 	r.Kind = fbv1.MediaKind(fbv1.MediaKind_value["MEDIA_KIND_"+strings.ToUpper(kind)])
-	// An erased account's stand-in number (D-098) isn't sent: the media is
-	// linked through its post.
+	r.OwnerType, r.OwnerId = ownerType, derefInt(owner)
+	// An erased account's stand-in number (D-098) isn't sent: its
+	// replacement is the account, and the media is linked through its post.
+	var sup *gdpr.Suppression
+	if derefInt(page) < 0 {
+		if sup, err = gdpr.Lookup(ctx, j.DB, nil, []int64{*page}); err != nil {
+			return err
+		}
+	}
+	r.AccountId = readyAccount(r.Kind, r.OwnerId, derefInt(page), sup)
 	r.PostId, r.PageId, r.CommentId = derefInt(post), max(derefInt(page), 0), comment
 	r.Width, r.Height, r.DurationMs = derefInt32(w), derefInt32(h), derefInt(dur)
 	r.Object.Sha256, r.Object.ContentType, r.AltText = sha, deref(ct), deref(alt)

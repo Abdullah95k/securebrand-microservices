@@ -88,8 +88,11 @@ message MediaReady {
   // (a commenter's profile picture, D-097).
   string owner_type = 20;
   int64 owner_id = 21;
-  // For a profile picture or cover: the account it shows, in the unified
-  // contract's form (fb:account:<id>).
+  // The account, in the unified contract's form (fb:account:<id>): for a
+  // profile picture or cover, the account it shows; for the media of a post
+  // or comment, the post's page account. An erased account's (D-098) is its
+  // replacement ID (fb:account:erased:<random>); its stand-in number is
+  // never sent, and page_id is then 0.
   string account_id = 22;
 }
 
