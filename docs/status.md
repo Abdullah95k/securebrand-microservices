@@ -1,6 +1,6 @@
 # fbs status
 
-**Updated:** 20 December 2026, Iraq time. The master session reads this first.
+**Updated:** 21 December 2026, Iraq time. The master session reads this first.
 
 ## Now
 
@@ -22,7 +22,7 @@
   - `make chart-smoke` replays that order.
 - **REQ-001** (the 48-hour run, every deletion, who uses the API, the shared server): answered in [`docs/master/fbs-req001-answers.md`](master/fbs-req001-answers.md). The pilot report follows the 48-hour run.
   - **Media files:** deleted after analysis acknowledges them or after 72 hours, as now (the owner, 7 November).
-- **REQ-023 and REQ-024** (production's PostgreSQL: PgBouncer in transaction mode, 50 connections): in a PR.
+- **REQ-023 and REQ-024** (production's PostgreSQL: PgBouncer in transaction mode, 50 connections): merged ([#75](https://github.com/Abdullah95k/securebrand-microservices/pull/75)).
   - **Transaction pooling:** leases instead of session advisory locks (two schedulers can run again); pgx `cache_describe` on every pool; 4 connections per process; a full database waited out at start-up (deploy hooks up to 45 minutes).
   - **Fewer idle queries:** readiness checked at most once a minute, idle loops back off, crawlers reread the registry every 60 s.
   - **Tested:** CI runs the integration tests through PgBouncer in transaction mode with `max_prepared_statements = 0`.
@@ -56,7 +56,7 @@
 
 | Field | Value |
 |---|---|
-| Commit | `de9c1d4140d226d874d713c4a8945304c3b16d0a` ([#73](https://github.com/Abdullah95k/securebrand-microservices/pull/73): the mention checker on) |
+| Commit | Last sent to the master for pinning (21 Dec): `233472bed8ae2751f8e17dbdd1f5539f9ca0d969` ([#108](https://github.com/Abdullah95k/securebrand-microservices/pull/108): raw files cleaned of erased accounts). The pin the platform deploys is the master's; asked to confirm it on 21 Dec. |
 | Image | `fbs`: `deploy/docker/Dockerfile`, context `.`, target `""` (the last stage, no browser) |
 | Chart | `deploy/helm/fbs` |
 | Values | `values-production.yaml` |
@@ -74,6 +74,19 @@
 - **H:** fixes 5–13 now, while the cluster isn't ready.
 - **I:** the master orchestrates: fbs stays aligned with it.
 
+## Before the new server goes live
+
+Nothing in fbs's code blocks go-live: phase 1 of the contract flows to ClickHouse as it is. Left, as of 21 Dec:
+
+- **Media for analysis (asked the master, 21 Dec):** fbs sends media on `fb.media.ready.v1` (and `fb.media.processed`/`deleted`), not `content.media.ready.v1`. If analysis reads only the `content.*` topic, phase 2 media becomes a go-live item for fbs.
+- **Contract phase 2, not built** (it adds to what ClickHouse gets): `content.media.v1` and the `content.media.ready/processed/deleted.v1` hand-off; `collection.coverage.v1`, and `PARTIAL` for a comment read stopped by the per-post cap (it says `COMPLETE` today); `provenance.raw_ref`. Done from phase 2: `discovery.candidate.v1` ([#99](https://github.com/Abdullah95k/securebrand-microservices/pull/99)), the 1% raw sample ([#61](https://github.com/Abdullah95k/securebrand-microservices/pull/61)) and rounded counts.
+- **The platform's switches** (in `values-production.yaml`):
+  - `contract.enabled` is off: nothing goes out on the `content.*` topics, and candidates, erasures and keyword variants wait for it;
+  - `privacy.erasure_mode` is `record`: `apply` carries erasures out and starts the raw-file sweep;
+  - `contract.discovered_keywords` waits for the platform to confirm the topic;
+  - the search probe is a manual Job: until it shows logged-out search returns results, every keyword search ends without a request.
+- **The start order and the master's checks** below, recorded on 7 November; Valkey and Kafka asked again for the new server on 21 Dec.
+
 ## Waiting on
 
 - **The start order** (agreed with the master, 7 November):
@@ -83,8 +96,8 @@
   4. The page seed: the post-sync hook registers the 150 pages once registry-sync has found the real query ids (it waits up to 25 minutes). If the first sync's hook didn't succeed (it timed out, or the sync ended while the crawlers waited), one more sync of fbs runs it.
   5. The 48-hour run: the master sends `fbctl report load --since 48h` at 24 and 48 hours.
 - **`PROXIES_FBS` (the owner):** added to the platform repository's GitHub secrets only after the pilot has stopped. YAML in fbs's format (`phase0/proxies.example.yaml`): `fb.proxy.tiers` with one tier `isp`, `kind: static_list`, the pilot's country and its endpoints in the same order (exits are named `isp#1`, `isp#2`… by position).
-- **Valkey (the master):** confirm `SELECT 1` on the live instance (database 1 is reserved for fbs).
-- **Kafka permissions (the master):** confirm `fbs-kafka` can list offsets and describe groups `fbs-*` on the live cluster.
+- **Valkey (the master):** confirm `SELECT 1` on the live instance (database 1 is reserved for fbs). Asked again for the new server, 21 Dec.
+- **Kafka permissions (the master):** confirm `fbs-kafka` can list offsets and describe groups `fbs-*` on the live cluster. Asked again for the new server, 21 Dec.
 - **The backups copy** (REQ-007 fix 1): **done.** Done 7 November: `s3://securebrand-prod-backups/fbs/shared-server/2026-11-07/`, 2,044 objects, 1.4 GiB. `fbs.dump` 1,396,880,351 bytes, SHA-256 checked by reading it back; `counts.txt` at 17:22:12Z (400 pages, 35,242 posts, 2,567,285 comments, 13,055 jobs); `raw/` 2,040 files (2,040 on the server); `phase0-out.tar.gz` 73.9 MiB. The pilot was stopped with `make pilot-down`; its volumes are kept and nothing was deleted. The temporary key was deleted.
 
 ## Tracking
