@@ -3,18 +3,26 @@ package contract_test
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	contentv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/content/v1"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
+	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	"github.com/abdullah95k/securebrand-microservices/internal/contract"
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
+	"github.com/abdullah95k/securebrand-microservices/internal/persist"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
+	"github.com/abdullah95k/securebrand-microservices/internal/store"
 	"github.com/abdullah95k/securebrand-microservices/internal/testenv"
 )
 
@@ -184,5 +192,215 @@ func TestErasuresRepublishAndTombstone(t *testing.T) {
 	var left int
 	if err := db.QueryRow(ctx, `SELECT count(*) FROM contract_state WHERE id = 'fb:account:1001' OR id = $1`, candidate).Scan(&left); err != nil || left != 0 {
 		t.Errorf("%d rows about the account kept (%v)", left, err)
+	}
+}
+
+// accountAsPost stores what fbs held in November: page n with a real post
+// (31) and a "post" filed under the page's own number, with two comments
+// that have counts, beside another page's post that shares it. It returns
+// what the persister of then sent.
+func accountAsPost(t *testing.T, db *pgxpool.Pool, now time.Time, n int64) contract.Batch {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := store.EnsurePartitions(ctx, db, now, store.PartitionWindow{MonthsBack: 1, MonthsAhead: 1, DaysBack: 1, DaysAhead: 1}); err != nil {
+		t.Fatal(err)
+	}
+	var live contract.Batch
+	w := &persist.Writer{DB: db, Collect: &live}
+	created, seen := timestamppb.New(now.Add(-time.Hour)), now.Add(-time.Minute)
+	const stored = 99 // the writer refuses the account's number now: stored as 99, then renamed
+	native := strconv.FormatInt(n, 10)
+	link := "https://www.facebook.com/" + native
+	if err := w.Pages(ctx, []*fbv1.Page{{Obs: ob(seen, "pg"), PageId: n, Name: "Example Page", Kind: "page", Status: fbv1.PageStatus_PAGE_STATUS_ACTIVE}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Posts(ctx, []*fbv1.Post{
+		{Obs: ob(seen, "p1"), PostId: stored, PageId: n, CreatedAt: created, Text: "the account", Permalink: link, CommentCount: n64(2),
+			Status: fbv1.PostStatus_POST_STATUS_VISIBLE},
+		{Obs: ob(seen, "p2"), PostId: 31, PageId: n, CreatedAt: created, Text: "a real post", CommentCount: n64(0), Status: fbv1.PostStatus_POST_STATUS_VISIBLE},
+		{Obs: ob(seen, "p3"), PostId: 32, PageId: 1002, CreatedAt: created, Text: "a share", SharedPostId: n64(n), SharedPostUrl: link,
+			Status: fbv1.PostStatus_POST_STATUS_VISIBLE},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Comments(ctx, []*fbv1.Comment{
+		{Obs: ob(seen, "c1"), CommentId: 701, PostId: stored, PageId: n, PostCreatedAt: created, CreatedAt: created, Text: "Nice", Url: link + "?comment_id=701",
+			Author: &fbv1.Author{Id: "100000000000001", Name: "A. Person", AuthorKey: []byte{1}}, Reactions: &fbv1.Reactions{Total: 4}, ReplyCount: n64(1)},
+		{Obs: ob(seen, "c2"), CommentId: 702, PostId: stored, PageId: n, PostCreatedAt: created, CreatedAt: created, Text: "Yes", Depth: 1,
+			ParentCommentId: n64(701), RootCommentId: n64(701), Author: &fbv1.Author{Id: "100000000000002", Name: "B. Person", AuthorKey: []byte{2}},
+			Reactions: &fbv1.Reactions{Total: 1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"posts", "post_index", "post_metrics", "comments"} {
+		if _, err := db.Exec(ctx, `UPDATE `+table+` SET post_id = $1 WHERE post_id = $2`, n, stored); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range live.Posts {
+		if p.PostId == stored {
+			p.PostId = n
+		}
+	}
+	for _, c := range live.Comments {
+		c.PostId = n
+	}
+	return live
+}
+
+// An account filed as a post, sent before fbs refused it: erasing the
+// account leaves its number nowhere in what consumers hold. The post is
+// withdrawn from the topics keyed by post, its comments go out again (with
+// their counts) under fb:post:erased:<...>, and the share of it points at
+// nothing. The eraser and the publisher run together, as in the scheduler.
+func TestErasureWithdrawsAnAccountFiledAsAPost(t *testing.T) {
+	db := testenv.Postgres(t)
+	brokers := testenv.Kafka(t)
+	ctx := context.Background()
+	const account = int64(100064000000777)
+	const number = "100064000000777"
+	live := accountAsPost(t, db, time.Now().UTC().Truncate(time.Second), account)
+	prefix := testenv.TopicPrefix()
+	prod := newProducer(t, brokers, prefix)
+	pub := &contract.Publisher{DB: db, Producer: prod, Meta: backfillMeta, Production: true}
+	if r := pub.Publish(ctx, live); r.Failed+r.Invalid > 0 || r.Published == 0 {
+		t.Fatalf("live: %+v", r)
+	}
+	if _, err := db.Exec(ctx, `INSERT INTO erasure_requests (id, subject_type, page_id, input, status) VALUES (gen_random_uuid(), 'page', $1, '{}', 'pending')`, account); err != nil {
+		t.Fatal(err)
+	}
+	key := []byte("secret")
+	e := &gdpr.Eraser{DB: db, Producer: prod, HMACKey: key, Mode: gdpr.ModeApply, Republisher: &contract.Erasures{Pub: pub, HMACKey: key}}
+	for range 2 {
+		if err := e.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(ctx, `UPDATE erasure_requests SET next_attempt_at = now() - interval '1 second'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var status, rep string
+	if err := db.QueryRow(ctx, `SELECT status, replacement_id FROM erasure_requests`).Scan(&status, &rep); err != nil || status != "done" {
+		t.Fatalf("request %q: %v", status, err)
+	}
+
+	got := records(t, brokers, prod, prefix)
+	for _, tp := range []string{contract.TopicPost, contract.TopicMetrics, contract.TopicComment} {
+		withdrawn, before := false, 0
+		for _, r := range got[tp] {
+			if string(r.Key) != "fb:post:"+number {
+				continue
+			}
+			if withdrawn = r.Value == nil; !withdrawn {
+				before++
+			}
+		}
+		if !withdrawn || before == 0 {
+			t.Errorf("%s: %d records under the account's number, withdrawn last: %v", tp, before, withdrawn)
+		}
+	}
+	// What a consumer holds: per item, its latest version, without what a
+	// tombstone withdrew. (Records of one key keep their order.)
+	for tp, rs := range got {
+		latest := map[string]*kgo.Record{}
+		version := map[string]int64{}
+		for _, r := range rs {
+			if r.Value == nil {
+				for id, h := range latest {
+					if string(h.Key) == string(r.Key) {
+						delete(latest, id)
+					}
+				}
+				continue
+			}
+			// Every message has its envelope first; a Post reads any of them.
+			var m contentv1.Post
+			if err := (proto.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(r.Value[:envelopeLen(t, r.Value)], &m); err != nil {
+				t.Fatal(err)
+			}
+			if id := m.Envelope.GetId(); m.Envelope.GetVersion() >= version[id] {
+				latest[id], version[id] = r, m.Envelope.GetVersion()
+			}
+		}
+		for id, r := range latest {
+			if strings.Contains(string(r.Key), number) || strings.Contains(string(r.Value), number) {
+				t.Errorf("%s: %s still holds the account's number", tp, id)
+			}
+		}
+	}
+	post := "fb:post:" + strings.TrimPrefix(rep, "fb:account:")
+	c, _ := last(t, got[contract.TopicComment], "fb:comment:701", func() *contentv1.Comment { return &contentv1.Comment{} })
+	if c.PostId != post || c.AccountId != rep || c.Text.GetText() != "Nice" || c.Url != "" || c.Author.GetAccount().GetDisplayName() != "A. Person" {
+		t.Errorf("comment 701: post %q account %q url %q text %q", c.PostId, c.AccountId, c.Url, c.Text.GetText())
+	}
+	if c, _ := last(t, got[contract.TopicComment], "fb:comment:702", func() *contentv1.Comment { return &contentv1.Comment{} }); c.PostId != post || c.ParentCommentId != "fb:comment:701" {
+		t.Errorf("reply 702: post %q parent %q", c.PostId, c.ParentCommentId)
+	}
+	m, n := last(t, got[contract.TopicMetrics], "fb:comment:701", func() *contentv1.Metrics { return &contentv1.Metrics{} })
+	if m.ParentId != post || n != 2 {
+		t.Errorf("comment 701's counts: parent %q, sent %d times", m.ParentId, n)
+	}
+	if p, _ := last(t, got[contract.TopicPost], "fb:post:32", func() *contentv1.Post { return &contentv1.Post{} }); p.Reshare != nil {
+		t.Errorf("the share still points somewhere: %v", p.Reshare)
+	}
+	if p, _ := last(t, got[contract.TopicPost], "fb:post:31", func() *contentv1.Post { return &contentv1.Post{} }); p.AccountId != rep || p.Text.GetText() != "a real post" {
+		t.Errorf("post 31: account %q text %q", p.AccountId, p.Text.GetText())
+	}
+	var left int
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM contract_state WHERE id LIKE '%' || $1 || '%'`, number).Scan(&left); err != nil || left != 0 {
+		t.Errorf("%d contract_state rows name the account (%v)", left, err)
+	}
+}
+
+// envelopeLen is the length of a message's first field, its envelope.
+func envelopeLen(t *testing.T, b []byte) int {
+	t.Helper()
+	num, _, n := protowire.ConsumeField(b)
+	if num != 1 || n < 0 {
+		t.Fatalf("first field %d (%d)", num, n)
+	}
+	return n
+}
+
+// The backfill leaves out an account filed as a post, with its counts and
+// the comments on it, and sends the rest: before its erasure from any
+// database, and after it from the pilot's, which no erasure rewrote.
+func TestBackfillLeavesOutAccountsFiledAsPosts(t *testing.T) {
+	db := testenv.Postgres(t)
+	brokers := testenv.Kafka(t)
+	ctx := context.Background()
+	const account = int64(100064000000777)
+	accountAsPost(t, db, time.Now().UTC().Truncate(time.Second), account)
+	key := []byte("secret")
+	for i, erased := range []bool{false, true} {
+		if erased {
+			rep := gdpr.NewReplacement()
+			if _, err := db.Exec(ctx, `INSERT INTO suppression (subject_type, subject_key, replacement_id, synthetic_id) VALUES ('author', $1, $2, $3)`,
+				hex.EncodeToString(gdpr.AccountKey(key, account)), rep, gdpr.SyntheticID(rep)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		prefix := testenv.TopicPrefix()
+		prod := newProducer(t, brokers, prefix)
+		b := &contract.Backfill{Source: db, State: db, Pub: &contract.Publisher{DB: db, Producer: prod, Meta: backfillMeta, Production: true},
+			Meta: backfillMeta, Name: fmt.Sprint("run", i), Other: true, HMACKey: key, Rate: 1e6}
+		rep, err := b.Run(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for stage, want := range map[string]int64{"posts": 1, "post_metrics": 1, "comments": 2} {
+			if c := rep.Counts[stage]; c.Skipped != want || c.Invalid+c.Failed != 0 {
+				t.Errorf("erased %v, %s: %+v, want %d skipped", erased, stage, *c, want)
+			}
+		}
+		sent := map[string]bool{}
+		for _, rs := range records(t, brokers, prod, prefix) {
+			for _, r := range rs {
+				sent[string(r.Key)] = true
+			}
+		}
+		if sent[contract.PostID(account)] || !sent["fb:post:31"] || !sent["fb:post:32"] {
+			t.Errorf("erased %v: sent %v", erased, sent)
+		}
 	}
 }

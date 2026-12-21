@@ -873,3 +873,42 @@ func TestCommentersOnIraqiPostsRankHigher(t *testing.T) {
 		t.Fatalf("after the edit: relevance %v", r)
 	}
 }
+
+// What an older crawler filed as a post under its page's own number (an
+// account read as a post), and the comments on it, are neither stored nor
+// sent: they would keep the account's number through its erasure.
+func TestAccountsFiledAsPostsAreNotWritten(t *testing.T) {
+	db := testenv.Postgres(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := store.EnsurePartitions(ctx, db, now, store.PartitionWindow{MonthsBack: 2, MonthsAhead: 1, DaysBack: 1, DaysAhead: 1}); err != nil {
+		t.Fatal(err)
+	}
+	const page = int64(100064000000777)
+	created := timestamppb.New(now.Add(-time.Hour))
+	var live contract.Batch
+	w := &Writer{DB: db, Collect: &live}
+	if err := w.Posts(ctx, []*fbv1.Post{
+		{Obs: obs(now, "a"), PostId: page, PageId: page, CreatedAt: created, Text: "the account"},
+		{Obs: obs(now, "b"), PostId: 31, PageId: page, CreatedAt: created, Text: "a post"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Comments(ctx, []*fbv1.Comment{
+		{Obs: obs(now, "c"), CommentId: 70, PostId: page, PageId: page, PostCreatedAt: created, Text: "on the account"},
+		{Obs: obs(now, "d"), CommentId: 71, PostId: 31, PageId: page, PostCreatedAt: created, Text: "on the post"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var posts, index, metrics, comments int
+	if err := db.QueryRow(ctx, `SELECT (SELECT count(*) FROM posts), (SELECT count(*) FROM post_index), (SELECT count(*) FROM post_metrics),
+		(SELECT count(*) FROM comments)`).Scan(&posts, &index, &metrics, &comments); err != nil {
+		t.Fatal(err)
+	}
+	if posts != 1 || index != 1 || metrics != 1 || comments != 1 {
+		t.Errorf("stored %d posts, %d index rows, %d metrics, %d comments; want 1 of each", posts, index, metrics, comments)
+	}
+	if len(live.Posts) != 1 || live.Posts[0].PostId != 31 || len(live.Comments) != 1 || live.Comments[0].CommentId != 71 {
+		t.Errorf("sent on: posts %v comments %v", live.Posts, live.Comments)
+	}
+}

@@ -119,6 +119,24 @@ func (w *Writer) erased(sup *gdpr.Suppression) gdpr.Erased {
 	return gdpr.Erased{S: sup, Key: w.HMACKey, Pages: true}
 }
 
+// notAccounts leaves out posts filed under their page's own number, and the
+// comments on them: an account read as a post, which the parser refuses
+// now (what an older crawler sent may still be in flight). Stored, they
+// would keep the account's number through its erasure.
+func notAccounts[T interface {
+	GetPostId() int64
+	GetPageId() int64
+}](entity string, xs []T) []T {
+	kept := make([]T, 0, len(xs))
+	for _, x := range xs {
+		if x.GetPostId() != x.GetPageId() {
+			kept = append(kept, x)
+		}
+	}
+	metrics.PersistRows.WithLabelValues(entity, "account_as_post").Add(float64(len(xs) - len(kept)))
+	return kept
+}
+
 // latest keeps the most recently observed message per key.
 // It also removes NUL characters, which Postgres can't store (stripNUL).
 func latest[T interface {
@@ -172,6 +190,7 @@ func copyTemp(ctx context.Context, tx pgx.Tx, tmp, like string, cols []string, r
 // Posts upserts posts, maintains post_index and appends post_metrics rows
 // when engagement changed.
 func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
+	posts = notAccounts("post", posts)
 	posts = latest(posts, func(p *fbv1.Post) string { return strconv.FormatInt(p.PostId, 10) })
 	if len(posts) == 0 {
 		return nil
@@ -387,6 +406,7 @@ func postRelevance(ctx context.Context, tx pgx.Tx, evs []mentions.Event) error {
 // a newer one with other text counts as an edit, and one newer than the
 // comment's deletion makes it visible again.
 func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
+	cs = notAccounts("comment", cs)
 	cs = latest(cs, func(c *fbv1.Comment) string { return strconv.FormatInt(c.CommentId, 10) })
 	if len(cs) == 0 {
 		return nil

@@ -53,7 +53,8 @@ type Backfill struct {
 	start time.Time
 }
 
-// Counts are a stage's outcomes. Skipped: rows of erased pages.
+// Counts are a stage's outcomes. Skipped: rows of erased pages, and those
+// of a post filed under its page's own number (accountPost).
 type Counts struct {
 	Read      int64 `json:"read"`
 	Published int64 `json:"published"`
@@ -193,7 +194,7 @@ func (b *Backfill) read(ctx context.Context, s schema, stage string, pos cursor)
 			ps, next, err = readPostMetrics(ctx, b.Source, pos, b.Since, b.Batch)
 		}
 		for _, p := range ps {
-			if b.sup.PageSuppressed(p.PageId) {
+			if b.sup.PageSuppressed(p.PageId) || accountPost(p.PostId, p.PageId) {
 				skipped++
 				continue
 			}
@@ -208,7 +209,7 @@ func (b *Backfill) read(ctx context.Context, s schema, stage string, pos cursor)
 	case "comments":
 		cs, next, err := readComments(ctx, b.Source, s, pos, b.Since, b.Batch)
 		for _, c := range cs {
-			if b.sup.PageSuppressed(c.PageId) {
+			if b.sup.PageSuppressed(c.PageId) || accountPost(c.PostId, c.PageId) {
 				skipped++
 				continue
 			}
@@ -220,6 +221,14 @@ func (b *Backfill) read(ctx context.Context, s schema, stage string, pos cursor)
 	}
 	return nil, pos, 0, 0, fmt.Errorf("contract: backfill: unknown stage %q", stage)
 }
+
+// accountPost reports a post filed under its page's own number: an account
+// read as a post before the parser refused it (2 of 122,432 posts in
+// November 2026). An ID on Facebook names one object, so it is no post, and
+// neither it nor what hangs off it is sent as one. Stand-in numbers
+// (negative) don't count: the comments an erasure moved off such a post have
+// one as their post and their page.
+func accountPost(post, page int64) bool { return post == page && post > 0 }
 
 // erased applies D-098 with fbs's suppression set: erased accounts give way
 // to their replacement IDs, and their profiles are left out.

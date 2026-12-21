@@ -528,3 +528,117 @@ func TestSyntheticIDMatchesTheMigration(t *testing.T) {
 }
 
 func hexKey(k []byte) string { return hex.EncodeToString(k) }
+
+// A post filed under the account's own number (an account read as a post,
+// before the parser refused it) isn't kept under the replacement: its ID is
+// the account's. It goes with its counts; the comments on it stay, under the
+// stand-in number, without the ids and link that hold the old one, and are
+// republished; its media stays, naming no post. That holds for one on the account's page and
+// one on another's, for rows post_index doesn't know, for a comment written
+// again between the passes, and for a replacement the platform's takes over.
+func TestErasureDropsPostsFiledUnderTheAccountsNumber(t *testing.T) {
+	db := testenv.Postgres(t)
+	ctx := context.Background()
+	prod, err := kafka.NewProducer(kafka.ClientConfig{Brokers: testenv.Kafka(t), TopicPrefix: testenv.TopicPrefix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prod.Close()
+	key := []byte("secret")
+	const page, author = int64(100064000000777), int64(100001000000888)
+	created := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	for _, table := range []string{"posts", "comments"} {
+		if err := store.EnsurePartitionFor(ctx, db, table, created); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.EnsurePartitionFor(ctx, db, "post_metrics", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	comment := query{`INSERT INTO comments (post_created_at, post_id, comment_id, page_id, graph_id, feedback_id, url, extra, depth, author_key, text, content_hash, first_seen_at, last_seen_at)
+		VALUES ($1, $2, 70, $2, 'Y29tbWVudDox', 'ZmVlZGJhY2s6MQ==', 'https://www.facebook.com/' || $2::bigint || '?comment_id=70', '{"k":1}', 0, '\xbb', 'someone''s words', '\x01', now(), now())`,
+		[]any{created, page}}
+	run(t, db,
+		query{`INSERT INTO posts (post_created_at, post_id, page_id, post_type, text, permalink, content_hash, first_seen_at, last_seen_at) VALUES
+			($1, $2, $2, 'status', 'the account as a post', 'https://www.facebook.com/' || $2::bigint, '\x01', now(), now()),
+			($1::timestamptz - interval '1 minute', $2, $2, 'status', 'again, at another time', NULL, '\x01', now(), now()),
+			($1, $3, 7, 'status', 'a writer as a post on another page', NULL, '\x01', now(), now()),
+			($1::timestamptz - interval '1 minute', $3, 7, 'status', 'again, unknown to post_index', NULL, '\x01', now(), now()),
+			($1, 31, $2, 'status', 'a real post', NULL, '\x01', now(), now())`, []any{created, page, author}},
+		query{`INSERT INTO posts (post_created_at, post_id, page_id, post_type, shared_post_id, shared_post_url, content_hash, first_seen_at, last_seen_at)
+			VALUES ($1, 32, 7, 'share', $2, 'https://www.facebook.com/' || $2::bigint, '\x01', now(), now())`, []any{created, page}},
+		query{`INSERT INTO post_index (post_id, page_id, post_created_at) VALUES ($2, $2, $1), ($3, 7, $1), (31, $2, $1), (32, 7, $1)`, []any{created, page, author}},
+		query{`INSERT INTO post_metrics (post_id, captured_at, page_id) VALUES ($1, now(), $1), ($2, now(), 7), (31, now(), $1)`, []any{page, author}},
+		query{`INSERT INTO post_refresh (post_id, page_id, post_created_at, next_refresh_at) VALUES ($1, 7, now(), now())`, []any{author}},
+		comment,
+		query{`INSERT INTO comments (post_created_at, post_id, comment_id, page_id, depth, author_key, text, content_hash, first_seen_at, last_seen_at)
+			VALUES ($1, $2, 80, 7, 0, '\xbb', 'on the writer', '\x01', now(), now()), ($1, 31, 71, $3, 0, '\xbb', 'on the real post', '\x01', now(), now())`, []any{created, author, page}},
+		query{`INSERT INTO media (media_id, fb_media_id, variant, kind, owner_type, owner_id, post_id, comment_id, page_id, status) VALUES
+			('00000000-0000-0000-0000-0000000000c1', 'f1', 'orig', 'photo', 'post', $1, $1, NULL, $1, 'discovered'),
+			('00000000-0000-0000-0000-0000000000c2', 'f2', 'orig', 'photo', 'comment', 70, $1, 70, $1, 'discovered')`, []any{page}},
+		query{`INSERT INTO mention_events (account_ref, account_id, kind, via, page_id, post_id, seen_at) VALUES ('id:9', 9, 'profile', 'tag', $1, $1, now())`, []any{page}},
+		query{`INSERT INTO checked_accounts (account_ref, account_id, source, status, first_page_id, first_post_id, first_seen_at, last_seen_at)
+			VALUES ('id:9', 9, 'mention', 'unchecked', $1, $1, now(), now())`, []any{page}},
+		query{`INSERT INTO discovery_keywords (id, term, normalized, language) VALUES (1, 'Erbil', 'erbil', 'en')`, nil},
+		query{`INSERT INTO discovery_mentions (keyword_id, post_fb_id, owner_ref, owner_kind, matched_existing) VALUES (1, $1::bigint::text, 'v:other', 'page', false)`, []any{page}},
+		query{`INSERT INTO erasure_requests (id, subject_type, page_id, input, status) VALUES (gen_random_uuid(), 'page', $1, '{}', 'pending')`, []any{page}},
+		query{`INSERT INTO erasure_requests (id, subject_type, author_key, input, status) VALUES (gen_random_uuid(), 'author', $1, '{"author_id": "100001000000888"}', 'pending')`,
+			[]any{AuthorKey(key, "100001000000888")}},
+	)
+	rec := &recorder{}
+	e := &Eraser{DB: db, Producer: prod, HMACKey: key, Mode: ModeApply, Republisher: rec}
+	gone := func(syn int64) {
+		t.Helper()
+		check(t, db, 0,
+			query{`SELECT count(*) FROM posts WHERE post_id IN ($1, $2) OR shared_post_id = $1 OR shared_post_url LIKE '%' || $1::bigint || '%'
+				OR permalink LIKE '%' || $1::bigint || '%'`, []any{page, author}},
+			query{`SELECT count(*) FROM post_index WHERE post_id IN ($1, $2)`, []any{page, author}},
+			query{`SELECT count(*) FROM post_metrics WHERE post_id IN ($1, $2)`, []any{page, author}},
+			query{`SELECT count(*) FROM post_refresh`, nil},
+			query{`SELECT count(*) FROM comments WHERE post_id IN ($1, $2) OR page_id = $1 OR url LIKE '%' || $1::bigint || '%'`, []any{page, author}},
+			query{`SELECT count(*) FROM media WHERE post_id = $1 OR owner_id = $1 OR page_id = $1`, []any{page}},
+			query{`SELECT count(*) FROM mention_events WHERE post_id = $1`, []any{page}},
+			query{`SELECT count(*) FROM checked_accounts WHERE first_post_id = $1 OR first_page_id = $1`, []any{page}},
+			query{`SELECT count(*) FROM discovery_mentions`, nil},
+		)
+		check(t, db, 1,
+			query{`SELECT count(*) FROM comments WHERE comment_id = 70 AND post_id = $1 AND page_id = $1 AND text = 'someone''s words'
+				AND num_nulls(graph_id, feedback_id, url, extra) = 4`, []any{syn}},
+			query{`SELECT count(*) FROM comments WHERE comment_id = 71 AND post_id = 31`, nil},
+			query{`SELECT count(*) FROM comments WHERE comment_id = 80 AND post_id < 0 AND page_id = 7 AND text = 'on the writer'`, nil},
+			query{`SELECT count(*) FROM posts WHERE post_id = 31 AND page_id = $1 AND text = 'a real post'`, []any{syn}},
+			query{`SELECT count(*) FROM posts WHERE post_id = 32 AND post_type = 'share'`, nil},
+			query{`SELECT count(*) FROM post_metrics WHERE post_id = 31`, nil},
+			query{`SELECT count(*) FROM media WHERE fb_media_id = 'f1' AND page_id = $1 AND num_nulls(post_id, owner_id) = 2`, []any{syn}},
+			query{`SELECT count(*) FROM media WHERE fb_media_id = 'f2' AND page_id = $1 AND post_id IS NULL AND owner_id = 70 AND comment_id = 70`, []any{syn}},
+		)
+	}
+	pass(t, db, e)
+	rep := replacement(t, db, `subject_type = 'page'`)
+	gone(SyntheticID(rep))
+	if slices.Contains(rec.posts, page) || slices.Contains(rec.posts, author) {
+		t.Errorf("republished as a post: %v", rec.posts)
+	}
+	for _, id := range []int64{31, 32} {
+		if !slices.Contains(rec.posts, id) {
+			t.Errorf("post %d not republished: %v", id, rec.posts)
+		}
+	}
+	for _, id := range []int64{70, 71, 80} {
+		if !slices.Contains(rec.comments, id) {
+			t.Errorf("comment %d not republished: %v", id, rec.comments)
+		}
+	}
+	run(t, db, comment) // in flight during the first pass
+	pass(t, db, e)
+	gone(SyntheticID(rep))
+	check(t, db, 2, query{`SELECT count(*) FROM erasure_requests WHERE status = 'done'`, nil})
+
+	// The platform's request for the same account brings its own replacement.
+	next := NewReplacement()
+	run(t, db, query{`INSERT INTO erasure_requests (id, subject_type, source, author_key, input, status, replacement_id)
+		VALUES (gen_random_uuid(), 'account', 'lifecycle', $1, '{"author_id": "100064000000777"}', 'pending', $2)`, []any{AccountKey(key, page), next}})
+	pass(t, db, e)
+	pass(t, db, e)
+	gone(SyntheticID(next))
+}

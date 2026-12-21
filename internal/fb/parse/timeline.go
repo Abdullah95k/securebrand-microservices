@@ -2,6 +2,7 @@ package parse
 
 import (
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -94,16 +95,32 @@ func story(n *Node, all []*Node, pageID int64, baseURL string) (PostBundle, Repo
 	v := n.V
 	skip := []string{"Story", "Comment"}
 
-	postID := Int64(v.Get("post_id"))
+	accounts := storyAccounts(v, pageID)
+	postID := ownPostID(v, accounts)
 	if postID == 0 {
-		postID = PostIDFromStoryID(v.Get("id").String())
+		postID = Int64(FindWhere(v, "post_id", func(r gjson.Result) bool { return isPostID(Int64(r), accounts) }, skip...))
 	}
+	fbs := storyFeedback(n, all, skip)
 	if postID == 0 {
-		postID = Int64(Find(v, "post_id", skip...))
-	}
-	if postID == 0 {
-		rep.missing("story.post_id")
-		return PostBundle{}, rep
+		if ownPostID(v, nil) == 0 && Int64(Find(v, "post_id", skip...)) == 0 {
+			rep.missing("story.post_id")
+			return PostBundle{}, rep
+		}
+		// The story names only an account where its post id belongs. Its
+		// feedback names the post it is about; without one there is no post
+		// to file it under, and as the response is otherwise fine, the story
+		// is left out and counted, not drift.
+		for _, fb := range fbs {
+			if id, comment := FeedbackTarget(fb.Get("id").String()); comment == 0 && isPostID(id, accounts) {
+				postID = id
+				break
+			}
+		}
+		if postID == 0 {
+			rep.optional("story.post_id_is_account")
+			return PostBundle{}, rep
+		}
+		rep.optional("story.post_id_from_feedback")
 	}
 	created := Unix(First(v, "creation_time", "comet_sections.context_layout.story.comet_sections.metadata.0.story.creation_time"))
 	if created == nil {
@@ -158,25 +175,6 @@ func story(n *Node, all []*Node, pageID int64, baseURL string) (PostBundle, Repo
 		}
 	}
 
-	// Feedback: merge every Feedback node owned by this story, or by a copy
-	// of it nested inside (Facebook repeats the story under
-	// comet_sections.feedback, and puts the reaction counts there).
-	var fbs []gjson.Result
-	for _, x := range all {
-		if x.Typename == "Feedback" && ownedBy(x, n) {
-			fbs = append(fbs, x.V)
-		}
-	}
-	for _, path := range ufiFeedbackPaths {
-		if f := v.Get(path); f.IsObject() {
-			fbs = append(fbs, f)
-		}
-	}
-	if len(fbs) == 0 {
-		if f := Find(v, "feedback", skip...); f.IsObject() {
-			fbs = append(fbs, f)
-		}
-	}
 	applyFeedback(p, fbs, &rep)
 	if p.ViewCount == nil {
 		if vc := First(v, "video_view_count", "play_count"); vc.Exists() {
@@ -192,11 +190,7 @@ func story(n *Node, all []*Node, pageID int64, baseURL string) (PostBundle, Repo
 	// copy of this story carries its id and is not a share).
 	for _, x := range all {
 		if x.Typename == "Story" && x.V.Get("id").String() != "" && !copyOf(x, n) && ownedBy(x, n) {
-			sid := Int64(x.V.Get("post_id"))
-			if sid == 0 {
-				sid = PostIDFromStoryID(x.V.Get("id").String())
-			}
-			if sid != 0 {
+			if sid := ownPostID(x.V, storyAccounts(x.V, pageID)); sid != 0 {
 				p.SharedPostId = &sid
 			}
 			p.SharedPostUrl = First(x.V, "permalink_url", "url").String()
@@ -278,6 +272,53 @@ func story(n *Node, all []*Node, pageID int64, baseURL string) (PostBundle, Repo
 
 	p.Type = postType(v, p, photos, videos, reel)
 	return PostBundle{Post: p, Media: media, Captions: dedupeCaptions(captions)}, rep
+}
+
+// storyAccounts are the numbers of the accounts a story belongs to: the page
+// it was read from, its authors, and the account its story id names. An id
+// on Facebook names one object, so none of them is ever a post's.
+func storyAccounts(v gjson.Result, pageID int64) []int64 {
+	out := []int64{pageID, accountFromStoryID(v.Get("id").String())}
+	for _, a := range First(v, "actors", "comet_sections.context_layout.story.comet_sections.actor_photo.story.actors").Array() {
+		out = append(out, Int64(a.Get("id")))
+	}
+	return out
+}
+
+func isPostID(id int64, accounts []int64) bool { return id != 0 && !slices.Contains(accounts, id) }
+
+// ownPostID is the post id a story gives itself, in its post_id or in its
+// story id: the first that isn't one of accounts, 0 if there is none.
+func ownPostID(v gjson.Result, accounts []int64) int64 {
+	for _, id := range []int64{Int64(v.Get("post_id")), PostIDFromStoryID(v.Get("id").String())} {
+		if isPostID(id, accounts) {
+			return id
+		}
+	}
+	return 0
+}
+
+// storyFeedback is every Feedback node owned by story n, or by a copy of it
+// nested inside (Facebook repeats the story under comet_sections.feedback,
+// and puts the reaction counts there).
+func storyFeedback(n *Node, all []*Node, skip []string) []gjson.Result {
+	var fbs []gjson.Result
+	for _, x := range all {
+		if x.Typename == "Feedback" && ownedBy(x, n) {
+			fbs = append(fbs, x.V)
+		}
+	}
+	for _, path := range ufiFeedbackPaths {
+		if f := n.V.Get(path); f.IsObject() {
+			fbs = append(fbs, f)
+		}
+	}
+	if len(fbs) == 0 {
+		if f := Find(n.V, "feedback", skip...); f.IsObject() {
+			fbs = append(fbs, f)
+		}
+	}
+	return fbs
 }
 
 // ufiFeedbackPaths are where a story's own feedback (reactions, counts)
@@ -477,7 +518,7 @@ func postType(v gjson.Result, p *fbv1.Post, photos, videos int, reel bool) fbv1.
 		return fbv1.PostType_POST_TYPE_ALBUM
 	case photos == 1:
 		return fbv1.PostType_POST_TYPE_PHOTO
-	case p.SharedPostId != nil:
+	case p.SharedPostId != nil || p.SharedPostUrl != "":
 		return fbv1.PostType_POST_TYPE_SHARE
 	case len(p.Links) > 0:
 		return fbv1.PostType_POST_TYPE_LINK
