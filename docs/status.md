@@ -56,7 +56,7 @@
 
 | Field | Value |
 |---|---|
-| Commit | Last sent to the master for pinning (21 Dec): `233472bed8ae2751f8e17dbdd1f5539f9ca0d969` ([#108](https://github.com/Abdullah95k/securebrand-microservices/pull/108): raw files cleaned of erased accounts). The pin the platform deploys is the master's; asked to confirm it on 21 Dec. |
+| Commit | `233472bed8ae2751f8e17dbdd1f5539f9ca0d969` ([#108](https://github.com/Abdullah95k/securebrand-microservices/pull/108): raw files cleaned of erased accounts), pinned in the platform's PR #282 on 21 Dec. It runs once the new server is up. |
 | Image | `fbs`: `deploy/docker/Dockerfile`, context `.`, target `""` (the last stage, no browser) |
 | Chart | `deploy/helm/fbs` |
 | Values | `values-production.yaml` |
@@ -78,14 +78,14 @@
 
 Nothing in fbs's code blocks go-live: phase 1 of the contract flows to ClickHouse as it is. Left, as of 21 Dec:
 
-- **Media for analysis (asked the master, 21 Dec):** fbs sends media on `fb.media.ready.v1` (and `fb.media.processed`/`deleted`), not `content.media.ready.v1`. If analysis reads only the `content.*` topic, phase 2 media becomes a go-live item for fbs.
-- **Contract phase 2, not built** (it adds to what ClickHouse gets): `content.media.v1` and the `content.media.ready/processed/deleted.v1` hand-off; `collection.coverage.v1`, and `PARTIAL` for a comment read stopped by the per-post cap (it says `COMPLETE` today); `provenance.raw_ref`. Done from phase 2: `discovery.candidate.v1` ([#99](https://github.com/Abdullah95k/securebrand-microservices/pull/99)), the 1% raw sample ([#61](https://github.com/Abdullah95k/securebrand-microservices/pull/61)) and rounded counts.
+- **Media for analysis (the platform, 21 Dec): settled.** Analysis reads fbs through its Facebook adapter (input `fb`, production's default): `fb.post.v1`, `fb.comment.v1`, `fb.media.ready.v1` and `fb.erasure.v1`. Faces scope for Facebook comes from `page_id`, `post_id` and `comment_id`. `content.media.ready.v1` is the other platforms' input only.
+- **Contract phase 2, not built; not a go-live item** (the platform, 21 Dec; it adds to what ClickHouse gets): `content.media.v1` and the `content.media.ready/processed/deleted.v1` hand-off; `collection.coverage.v1`, and `PARTIAL` for a comment read stopped by the per-post cap (it says `COMPLETE` today); `provenance.raw_ref`. Done from phase 2: `discovery.candidate.v1` ([#99](https://github.com/Abdullah95k/securebrand-microservices/pull/99)), the 1% raw sample ([#61](https://github.com/Abdullah95k/securebrand-microservices/pull/61)) and rounded counts.
 - **The platform's switches** (in `values-production.yaml`):
   - `contract.enabled` is off: nothing goes out on the `content.*` topics, and candidates, erasures and keyword variants wait for it;
-  - `privacy.erasure_mode` is `record`: `apply` carries erasures out and starts the raw-file sweep;
+  - `privacy.erasure_mode` is `record`: `apply` carries erasures out and starts the raw-file sweep; the platform switches it with the owner's approval;
   - `contract.discovered_keywords` waits for the platform to confirm the topic;
   - the search probe is a manual Job: until it shows logged-out search returns results, every keyword search ends without a request.
-- **The start order and the master's checks** below, recorded on 7 November; Valkey and Kafka asked again for the new server on 21 Dec.
+- **The start order** below, recorded on 7 November. The master's Valkey and Kafka checks are done for the new server (21 Dec).
 
 ## Waiting on
 
@@ -96,8 +96,8 @@ Nothing in fbs's code blocks go-live: phase 1 of the contract flows to ClickHous
   4. The page seed: the post-sync hook registers the 150 pages once registry-sync has found the real query ids (it waits up to 25 minutes). If the first sync's hook didn't succeed (it timed out, or the sync ended while the crawlers waited), one more sync of fbs runs it.
   5. The 48-hour run: the master sends `fbctl report load --since 48h` at 24 and 48 hours.
 - **`PROXIES_FBS` (the owner):** added to the platform repository's GitHub secrets only after the pilot has stopped. YAML in fbs's format (`phase0/proxies.example.yaml`): `fb.proxy.tiers` with one tier `isp`, `kind: static_list`, the pilot's country and its endpoints in the same order (exits are named `isp#1`, `isp#2`… by position).
-- **Valkey (the master):** confirm `SELECT 1` on the live instance (database 1 is reserved for fbs). Asked again for the new server, 21 Dec.
-- **Kafka permissions (the master):** confirm `fbs-kafka` can list offsets and describe groups `fbs-*` on the live cluster. Asked again for the new server, 21 Dec.
+- **Valkey (the master): done, 21 Dec.** Database 1 is fbs's and no other service uses it (tks and analysis use 0, igs 2). One shared Valkey: TLS on port 6379 with the platform's CA, one password from `platform-credentials`, no per-user ACLs; `SELECT 1` works with it. fbs reads all of it from `platform-credentials` (`VALKEY_HOST`, `_PORT`, `_PASSWORD`, `_TLS`, `_CA_CERT`), with `redis.db: 1` in `values-production.yaml`.
+- **Kafka permissions (the master): done, 21 Dec.** `fbs-kafka` can describe every `fb.*`, `fbs.*`, `content.*`, `discovery.*` and `registry.*` topic and the analysis topics it reads, and read and describe every consumer group, so it can list offsets and the `fbs-*` groups' lag on the new cluster.
 - **The backups copy** (REQ-007 fix 1): **done.** Done 7 November: `s3://securebrand-prod-backups/fbs/shared-server/2026-11-07/`, 2,044 objects, 1.4 GiB. `fbs.dump` 1,396,880,351 bytes, SHA-256 checked by reading it back; `counts.txt` at 17:22:12Z (400 pages, 35,242 posts, 2,567,285 comments, 13,055 jobs); `raw/` 2,040 files (2,040 on the server); `phase0-out.tar.gz` 73.9 MiB. The pilot was stopped with `make pilot-down`; its volumes are kept and nothing was deleted. The temporary key was deleted.
 
 ## Tracking
