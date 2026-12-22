@@ -158,7 +158,8 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 	// Erasure (D-098): the eraser republishes the content it rewrites when
 	// fbs publishes content; every replica reads the platform's requests,
 	// and the leader answers them once they are carried out.
-	if cfg.Contract.Enabled || cfg.Contract.Erasures {
+	answer := cfg.Contract.Erasures && cfg.Privacy.ErasureMode == gdpr.ModeApply
+	if cfg.Contract.Enabled || answer {
 		pub, err := app.ContractPublisher(cfg, db, version)
 		if err != nil {
 			return err
@@ -167,7 +168,7 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 		if cfg.Contract.Enabled {
 			eraser.Republisher = &contract.Erasures{Pub: pub, HMACKey: []byte(cfg.Privacy.AuthorHMACKey)}
 		}
-		if cfg.Contract.Erasures && cfg.Privacy.ErasureMode == gdpr.ModeApply {
+		if answer {
 			raw := cfg.S3.RawBucket != ""
 			if raw && !cfg.Privacy.RawErasure.Enabled {
 				slog.Warn("erasure requests won't be answered as done: raw files are kept, and privacy.raw_erasure is off")

@@ -398,10 +398,10 @@ the keyed hash (the id, links and handles it named are dropped), and an
 counts and the request ID, never whom it erases. Pages and comments
 erased before D-098 stay as they were (deleted, or redacted).
 
-**An account known by a handle only.** Its ID is looked up by the handle in
-the profile links stored with commenters and with posts' authors, besides
-the pages and the accounts checked. When a handle changed hands, the
-account seen with it last is the one erased.
+**An account known by a handle only.** Its ID is looked up by the handle
+among the accounts checked and the pages, and else in the profile links
+stored with commenters and with posts' authors. When those show that the
+handle changed hands, the account seen with it last is the one erased.
 
 **The answer (`lifecycle.erasure_outcomes.v1`, the platform, 22 Dec).** In
 `apply`, with `contract.erasures`, the scheduler leader answers each of the
@@ -418,7 +418,8 @@ person. Key `<request_id>:fbs`, where `request_id` is the platform's own.
 - Sweeps run at most once a day, so `DONE` comes up to a day after the
   second pass, plus the sweep's own time. One sweep cleans the raw files of
   every erased account: when it changed any file, a request it covers is
-  answered `DONE`, never `NOTHING_HELD`.
+  answered `DONE`, never `NOTHING_HELD`. A file that isn't one fbs wrote,
+  or is damaged, is left and counted (`failed`) and holds no answer back.
 - **No answer means "not yet".** A request given up after 12 attempts gets
   none: no reason of the contract's fits it. Fix the cause and have the
   platform send the record again: it starts over.

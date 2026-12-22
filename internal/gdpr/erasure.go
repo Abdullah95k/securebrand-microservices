@@ -468,11 +468,29 @@ func (e *Eraser) process(ctx context.Context, r request) (map[string]int64, erro
 // numbers and its keys.
 const profileMedia = `kind IN ('profile_pic', 'cover') AND (page_id = ANY(%[1]s) OR owner_id = ANY(%[1]s) OR author_key = ANY(%[2]s))`
 
-// identify finds the id of an account known by a handle only, from the
-// profile links stored with commenters and posts' authors (the latest seen,
-// when a handle changed hands). A scan, run before the erasure lock is
+// identify finds the id of an account known by a hash or a handle only: as
+// a commenter, a checked account or a page, and else from the profile links
+// stored with commenters and posts' authors (the latest seen, when a handle
+// changed hands). The last is a scan, so it runs before the erasure lock is
 // taken.
 func (e *Eraser) identify(ctx context.Context, a *account) error {
+	if a.id > 0 {
+		return nil
+	}
+	var stored *string
+	if err := e.DB.QueryRow(ctx, `SELECT author_id FROM comment_authors WHERE author_key = $1`, a.key).
+		Scan(&stored); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if stored != nil {
+		a.id, _ = strconv.ParseInt(*stored, 10, 64)
+	}
+	if a.id == 0 && len(a.refs) > 0 {
+		if err := e.DB.QueryRow(ctx, `SELECT coalesce((SELECT account_id FROM checked_accounts WHERE account_ref = ANY($1) AND account_id > 0 LIMIT 1),
+			(SELECT page_id FROM pages WHERE 'v:' || lower(vanity) = ANY($1) LIMIT 1), 0)`, a.refs).Scan(&a.id); err != nil {
+			return err
+		}
+	}
 	if a.id > 0 {
 		return nil
 	}
@@ -541,22 +559,6 @@ type from struct {
 // knew it by, and its replacement. What it found is kept with the request,
 // so the second pass finds it after the first deleted the rows.
 func (e *Eraser) resolve(ctx context.Context, tx pgx.Tx, r request, a *account) error {
-	if a.id == 0 {
-		var stored *string
-		if err := tx.QueryRow(ctx, `SELECT author_id FROM comment_authors WHERE author_key = $1`, a.key).
-			Scan(&stored); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-		if stored != nil {
-			a.id, _ = strconv.ParseInt(*stored, 10, 64)
-		}
-	}
-	if a.id == 0 && len(a.refs) > 0 {
-		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT account_id FROM checked_accounts WHERE account_ref = ANY($1) AND account_id > 0 LIMIT 1),
-			(SELECT page_id FROM pages WHERE 'v:' || lower(vanity) = ANY($1) LIMIT 1), 0)`, a.refs).Scan(&a.id); err != nil {
-			return err
-		}
-	}
 	if a.id > 0 {
 		a.refs = addRef(a.refs, "id:"+strconv.FormatInt(a.id, 10))
 	}

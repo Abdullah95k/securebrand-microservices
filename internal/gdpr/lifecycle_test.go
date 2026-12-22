@@ -305,11 +305,15 @@ func TestErasureNotesWhatItHeld(t *testing.T) {
 		// A profile picture is all fbs has of this one.
 		query{`INSERT INTO media (media_id, owner_type, owner_id, fb_media_id, variant, kind, source_url, status)
 			VALUES (gen_random_uuid(), 'page', 100004, '9', 'full', 'profile_pic', 'https://x.test/p', 'expired')`, nil},
+		// A page's own handle counts before an old link of a commenter's.
+		query{`INSERT INTO pages (page_id, name, vanity) VALUES (100006, 'P', 'The.Page')`, nil},
+		query{`INSERT INTO comment_authors (author_key, author_id, name, profile_url, first_seen_at, last_seen_at)
+			VALUES ('\x04', '100007', 'D', 'https://www.facebook.com/the.page', now(), now())`, nil},
 		// And this one wrote a post elsewhere.
 		query{`INSERT INTO posts (post_created_at, post_id, page_id, post_type, author_id, author_url, content_hash, first_seen_at, last_seen_at)
 			VALUES ($1, 5, 7, 'status', '100005', 'https://www.facebook.com/guest.author', '\x01', now(), now())`, []any{created}})
 	l := &Lifecycle{DB: db, HMACKey: key, Mode: ModeApply}
-	for id, native := range map[string]string{"profile": "100001", "handle": "the.person", "picture": "100004", "author": "guest.author", "nobody": "100009", "no-handle": "not.known"} {
+	for id, native := range map[string]string{"profile": "100001", "handle": "the.person", "picture": "100004", "author": "guest.author", "nobody": "100009", "no-handle": "not.known", "page": "the.page"} {
 		if got, err := l.take(ctx, erasureRequest("er-"+id, "fb", fbAccount, "fb:account:"+native, NewReplacement())); err != nil || got != "queued" {
 			t.Fatalf("take = %q (%v)", got, err)
 		}
@@ -321,11 +325,12 @@ func TestErasureNotesWhatItHeld(t *testing.T) {
 	rec.fail = nil
 	pass(t, db, e)
 	pass(t, db, e)
-	check(t, db, 6, query{`SELECT count(*) FROM erasure_requests WHERE status = 'done'`, nil})
+	check(t, db, 7, query{`SELECT count(*) FROM erasure_requests WHERE status = 'done'`, nil})
 	check(t, db, 0,
-		query{`SELECT count(*) FROM erasure_requests WHERE held <> (request_id IN ('er-profile', 'er-handle', 'er-picture', 'er-author'))`, nil},
+		query{`SELECT count(*) FROM erasure_requests WHERE held <> (request_id IN ('er-profile', 'er-handle', 'er-picture', 'er-author', 'er-page'))`, nil},
 		query{`SELECT count(*) FROM comments WHERE author_id = '100002'`, nil},
 		query{`SELECT count(*) FROM posts WHERE author_id = '100005'`, nil},
-		query{`SELECT count(*) FROM comment_authors WHERE author_id <> '100003'`, nil})
-	check(t, db, 1, query{`SELECT count(*) FROM comment_authors`, nil})
+		query{`SELECT count(*) FROM pages`, nil},
+		query{`SELECT count(*) FROM comment_authors WHERE author_id NOT IN ('100003', '100007')`, nil})
+	check(t, db, 2, query{`SELECT count(*) FROM comment_authors`, nil})
 }
