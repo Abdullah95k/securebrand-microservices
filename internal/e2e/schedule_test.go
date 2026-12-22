@@ -412,6 +412,9 @@ func TestHotPageReadsNewCommentsOnly(t *testing.T) {
 		if j.Status != "completed" {
 			t.Fatalf("check: %+v", j)
 		}
+		if j.Counters["pages_fetched"] == 0 {
+			t.Errorf("a finished check that fbs_hot_pages_late takes for none: %v", j.Counters)
+		}
 		return j
 	}
 	stored := func(when string, wantFresh, wantOlder int) {

@@ -98,7 +98,9 @@ func TestAccountRequests(t *testing.T) {
 			t.Errorf("not counted as %s", want)
 		}
 	}
-	byID := func(id string) *contentv1.AccountRef { return &contentv1.AccountRef{Id: "fb:account:" + id, NativeId: id} }
+	byID := func(id string) *contentv1.AccountRef {
+		return &contentv1.AccountRef{Id: "fb:account:" + id, NativeId: id}
+	}
 
 	take(nil, "invalid")
 	take([]byte{0xff, 0xff}, "invalid")
@@ -340,4 +342,76 @@ func TestHotPagesKeepTheirInterval(t *testing.T) {
 	tick()
 	near(1, 360)
 	near(2, 45)
+}
+
+// A hot page is late when its check is over an hour overdue, counted from
+// its last job that got an answer. A blocked check is none, though its job
+// ends as partial like one that read most of the page.
+func TestHotPagesLate(t *testing.T) {
+	db := testenv.Postgres(t)
+	ctx := context.Background()
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Scheduler.HotPages.Enabled = true
+	p := &Planner{DB: db, Cfg: cfg}
+	const read = `{"pages_fetched": 1}`
+	hot, scheduled, late := 0.0, 0.0, 0.0
+	for _, c := range []struct {
+		name     string
+		hotSince int    // minutes ago
+		checked  int    // minutes ago its last job ended (0: none)
+		status   string // of that job
+		counters string
+		set      string // on the schedule entry
+		late     bool
+	}{
+		{"checked", 9999, 100, "completed", read, "", false},
+		{"overdue", 9999, 110, "completed", read, "", true},
+		{"partly read", 9999, 30, "partial", `{"posts": 4, "tasks_failed": 1}`, "", false},
+		{"blocked", 9999, 10, "partial", `{"blocked": 5, "tasks_failed": 1}`, "", true},
+		{"job lost", 9999, 10, "failed", `{}`, "", true},
+		{"still running", 9999, 0, "running", "", "", true},
+		{"no timeline", 9999, 10, "completed", `{"pages_no_feed": 1}`, "", false},
+		{"gone", 9999, 230, "failed", `{"pages_unavailable": 1}`, "", false},
+		{"gone and overdue", 9999, 250, "failed", `{"pages_unavailable": 1}`, "", true},
+		{"never checked", 9999, 0, "", "", "", true},
+		{"just made hot", 5, 600, "completed", read, "", false},
+		{"disabled", 9999, 600, "completed", read, "enabled = false", false},
+		{"resting", 9999, 600, "completed", read, "paused_until = now() + interval '1 hour'", false},
+		{"not hot", 9999, 600, "completed", read, "hot_since = NULL", false},
+	} {
+		if _, err := db.Exec(ctx, `INSERT INTO page_schedule (page_ref, interval_seconds, next_run_at, hot_since, created_at)
+			VALUES ($1, 10800, now(), now() - make_interval(mins => $2), now() - interval '30 days')`, c.name, c.hotSince); err != nil {
+			t.Fatal(err)
+		}
+		if c.status != "" {
+			if _, err := db.Exec(ctx, `INSERT INTO jobs (job_id, kind, lane, mode, page_ref, params, status, counters, created_at, finished_at)
+				VALUES (gen_random_uuid(), 'scheduled', 2, 'incremental', $1, '{}', $2, nullif($3, '')::jsonb, now() - make_interval(mins => $4 + 2),
+					CASE WHEN $4 > 0 THEN now() - make_interval(mins => $4) END)`, c.name, c.status, c.counters, c.checked); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if c.set != "" {
+			if _, err := db.Exec(ctx, `UPDATE page_schedule SET `+c.set+` WHERE page_ref = $1`, c.name); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if c.name != "not hot" {
+			hot++
+			if c.set == "" {
+				scheduled++
+			}
+		}
+		if c.late {
+			late++
+		}
+		if err := p.TierGauges(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if h, s, l := gaugeValue(metrics.HotPages), gaugeValue(metrics.HotPagesScheduled), gaugeValue(metrics.HotPagesLate); h != hot || s != scheduled || l != late {
+			t.Fatalf("%s: %v hot, %v scheduled, %v late; want %v, %v, %v", c.name, h, s, l, hot, scheduled, late)
+		}
+	}
 }

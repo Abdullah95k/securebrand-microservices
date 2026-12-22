@@ -556,7 +556,9 @@ This is not the account-score tier called hot: that one only orders pages.
 - **Cap:** `scheduler.hot_pages.max` (300; 0 = no cap). At the cap the next page keeps its usual schedule. Its daily request makes it hot once there is room.
 - **Confidential:** which pages are hot is never logged, and the API has no field for it. But the API shows every page's next check and its jobs, so whoever holds a key with a read scope can tell which pages are checked every 45 minutes: give keys only to our own services. Look at the counts:
   - `fbs_hot_pages` and `fbs_hot_pages_max`; alert `FbsHotPagesNearCap` at 90%;
+  - `fbs_hot_pages_scheduled` (enabled and not resting) and `fbs_hot_pages_late`, below;
   - `fbs_account_requests_total{outcome}`: `hot`, `normal`, `unchanged`, `unknown_page`, `full`, `other_action`, `other_platform`, `invalid`.
+- **Late:** a hot page is late when its last check that got an answer ended over 1 hour 45 minutes ago (the 45 minutes and an hour). Reading its timeline is an answer, and so is learning that the page is gone; a check that was blocked throughout is not. A page that is gone is visited at its usual interval and is late only an hour past that. `FbsHotPagesLate` warns when over 10% of the hot pages, and more than one, stay late for 30 minutes (with a single hot page: that one). It is quiet while collection is paused. Look at exits that are cooling down (`fbs_fb_requests_total` by class), the block rate and the P1 backlog. After a pause, or after the switch was off, every hot page is late until its next check, so the alert can fire once if that takes over half an hour.
 - **Extra requests** (an estimate, not measured): 24 more checks a day, each one timeline request per 10 posts of the last 3 days, plus one per post under 48 hours old whose count grew.
 
 | Posts a day | Extra a day, half the posts growing | At most |
