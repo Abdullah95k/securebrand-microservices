@@ -127,3 +127,92 @@ tests:
       - eval_time: 1h45m
         alertname: FbsHotPagesNearCap
         exp_alerts: []
+
+  # Late hot pages: quiet at 3 of 30, a warning half an hour after the
+  # fourth, quiet again once the crawlers have stopped for half an hour.
+  - interval: 5m
+    input_series:
+      - series: 'fbs_hot_pages_scheduled{instance="scheduler-a"}'
+        values: '30x36'
+      - series: 'fbs_hot_pages_late{instance="scheduler-a"}'
+        values: '3x12 4x24'
+      - series: 'fbs_hot_pages_scheduled{instance="scheduler-b"}'
+        values: '0x36'
+      - series: 'fbs_hot_pages_late{instance="scheduler-b"}'
+        values: '0x36'
+      - series: 'fbs_tasks_total{instance="crawler-a",stage="page",outcome="done"}'
+        values: '0+10x24 240x12'
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: FbsHotPagesLate
+        exp_alerts: []
+      - eval_time: 1h20m
+        alertname: FbsHotPagesLate
+        exp_alerts: []
+      - eval_time: 1h50m
+        alertname: FbsHotPagesLate
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "13.33% of the hot pages are over an hour late"
+              description: "The pages clients watch aren't checked hourly. Look at exits that are cooling down, the block rate and the P1 backlog."
+              runbook_url: "https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#hot-pages"
+      - eval_time: 3h
+        alertname: FbsHotPagesLate
+        exp_alerts: []
+  # One late page of five is a page, not a pattern; an only page is all of
+  # them.
+  - interval: 5m
+    input_series:
+      - series: 'fbs_hot_pages_scheduled{instance="scheduler-a"}'
+        values: '5x36'
+      - series: 'fbs_hot_pages_late{instance="scheduler-a"}'
+        values: '1x36'
+      - series: 'fbs_hot_pages_scheduled{instance="scheduler-b"}'
+        values: '0x36'
+      - series: 'fbs_hot_pages_late{instance="scheduler-b"}'
+        values: '0x36'
+      - series: 'fbs_tasks_total{instance="crawler-a",stage="page",outcome="done"}'
+        values: '0+10x36'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: FbsHotPagesLate
+        exp_alerts: []
+  - interval: 5m
+    input_series:
+      - series: 'fbs_hot_pages_scheduled{instance="scheduler-a"}'
+        values: '1x36'
+      - series: 'fbs_hot_pages_late{instance="scheduler-a"}'
+        values: '1x36'
+      - series: 'fbs_hot_pages_scheduled{instance="scheduler-b"}'
+        values: '0x36'
+      - series: 'fbs_hot_pages_late{instance="scheduler-b"}'
+        values: '0x36'
+      - series: 'fbs_tasks_total{instance="crawler-a",stage="page",outcome="done"}'
+        values: '0+10x36'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: FbsHotPagesLate
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "100% of the hot pages are over an hour late"
+              description: "The pages clients watch aren't checked hourly. Look at exits that are cooling down, the block rate and the P1 backlog."
+              runbook_url: "https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#hot-pages"
+  # The hot pages are off: nothing to divide.
+  - interval: 5m
+    input_series:
+      - series: 'fbs_hot_pages_scheduled{instance="scheduler-a"}'
+        values: '0x36'
+      - series: 'fbs_hot_pages_late{instance="scheduler-a"}'
+        values: '0x36'
+      - series: 'fbs_hot_pages_scheduled{instance="scheduler-b"}'
+        values: '0x36'
+      - series: 'fbs_hot_pages_late{instance="scheduler-b"}'
+        values: '0x36'
+      - series: 'fbs_tasks_total{instance="crawler-a",stage="page",outcome="done"}'
+        values: '0+10x36'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: FbsHotPagesLate
+        exp_alerts: []

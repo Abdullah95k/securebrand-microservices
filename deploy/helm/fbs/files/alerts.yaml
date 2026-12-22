@@ -388,6 +388,23 @@ groups:
             schedule (fbs_account_requests_total, outcome full) until there is
             room. Raise the cap if the exits can carry more.
           runbook_url: https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#hot-pages
+      - alert: FbsHotPagesLate
+        # Clients' pages are checked hourly (D-088). Over 10% of them, and
+        # more than one unless that is all there are. Quiet while no crawler
+        # finishes a task: collection is paused, or FbsCrawlersIdleWithBacklog
+        # says that it stopped. max(): every instance but the leader reads 0.
+        expr: |
+          max(fbs_hot_pages_late) / max(fbs_hot_pages_scheduled > 0) > 0.10
+            and (max(fbs_hot_pages_late) >= 2 or max(fbs_hot_pages_late) == max(fbs_hot_pages_scheduled))
+            and on () sum(rate(fbs_tasks_total{stage=~"page|post"}[30m])) > 0
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of the hot pages are over an hour late"
+          description: >-
+            The pages clients watch aren't checked hourly. Look at exits that
+            are cooling down, the block rate and the P1 backlog.
+          runbook_url: https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#hot-pages
       - alert: FbsCommentCompletenessLow
         expr: fbs:comment_completeness:p50_1h < 0.8
         for: 2h

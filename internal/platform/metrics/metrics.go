@@ -46,7 +46,8 @@ func ResetLeaderGauges() {
 		v.Reset()
 	}
 	for _, g := range []prometheus.Gauge{MentionChecksUsed, MentionInFlight, MentionEvents, AIMDCeiling, FleetRPS,
-		BudgetBackfillPaused, BudgetStretch, FleetBlockRate, HotPages, HotPagesMax} {
+		BudgetBackfillPaused, BudgetStretch, FleetBlockRate, HotPages, HotPagesMax,
+		HotPagesScheduled, HotPagesLate} {
 		g.Set(0)
 	}
 }
@@ -197,6 +198,8 @@ var (
 	// The pages clients watch (scheduler.hot_pages): counts only, never which.
 	HotPages             = gauge("hot_pages", "Hot pages, disabled ones included.")
 	HotPagesMax          = gauge("hot_pages_max", "Most pages that may be hot (scheduler.hot_pages.max; 0 = no cap).")
+	HotPagesScheduled    = gauge("hot_pages_scheduled", "Hot pages that are being checked: enabled and not resting.")
+	HotPagesLate         = gauge("hot_pages_late", "Of those, the ones whose check is over an hour overdue.")
 	AccountRequests      = counterVec("account_requests_total", "registry.account_request.v1 records by outcome (hot, normal, unchanged, unknown_page, full, other_action, other_platform, invalid).", "outcome")
 	PostRefreshes        = counterVec("post_refreshes_total", "Post comment refreshes dispatched, by kind (refresh, recrawl).", "kind")
 	BreakerState         = gaugeVec("breaker_state", "Circuit breaker state (0 closed, 1 half-open, 2 open).", "name")

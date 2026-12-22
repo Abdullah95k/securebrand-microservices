@@ -140,17 +140,39 @@ func requestedPage(a *contentv1.AccountRef) (id int64, name string) {
 	return id, name
 }
 
-// hotGauges publishes how many pages are hot, against the cap.
+// hotGauges publishes how many pages are hot, against the cap, and how many
+// of the scheduled ones (enabled, not resting) are late: their check is over
+// an hour overdue, counted from the last job that got an answer, or from
+// when the page became hot. An answer is a timeline read, or word that the
+// page is gone; the job's status alone doesn't tell, since a check that was
+// blocked throughout ends as partial too. A page that is gone (its job
+// failed) is visited at its usual interval, so it is late only past that.
 func (p *Planner) hotGauges(ctx context.Context) error {
 	h := p.Cfg.Scheduler.HotPages
 	if !h.Enabled {
 		return nil
 	}
-	var n int64
-	if err := p.DB.QueryRow(ctx, `SELECT count(*) FROM page_schedule WHERE hot_since IS NOT NULL`).Scan(&n); err != nil {
+	var hot, scheduled, late int64
+	if err := p.DB.QueryRow(ctx, `
+		SELECT count(*), count(*) FILTER (WHERE active), count(*) FILTER (WHERE active AND checked_at < now() - allowed)
+		FROM (
+			SELECT s.enabled AND (s.paused_until IS NULL OR s.paused_until < now()) AS active,
+				greatest(s.created_at, s.hot_since, j.finished_at) AS checked_at,
+				make_interval(secs => 3600 + CASE WHEN j.status = 'failed' THEN greatest($1::float8, s.interval_seconds) ELSE $1::float8 END) AS allowed
+			FROM page_schedule s LEFT JOIN LATERAL (
+				SELECT finished_at, status FROM jobs
+				WHERE page_ref = s.page_ref AND created_at > now() - interval '7 days' AND finished_at IS NOT NULL
+					AND ((counters->>'pages_fetched')::bigint > 0 OR (counters->>'posts')::bigint > 0
+						OR (counters->>'pages_unavailable')::bigint > 0 OR (counters->>'pages_no_feed')::bigint > 0)
+				ORDER BY finished_at DESC LIMIT 1
+			) j ON true
+			WHERE s.hot_since IS NOT NULL
+		) h`, h.Interval.Seconds()).Scan(&hot, &scheduled, &late); err != nil {
 		return err
 	}
-	metrics.HotPages.Set(float64(n))
+	metrics.HotPages.Set(float64(hot))
 	metrics.HotPagesMax.Set(float64(h.Max))
+	metrics.HotPagesScheduled.Set(float64(scheduled))
+	metrics.HotPagesLate.Set(float64(late))
 	return nil
 }
