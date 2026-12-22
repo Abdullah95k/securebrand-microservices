@@ -72,21 +72,85 @@ func (s *Store) Save(ctx context.Context, lineage string, seq uint32, st State) 
 	return s.r.Set(ctx, ckptKey(lineage, seq), b, 24*time.Hour).Err()
 }
 
-// IsDone reports whether a task already completed.
-func (s *Store) IsDone(ctx context.Context, taskID string) (bool, error) {
-	n, err := s.r.Exists(ctx, "done:"+taskID).Result()
-	return n > 0, err
+// doneTTL is how long a task's completion, and the next segment it
+// announced, are remembered.
+const doneTTL = 7 * 24 * time.Hour
+
+// End is what a finished task reports to its job. It is kept with the done
+// mark until the job has it (Reported): a crash between the two must not
+// lose it, since the redelivered copy only sees that the task is done.
+type End struct {
+	Counters map[string]int64 `json:"counters,omitempty"`
+	// Unsent is the next segment an earlier run of the task announced
+	// (Announce) though this one read the rest of the stream itself.
+	Unsent string `json:"unsent,omitempty"`
 }
 
-// MarkDone records task completion (7d TTL).
-func (s *Store) MarkDone(ctx context.Context, taskID string) error {
-	return s.r.Set(ctx, "done:"+taskID, "1", 7*24*time.Hour).Err()
+// Done reports whether a task already completed, and what its job may not
+// know yet.
+func (s *Store) Done(ctx context.Context, taskID string) (End, bool, error) {
+	b, err := s.r.Get(ctx, "done:"+taskID).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return End{}, false, nil
+	}
+	if err != nil {
+		return End{}, false, err
+	}
+	var e End
+	if json.Unmarshal(b, &e) != nil {
+		return End{}, true, nil // "1": reported
+	}
+	return e, true, nil
+}
+
+// MarkDone records task completion (7d TTL), and that of the segment it
+// makes unnecessary: a copy that was sent after all is skipped.
+func (s *Store) MarkDone(ctx context.Context, taskID string, e End) error {
+	b, _ := json.Marshal(e)
+	_, err := s.r.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.Set(ctx, "done:"+taskID, b, doneTTL)
+		if e.Unsent != "" {
+			p.Set(ctx, "done:"+e.Unsent, "1", doneTTL)
+		}
+		return nil
+	})
+	return err
+}
+
+// Reported drops what MarkDone kept for the job, to save memory; the task
+// stays done.
+func (s *Store) Reported(ctx context.Context, taskID string) error {
+	return s.r.Set(ctx, "done:"+taskID, "1", doneTTL).Err()
+}
+
+// Announce records the next segment a task that yields is about to add to
+// its job and send. A crash in between leaves it in the job but unsent.
+func (s *Store) Announce(ctx context.Context, taskID, next string) error {
+	return s.r.Set(ctx, "next:"+taskID, next, doneTTL).Err()
+}
+
+// Announced returns the next segment a run of the task announced, or "".
+func (s *Store) Announced(ctx context.Context, taskID string) (string, error) {
+	next, err := s.r.Get(ctx, "next:"+taskID).Result()
+	if errors.Is(err, redis.Nil) {
+		return "", nil
+	}
+	return next, err
 }
 
 // ClearDone forgets a task's completion, for a dead-lettered task replayed
-// on purpose.
+// on purpose, and that of the next segment it closed (End.Unsent): the
+// replay may yield and need it.
 func (s *Store) ClearDone(ctx context.Context, taskID string) error {
-	return s.r.Del(ctx, "done:"+taskID).Err()
+	next, err := s.Announced(ctx, taskID)
+	if err != nil {
+		return err
+	}
+	keys := []string{"done:" + taskID}
+	if next != "" {
+		keys = append(keys, "done:"+next, "next:"+taskID)
+	}
+	return s.r.Del(ctx, keys...).Err()
 }
 
 var extendScript = redis.NewScript(`

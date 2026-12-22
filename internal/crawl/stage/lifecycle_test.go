@@ -2,6 +2,7 @@ package stage
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -154,6 +155,160 @@ func TestSecondCopyOfATaskWaitsForTheFirst(t *testing.T) {
 	}
 	if n := runs.Load(); n != 1 {
 		t.Fatalf("a copy ran after the task was done (%d runs)", n)
+	}
+}
+
+// A crawler that stops makes a task yield; when it dies before the next
+// segment is sent, the redelivered task may read the rest of the stream
+// itself. The segment the first run announced never comes then: the job must
+// not wait for it, and a copy that comes after all is skipped.
+func TestJobEndsWithoutASegmentNeverSent(t *testing.T) {
+	d, _ := workerDeps(t)
+	ctx := context.Background()
+	const job = "job-unsent"
+	runs := 0
+	dying, die := context.WithCancel(ctx)
+	w := &Worker{D: d, LeaseTTL: time.Minute, Stages: map[taskv1.Kind]Stage{taskv1.Kind_KIND_POST: stageFunc(func(_ context.Context, tk *taskv1.Task) Outcome {
+		if runs++; runs > 1 {
+			return done(map[string]int64{"comments": 3})
+		}
+		next := task.Continuation(tk, "")
+		// It died between announcing the segment and sending it.
+		if err := d.Ckpt.Announce(ctx, tk.TaskId, next.TaskId); err != nil {
+			t.Error(err)
+		}
+		if err := d.Jobs.Spawn(ctx, job, next.TaskId); err != nil {
+			t.Error(err)
+		}
+		die()
+		return Outcome{Result: Continue, Next: next}
+	})}}
+	pt := postTask(job, 6)
+	if err := d.Jobs.Spawn(ctx, job, pt.TaskId); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Run(dying, proto.Clone(pt).(*taskv1.Task)); err == nil {
+		t.Fatal("the first run did not die")
+	}
+	if st, _ := d.Jobs.Status(ctx, job); st.Pending != 2 {
+		t.Fatalf("after the crash: %+v, want the task and its next segment pending", st)
+	}
+	for _, tk := range []*taskv1.Task{pt, pt, task.Continuation(pt, "")} { // redelivered, twice; the segment came after all
+		if err := w.Run(ctx, proto.Clone(tk).(*taskv1.Task)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st, err := d.Jobs.Status(ctx, job); err != nil || st.Pending != 0 || st.Counters["comments"] != 3 || runs != 2 {
+		t.Fatalf("job: %+v, %v after %d runs; want nothing pending, 3 comments, 2 runs", st, err, runs)
+	}
+}
+
+// A task dead-lettered after it closed the segment an earlier run had
+// announced: replayed on purpose, it may yield, and that segment runs.
+func TestReplayRunsTheSegmentItClosed(t *testing.T) {
+	d, _ := workerDeps(t)
+	ctx := context.Background()
+	const job = "job-replay-next"
+	var ran []uint32
+	fail := true
+	w := &Worker{D: d, LeaseTTL: time.Minute, Stages: map[taskv1.Kind]Stage{taskv1.Kind_KIND_POST: stageFunc(func(_ context.Context, tk *taskv1.Task) Outcome {
+		ran = append(ran, tk.Seq)
+		switch {
+		case fail:
+			return Outcome{Result: Fail, Reason: "test"}
+		case tk.Seq == 0:
+			return Outcome{Result: Continue, Next: task.Continuation(tk, "c")}
+		}
+		return done(nil)
+	})}}
+	pt := postTask(job, 9)
+	next := task.Continuation(pt, "c")
+	if err := d.Ckpt.Announce(ctx, pt.TaskId, next.TaskId); err != nil { // by a run that died
+		t.Fatal(err)
+	}
+	if err := d.Jobs.Spawn(ctx, job, pt.TaskId, next.TaskId); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Run(ctx, proto.Clone(pt).(*taskv1.Task)); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := d.Jobs.Status(ctx, job); err != nil || st.Pending != 0 {
+		t.Fatalf("after the dead letter: %+v, %v; want nothing pending", st, err)
+	}
+	fail = false
+	value, err := proto.Marshal(pt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Handle(ctx, &kgo.Record{Value: value, Headers: []kgo.RecordHeader{{Key: kafka.HeaderReplay, Value: []byte("1")}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Run(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if want := []uint32{0, 0, 1}; !slices.Equal(ran, want) {
+		t.Fatalf("segments run %v, want %v", ran, want)
+	}
+}
+
+// A task that yields leaves the job waiting for its next segment, which it
+// records.
+func TestYieldKeepsTheJobOpen(t *testing.T) {
+	d, _ := workerDeps(t)
+	ctx := context.Background()
+	const job = "job-yield"
+	w := &Worker{D: d, LeaseTTL: time.Minute, Stages: map[taskv1.Kind]Stage{taskv1.Kind_KIND_POST: stageFunc(func(_ context.Context, tk *taskv1.Task) Outcome {
+		if tk.Seq == 0 {
+			return Outcome{Result: Continue, Next: task.Continuation(tk, "c"), Counters: map[string]int64{"comments": 2}}
+		}
+		return done(map[string]int64{"comments": 1})
+	})}}
+	pt := postTask(job, 8)
+	if err := d.Jobs.Spawn(ctx, job, pt.TaskId); err != nil {
+		t.Fatal(err)
+	}
+	for i, tk := range []*taskv1.Task{pt, pt, task.Continuation(pt, "c")} { // the second is a redelivery
+		if err := w.Run(ctx, proto.Clone(tk).(*taskv1.Task)); err != nil {
+			t.Fatal(err)
+		}
+		want := []struct{ pending, comments int64 }{{1, 2}, {1, 2}, {0, 3}}[i]
+		if st, err := d.Jobs.Status(ctx, job); err != nil || st.Pending != want.pending || st.Counters["comments"] != want.comments {
+			t.Fatalf("run %d: %+v, %v; want %+v", i, st, err, want)
+		}
+	}
+	// Recorded, in case it had died before sending it.
+	if next, err := d.Ckpt.Announced(ctx, pt.TaskId); err != nil || next != task.Continuation(pt, "c").TaskId {
+		t.Fatalf("announced segment %q, %v", next, err)
+	}
+}
+
+// A crash between a task's done mark and its report: the redelivered copy
+// reports what the task counted, once.
+func TestCountsSurviveACrashAtTheEnd(t *testing.T) {
+	d, _ := workerDeps(t)
+	ctx := context.Background()
+	const job = "job-counts"
+	w := &Worker{D: d, LeaseTTL: time.Minute, Stages: map[taskv1.Kind]Stage{taskv1.Kind_KIND_POST: stageFunc(func(context.Context, *taskv1.Task) Outcome {
+		t.Error("a done task ran again")
+		return done(nil)
+	})}}
+	pt := postTask(job, 7)
+	if err := d.Jobs.Spawn(ctx, job, pt.TaskId); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Ckpt.MarkDone(ctx, pt.TaskId, checkpoint.End{Counters: map[string]int64{"comments": 3}}); err != nil { // and died here
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := w.Run(ctx, proto.Clone(pt).(*taskv1.Task)); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := d.Jobs.Status(ctx, job); err != nil || st.Pending != 0 || st.Counters["comments"] != 3 {
+			t.Fatalf("job: %+v, %v; want nothing pending and 3 comments", st, err)
+		}
+	}
+	if e, isDone, err := d.Ckpt.Done(ctx, pt.TaskId); err != nil || !isDone || len(e.Counters) != 0 {
+		t.Fatalf("done mark after the report: %+v %v %v", e, isDone, err)
 	}
 }
 
