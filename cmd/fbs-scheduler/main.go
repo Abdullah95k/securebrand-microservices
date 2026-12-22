@@ -156,14 +156,27 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 		groupLoops = append(groupLoops, in.Run)
 	}
 	// Erasure (D-098): the eraser republishes the content it rewrites when
-	// fbs publishes content; every replica reads the platform's requests.
-	if cfg.Contract.Enabled {
+	// fbs publishes content; every replica reads the platform's requests,
+	// and the leader answers them once they are carried out.
+	if cfg.Contract.Enabled || cfg.Contract.Erasures {
 		pub, err := app.ContractPublisher(cfg, db, version)
 		if err != nil {
 			return err
 		}
 		defer pub.Producer.Close()
-		eraser.Republisher = &contract.Erasures{Pub: pub, HMACKey: []byte(cfg.Privacy.AuthorHMACKey)}
+		if cfg.Contract.Enabled {
+			eraser.Republisher = &contract.Erasures{Pub: pub, HMACKey: []byte(cfg.Privacy.AuthorHMACKey)}
+		}
+		if cfg.Contract.Erasures && cfg.Privacy.ErasureMode == gdpr.ModeApply {
+			raw := cfg.S3.RawBucket != ""
+			if raw && !cfg.Privacy.RawErasure.Enabled {
+				slog.Warn("erasure requests won't be answered as done: raw files are kept, and privacy.raw_erasure is off")
+			}
+			answers := &contract.ErasureOutcomes{Pub: pub, Mode: cfg.Privacy.ErasureMode, Raw: raw}
+			leaderLoops = append(leaderLoops, func(ctx context.Context) error {
+				return scheduler.EveryIdle(ctx, "erasure-outcomes", 2*time.Second, time.Minute, answers.Work)
+			})
+		}
 	}
 	if cfg.Contract.Erasures {
 		c, err := app.ErasureConsumer(cfg, &gdpr.Lifecycle{DB: db, HMACKey: []byte(cfg.Privacy.AuthorHMACKey),

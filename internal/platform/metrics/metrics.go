@@ -47,7 +47,7 @@ func ResetLeaderGauges() {
 	}
 	for _, g := range []prometheus.Gauge{MentionChecksUsed, MentionInFlight, MentionEvents, AIMDCeiling, FleetRPS,
 		BudgetBackfillPaused, BudgetStretch, FleetBlockRate, HotPages, HotPagesMax,
-		HotPagesScheduled, HotPagesLate} {
+		HotPagesScheduled, HotPagesLate, ErasureUnanswered} {
 		g.Set(0)
 	}
 }
@@ -156,10 +156,12 @@ var (
 	MediaDeleted   = counterVec("media_deleted_total", "Media objects deleted by reason.", "reason")
 
 	// Erasure (D-098): counts only, never who.
-	ErasureRecords = counterVec("erasure_records_total", "lifecycle.erasure.v1 records by outcome (invalid, other_platform, person, recorded, queued, replay).", "outcome")
-	ErasurePending = gauge("erasure_pending", "Erasure requests waiting for a pass (in record mode, all of them).")
-	ErasurePasses  = counterVec("erasure_passes_total", "Erasure passes by pass (first, second) and outcome (done, retry, failed).", "pass", "outcome")
-	ErasureRows    = counterVec("erasure_rows_total", "Rows an erasure changed, by what was done (deleted, replaced, republished).", "op")
+	ErasureRecords    = counterVec("erasure_records_total", "lifecycle.erasure.v1 records by outcome (invalid, other_platform, person, recorded, queued, replay). In apply mode a Facebook account's invalid one is answered as refused.", "outcome")
+	ErasureOutcomes   = counterVec("erasure_outcomes_total", "Answers sent on lifecycle.erasure_outcomes.v1, by result (done, nothing_held, invalid, replacement_taken).", "result")
+	ErasureUnanswered = gauge("erasure_unanswered", "The platform's erasure requests not answered yet: waiting for a pass or the raw-file sweep, failed, or the answer not delivered.")
+	ErasurePending    = gauge("erasure_pending", "Erasure requests waiting for a pass (in record mode, all of them).")
+	ErasurePasses     = counterVec("erasure_passes_total", "Erasure passes by pass (first, second) and outcome (done, retry, failed).", "pass", "outcome")
+	ErasureRows       = counterVec("erasure_rows_total", "Rows an erasure changed, by what was done (deleted, replaced, republished).", "op")
 	// Raw files (D-098 item e): counts only, never who or which file.
 	RawErasureLines   = counterVec("raw_erasure_lines_total", "Raw responses cleaned of erased accounts, by where (capture, sweep) and what was done (rewritten, dropped).", "where", "op")
 	RawErasureObjects = counterVec("raw_erasure_objects_total", "Raw files the sweep read, by outcome (scanned, rewritten, removed, failed).", "outcome")
