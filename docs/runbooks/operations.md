@@ -255,6 +255,17 @@ The persister publishes what it stores on the platform's topics (REQ-018, contra
   - `failed`: Kafka refused the send (a missing topic, ACLs, the brokers). The persister keeps storing and its lag is unaffected. Fix the cause, then run the backfill to send what was missed.
 * **Turning it off** stops publishing; nothing else changes. `contract_state` stays, so turning it back on sends only what changed meanwhile, and the backfill sends the rest.
 
+### Jobs' coverage records (`collection.coverage.v1`)
+
+One record for each page job that ends, keyed by the job ID: whose page (`subject_id`), the job's kind, how it ended, what it missed and why, and how far back it looked. The portal shows from it when Facebook last collected; the news card check tells "not on the page" from "we did not look".
+
+* **Turning it on:** `config.contract.coverage: true`, with `contract.enabled`. The scheduler sends the records; the crawlers note how far each job looked, so both need the setting (one values file sets both). Jobs that were already past their timeline when it was turned on have no window.
+* **Status:** the job's own, with three differences. A read stopped by one of the job's caps (`max_comments_per_post`, `max_posts`) or a reply thread cut short is `PARTIAL`, and a page without a timeline is `FAILED`. The job itself still says `completed`.
+* **`window_from`, `window_to`:** the oldest and newest post time on the page's timeline that the job looked through. Older posts the job only refreshed don't count. While the timeline goes on, `window_from` is the newest of the last three posts read, since one or two may be out of order: it can leave out a post that was read, never claim one that wasn't. No window: the job read no post there.
+* **Reasons:** `wall`, `limit`, `removed`, `rate_limited`, `parse_error`; and two the contract doesn't list: `failed` (reads given up after every retry) and `stalled` (the reaper closed a job that had stopped moving, as igs says it).
+* **An erased account's page** (D-098) gets no record.
+* **Watch** `fbs_contract_events_total{kind="coverage"}`: `published` or `failed`. A record that can't be delivered is logged with its job and not sent again; it never holds a job open. The page's next job sends its own.
+
 ### The backfill (`fbctl contract backfill`)
 
 Sends what is already stored: pages, posts, comments and their count history (`docs/master/fbs-contract-adoption.md`, "The backfill"). Only once analysis skips items it has already analysed.

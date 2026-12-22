@@ -293,9 +293,13 @@ func (s *Stack) RestartPersister(t *testing.T) {
 		t.Fatal(err)
 	}
 	// contract.enabled, with the production checks.
-	pc.Contract = &contract.Publisher{DB: s.DB, Producer: s.Producer, Production: true,
-		Meta: contract.Meta{Collector: "fbs", CollectorVersion: "e2e", Acquisition: contentv1.Acquisition_ACQUISITION_SCRAPED_LOGGED_OUT}}
+	pc.Contract = s.contract()
 	s.start("persister", pc.Run)
+}
+
+func (s *Stack) contract() *contract.Publisher {
+	return &contract.Publisher{DB: s.DB, Producer: s.Producer, Production: true,
+		Meta: contract.Meta{Collector: "fbs", CollectorVersion: "e2e", Acquisition: contentv1.Acquisition_ACQUISITION_SCRAPED_LOGGED_OUT}}
 }
 
 // RestartFinalizer replaces the finalizer, as a scheduler leader change
@@ -305,6 +309,9 @@ func (s *Stack) RestartFinalizer() {
 	cfg := s.Cfg
 	fin := &scheduler.Finalizer{DB: s.DB, Jobs: s.tracker, Producer: s.Producer, Timeout: cfg.Scheduler.FinalizeTimeout, Adaptive: s.Adaptive,
 		Deletions: scheduler.DeletionsFrom(cfg)}
+	if cfg.Contract.PublishesCoverage() {
+		fin.Coverage = s.contract()
+	}
 	s.start("finalizer", func(ctx context.Context) error {
 		return scheduler.Every(ctx, "finalizer", 200*time.Millisecond, fin.Tick)
 	})

@@ -76,7 +76,7 @@ config:
   # search keywords and feed the Iraq filter. Discovered keywords
   # (analysis.discovered_keywords.v1) wait for the platform to confirm the
   # topic.
-  contract: {enabled: false, candidates: true, keyword_variants: true, discovered_keywords: false, erasures: true}
+  contract: {enabled: false, candidates: true, keyword_variants: true, discovered_keywords: false, erasures: true, coverage: false}
   # Clients' pages checked every 45 minutes (D-088), as the platform names
   # them on registry.account_request.v1. Off until the platform turns it on.
   scheduler:

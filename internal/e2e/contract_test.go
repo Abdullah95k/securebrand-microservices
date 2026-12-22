@@ -75,6 +75,8 @@ func contractIDs(t *testing.T, s *Stack) map[string]map[string]bool {
 				m = &contentv1.Comment{}
 			case contract.TopicMetrics:
 				m = &contentv1.Metrics{}
+			case contract.TopicCoverage:
+				t.Fatal("a job's coverage record with contract.coverage off")
 			}
 			if err := proto.Unmarshal(r.Value, m); err != nil {
 				t.Fatalf("%s: %v", tp, err)
