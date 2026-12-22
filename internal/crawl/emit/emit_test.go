@@ -3,8 +3,11 @@ package emit
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"testing"
+
+	"google.golang.org/protobuf/proto"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
@@ -268,5 +271,58 @@ func TestCoauthorsScrubbed(t *testing.T) {
 		if got := ids(p.Coauthors); strings.Join(got, ",") != strings.Join(c.want, ",") {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// Read again after the erasure, a share of an erased account's post doesn't
+// bring back its link: not when the owner's id says whose it is, nor when
+// only the link does (by handle or number). An erased page counts like an
+// erased person, as the owner, a co-author or a mention.
+func TestErasedAccountsStayOutOfSharesAndTags(t *testing.T) {
+	key := []byte("secret")
+	const rep, page = "fb:account:erased:aa", "100064000000777"
+	s := gdpr.NewSuppression(nil)
+	s.AddReplacement(gdpr.AuthorKey(key, page), rep, 0)
+	s.AddReplacement(gdpr.RefKey(key, "v:the.page"), rep, 0)
+	for name, c := range map[string]struct {
+		owner, ownerType, link string
+		erased, unlinked       bool
+	}{
+		"owner is the erased page":     {page, "Page", "https://www.facebook.com/reel/41", true, true},
+		"link by handle":               {"", "", "https://www.facebook.com/The.Page/posts/pfbid0a", false, true},
+		"link by number":               {"", "", "https://www.facebook.com/permalink.php?story_fbid=1&id=" + page, false, true},
+		"number inside a photo link":   {"", "", "https://www.facebook.com/photo.php?fbid=9&set=pb." + page + ".-2207520000", false, true},
+		"a guest's post on the page":   {"100000000000555", "User", "https://www.facebook.com/the.page/posts/9", false, true},
+		"another page":                 {"100064000000888", "Page", "https://www.facebook.com/other.page/posts/1", false, false},
+		"a longer number and handle":   {"", "", "https://www.facebook.com/the.page.fans/posts/" + page + "1", false, false},
+		"a link that names no account": {"", "", "https://www.facebook.com/reel/41", false, false},
+	} {
+		for _, pseudonymize := range []bool{false, true} {
+			p := &fbv1.Post{SharedPostId: proto.Int64(41), SharedPostUrl: c.link, SharedOwnerId: c.owner, SharedOwnerType: c.ownerType,
+				FacebookLinks: []string{c.link, "https://www.facebook.com/someone.else"}}
+			if c.owner != "" {
+				p.SharedOwnerUrl = "https://www.facebook.com/owner"
+			}
+			post(t, &Emitter{HMACKey: key, Suppression: s, Pseudonymize: pseudonymize}, p)
+			if (p.SharedPostUrl == "") != c.unlinked || p.GetSharedPostId() != 41 {
+				t.Errorf("%s (pseudonymize %v): link %q, post %d", name, pseudonymize, p.SharedPostUrl, p.GetSharedPostId())
+			}
+			if c.erased && (p.SharedOwnerId != rep || p.SharedOwnerUrl != "") || !c.erased && p.SharedOwnerId == rep {
+				t.Errorf("%s (pseudonymize %v): owner %q %q", name, pseudonymize, p.SharedOwnerId, p.SharedOwnerUrl)
+			}
+			if n := len(p.FacebookLinks); p.FacebookLinks[n-1] != "https://www.facebook.com/someone.else" || slices.Contains(p.FacebookLinks, c.link) == c.unlinked {
+				t.Errorf("%s (pseudonymize %v): links %v", name, pseudonymize, p.FacebookLinks)
+			}
+		}
+	}
+
+	p := &fbv1.Post{Coauthors: []*fbv1.Actor{{Id: page, Name: "The Page", Type: "Page"}},
+		TextRanges: []*fbv1.TextRange{{EntityType: "Page", EntityId: page, Name: "The Page", Url: "https://www.facebook.com/the.page"}}}
+	post(t, &Emitter{HMACKey: key, Suppression: s}, p)
+	if a := p.Coauthors[0]; a.Id != rep || a.Name != "" || a.Type != "Page" {
+		t.Errorf("co-author: %+v", a)
+	}
+	if r := p.TextRanges[0]; r.EntityId != rep || r.Name != "" || r.Url != "" || r.EntityType != "Page" {
+		t.Errorf("tag: %+v", r)
 	}
 }

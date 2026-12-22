@@ -1,9 +1,11 @@
 package gdpr
 
 import (
+	"slices"
 	"strconv"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/fb/fbref"
 )
 
 // D-098 (the owner, 20 Dec): an erased account's content is kept, with its
@@ -38,7 +40,7 @@ func ReplaceAuthor(c *fbv1.Comment, replacement string) {
 	c.Author = &fbv1.Author{Id: replacement, AuthorKey: a.GetAuthorKey(), Type: a.GetType()}
 }
 
-// ReplaceMentions puts the replacement in place of erased people mentioned
+// ReplaceMentions puts the replacement in place of erased accounts mentioned
 // in text ranges; keys are rs's MentionedKeys. The text and the offsets
 // stay; the mention's link and name go.
 func ReplaceMentions(s *Suppression, rs []*fbv1.TextRange, keys [][]byte) {
@@ -83,15 +85,61 @@ type Erased struct {
 	Pages bool
 }
 
+// linkKeys are the keys of the accounts a facebook.com link could name.
+func (e Erased) linkKeys(link string) [][]byte {
+	var keys [][]byte
+	for _, ref := range fbref.InLink(link) {
+		keys = append(keys, RefKey(e.Key, ref))
+	}
+	return keys
+}
+
+// sharedOwnerKeys are the keys of the owner of the post p shares: its id's
+// and its profile link's.
+func (e Erased) sharedOwnerKeys(p *fbv1.Post) [][]byte {
+	keys := e.linkKeys(p.SharedOwnerUrl)
+	if p.SharedOwnerId != "" && !IsReplacement(p.SharedOwnerId) {
+		keys = append(keys, AuthorKey(e.Key, p.SharedOwnerId))
+	}
+	return keys
+}
+
+// erased returns the first of keys that is an erased account's, nil if none.
+func (e Erased) erased(keys [][]byte) []byte {
+	if i := slices.IndexFunc(keys, e.S.AuthorSuppressed); i >= 0 {
+		return keys[i]
+	}
+	return nil
+}
+
+// share takes an erased account out of what p says of the post it shares:
+// the owner gives way to the replacement, and the link goes when it is that
+// owner's post's or names an erased account itself (it holds the handle or
+// the number). The shared post's id stays: the post is kept. The same link
+// among p's attachments goes too.
+func (e Erased) share(p *fbv1.Post) {
+	link := p.SharedPostUrl
+	if k := e.erased(e.sharedOwnerKeys(p)); k != nil {
+		p.SharedOwnerId, p.SharedOwnerUrl, p.SharedPostUrl = e.S.Replacement(k), "", ""
+	} else if e.erased(e.linkKeys(link)) != nil {
+		p.SharedPostUrl = ""
+	}
+	p.FacebookLinks = slices.DeleteFunc(p.FacebookLinks, func(l string) bool {
+		return l == link && p.SharedPostUrl == "" || e.erased(e.linkKeys(l)) != nil
+	})
+}
+
 // PostKeys returns the keys Post looks up: the page's, the author's, the
-// shared post's owner's, the co-authors' and the mentioned people's.
+// shared post's owner's, the co-authors', the mentioned accounts' and those
+// of the accounts its facebook.com links name.
 func (e Erased) PostKeys(p *fbv1.Post) [][]byte {
 	keys := [][]byte{AccountKey(e.Key, p.PageId)}
 	if p.AuthorId != "" && !IsReplacement(p.AuthorId) {
 		keys = append(keys, AuthorKey(e.Key, p.AuthorId))
 	}
-	if p.SharedOwnerId != "" && PersonEntity(p.SharedOwnerType) {
-		keys = append(keys, AuthorKey(e.Key, p.SharedOwnerId))
+	keys = append(keys, e.sharedOwnerKeys(p)...)
+	for _, l := range append([]string{p.SharedPostUrl}, p.FacebookLinks...) {
+		keys = append(keys, e.linkKeys(l)...)
 	}
 	keys = append(keys, ActorKeys(e.Key, p.Coauthors)...)
 	return append(keys, MentionedKeys(e.Key, p.TextRanges)...)
@@ -99,7 +147,7 @@ func (e Erased) PostKeys(p *fbv1.Post) [][]byte {
 
 // Post replaces erased accounts in a post: its page (by the page's
 // stand-in number), its author, the shared post's owner, its co-authors
-// and the people it mentions.
+// and the accounts it mentions. Links to an erased account go.
 func (e Erased) Post(p *fbv1.Post) {
 	if rep := e.S.Replacement(AccountKey(e.Key, p.PageId)); rep != "" && e.Pages {
 		p.PageId = SyntheticID(rep)
@@ -111,11 +159,7 @@ func (e Erased) Post(p *fbv1.Post) {
 			p.AuthorId, p.AuthorName, p.AuthorUrl = e.S.Replacement(k), "", ""
 		}
 	}
-	if p.SharedOwnerId != "" && PersonEntity(p.SharedOwnerType) {
-		if k := AuthorKey(e.Key, p.SharedOwnerId); e.S.AuthorSuppressed(k) {
-			p.SharedOwnerId, p.SharedOwnerUrl = e.S.Replacement(k), ""
-		}
-	}
+	e.share(p)
 	p.Coauthors = ReplaceActors(e.S, p.Coauthors, ActorKeys(e.Key, p.Coauthors))
 	ReplaceMentions(e.S, p.TextRanges, MentionedKeys(e.Key, p.TextRanges))
 }

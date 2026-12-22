@@ -341,7 +341,9 @@ pass:
   number (a negative id, where a column needs a number). From the commit,
   the crawlers (within `crawler.suppression_refresh`) and the persister
   (on every write) store and send its content under the replacement, never
-  its profile or pictures, and its page is no longer crawled;
+  its profile or pictures, and its page is no longer crawled. People and pages
+  alike are replaced as authors, co-authors, tags and owners of shared posts,
+  and the link of a share of their post is dropped;
 - deletes its profile and its history (`pages`, `page_snapshots`,
   `comment_authors`), its rows in the mentions and discovery flows
   (candidates, links, counts), its schedule with its registrations, its
@@ -360,6 +362,12 @@ pass:
   the stand-in number as their post, without the link and the graph and
   feedback ids that hold the old number; its media stays, naming no post
   (`account_post*` in the request's `stats`);
+- clears the link of other pages' shares of its posts (`shared_post_url`; the
+  platform, 22 Dec): it holds the handle or the number. The share, its text and
+  the shared post's ID stay (`share_links` in `stats`). fbs doesn't store who
+  owns a shared post, so a share is found by the shared post, when fbs holds
+  it, or by the link. A link that names nobody (`/reel/<id>`) to a post fbs
+  doesn't hold can't be told, and stays until the share is read again;
 - with `contract.enabled`, sends every changed post and comment again on
   `content.*` with a higher version, and a tombstone for the account on
   `content.account.v1` and `content.account_snapshot.v1`. It also sends one
