@@ -298,7 +298,7 @@ func TestErasureNotesWhatItHeld(t *testing.T) {
 	run(t, db,
 		query{`INSERT INTO comment_authors (author_key, author_id, name, profile_url, first_seen_at, last_seen_at)
 			VALUES ($1, '100001', 'A', NULL, now(), now()), ($2, '100002', 'B', 'https://www.facebook.com/The.Person', now(), now()),
-				('\x03', '100003', 'C', 'https://www.facebook.com/the.person.too', now(), now())`,
+				('\x03', '100003', 'C', 'https://www.facebook.com/the.person.too', now(), now() + interval '1 minute')`,
 			[]any{AuthorKey(key, "100001"), AuthorKey(key, "100002")}},
 		query{`INSERT INTO comments (post_created_at, post_id, comment_id, page_id, depth, author_key, author_id, text, content_hash, first_seen_at, last_seen_at)
 			VALUES ($1, 2, 20, 7, 0, $2, '100002', 'my comment', '\x01', now(), now())`, []any{created, AuthorKey(key, "100002")}},
