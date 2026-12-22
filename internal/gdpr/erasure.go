@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/fb/fbref"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
 	"github.com/abdullah95k/securebrand-microservices/internal/topics"
@@ -275,7 +276,7 @@ func (e *Eraser) run(ctx context.Context, r request) error {
 		}
 	} else if _, err := e.DB.Exec(ctx, `UPDATE erasure_requests SET status = 'done', passes = 2, error = NULL, completed_at = now(),
 		stats = coalesce(stats, '{}') || jsonb_build_object('second', $2::jsonb),
-		input = input - 'author_id' - 'profile_url' - 'account_ref' - 'refs' WHERE id = $1`, r.id, sb); err != nil {
+		input = input - 'author_id' - 'profile_url' - 'account_ref' - 'refs' - 'shares' WHERE id = $1`, r.id, sb); err != nil {
 		// Done: the request keeps no trace of whom it erased, only the
 		// replacement and the keyed hash.
 		return err
@@ -389,6 +390,9 @@ func (e *Eraser) process(ctx context.Context, r request) (map[string]int64, erro
 	stats["profile_media_deleted"] = n
 	var ch Changed
 	if err := e.replaceScanned(ctx, &a, &ch, stats); err != nil {
+		return nil, err
+	}
+	if err := e.unlinkShares(ctx, r, &a, &ch, stats); err != nil {
 		return nil, err
 	}
 	if err := e.underReplacement(ctx, &a, keys, &ch); err != nil {
@@ -658,8 +662,7 @@ func (e *Eraser) replaceIndexed(ctx context.Context, tx pgx.Tx, a *account, stat
 // suppression entries): posts it wrote on other pages, co-authorships,
 // mentions by id in posts and comments (their names and links go too), and
 // comments that name its page by number. A post filed under the account's
-// number that no index found goes, and so does a share's pointer to one.
-// What changed is republished.
+// number that no index found goes. What changed is republished.
 func (e *Eraser) replaceScanned(ctx context.Context, a *account, ch *Changed, stats map[string]int64) error {
 	const mention = `jsonb_build_array(jsonb_build_object('entity_id', $1::text))`
 	const ranges = `(SELECT jsonb_agg(CASE WHEN x.r->>'entity_id' = $1 THEN jsonb_set(x.r - 'url' - 'name', '{entity_id}', to_jsonb($2::text))
@@ -681,12 +684,9 @@ func (e *Eraser) replaceScanned(ctx context.Context, a *account, ch *Changed, st
 				(SELECT jsonb_agg(CASE WHEN x.c->>'id' = $1 THEN jsonb_strip_nulls(jsonb_build_object('id', $2::text, 'type', x.c->'type'))
 					ELSE x.c END ORDER BY x.i) FROM jsonb_array_elements(coauthors) WITH ORDINALITY AS x(c, i))
 				ELSE coauthors END,
-			shared_post_url = CASE WHEN shared_post_id = $3 THEN NULL ELSE shared_post_url END,
-			shared_post_id = CASE WHEN shared_post_id = $3 THEN NULL ELSE shared_post_id END,
 			text_ranges = CASE WHEN text_ranges @> `+mention+` THEN `+ranges+` ELSE text_ranges END
 			WHERE author_id = $1 OR coauthors @> jsonb_build_array(jsonb_build_object('id', $1::text)) OR text_ranges @> `+mention+`
-				OR shared_post_id = $3
-			RETURNING post_created_at, post_id`, f.id, a.rep, f.num)); err != nil {
+			RETURNING post_created_at, post_id`, f.id, a.rep)); err != nil {
 			return fmt.Errorf("posts naming the account: %w", err)
 		}
 		stats["posts_naming"] += int64(len(ch.PostIDs) - before)
@@ -700,6 +700,65 @@ func (e *Eraser) replaceScanned(ctx context.Context, a *account, ch *Changed, st
 			return fmt.Errorf("comments naming the account: %w", err)
 		}
 		stats["comments_naming"] += int64(len(ch.CommentIDs) - before)
+	}
+	return nil
+}
+
+// unlinkShares clears the link of every share of the account's posts, which
+// holds its handle or number, and keeps the share and the shared post's ID.
+// fbs doesn't store who owns a shared post, so it goes by the post (the
+// account's own, or one it wrote elsewhere, under the replacement by now) and
+// by the link itself (posts fbs doesn't hold). A pointer to a post filed
+// under the account's number goes whole. All of them are republished, also
+// one without a link: it was sent with its owner. Which ones a pass cleared
+// is kept with the request, as nothing in the row tells afterwards, and a
+// pass that failed to send them is retried.
+func (e *Eraser) unlinkShares(ctx context.Context, r request, a *account, ch *Changed, stats map[string]int64) error {
+	var like []string
+	for _, ref := range a.refs {
+		if _, name, _ := strings.Cut(ref, ":"); name != "" {
+			like = append(like, "%"+name+"%")
+		}
+	}
+	rows, err := e.DB.Query(ctx, `WITH own AS MATERIALIZED (SELECT post_id FROM posts WHERE author_id = $2 OR page_id = $3 AND author_id IS NULL)
+		SELECT post_created_at, post_id, coalesce(shared_post_url, ''),
+			coalesce(shared_post_id = ANY($1) OR shared_post_id IN (SELECT post_id FROM own), false)
+		FROM posts WHERE shared_post_id = ANY($1) OR shared_post_id IN (SELECT post_id FROM own) OR lower(shared_post_url) LIKE ANY($4)`,
+		a.nums(), a.rep, a.syn, like)
+	if err != nil {
+		return fmt.Errorf("shares: %w", err)
+	}
+	var found Changed
+	var at time.Time
+	var id int64
+	var link string
+	var own bool
+	if _, err := pgx.ForEachRow(rows, []any{&at, &id, &link, &own}, func() error {
+		// LIKE only narrows: another account's handle may hold this one's.
+		if own || slices.ContainsFunc(fbref.InLink(link), func(ref string) bool { return slices.Contains(a.refs, ref) }) {
+			found.PostCreated, found.PostIDs = append(found.PostCreated, at), append(found.PostIDs, id)
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("shares: %w", err)
+	}
+	var cleared int64
+	if err := e.DB.QueryRow(ctx, `WITH cleared AS (
+			UPDATE posts SET shared_post_url = NULL, shared_post_id = CASE WHEN shared_post_id = ANY($4) THEN NULL ELSE shared_post_id END
+			WHERE (post_created_at, post_id) IN (SELECT * FROM unnest($2::timestamptz[], $3::bigint[]))
+				AND (shared_post_url IS NOT NULL OR shared_post_id = ANY($4))
+			RETURNING post_created_at, post_id),
+		kept AS (UPDATE erasure_requests SET input = jsonb_set(input, '{shares}', coalesce(input->'shares', '[]') ||
+				(SELECT jsonb_agg(jsonb_build_array(post_created_at, post_id)) FROM cleared))
+			WHERE id = $1 AND EXISTS (SELECT FROM cleared))
+		SELECT count(*) FROM cleared`, r.id, found.PostCreated, found.PostIDs, a.nums()).Scan(&cleared); err != nil {
+		return fmt.Errorf("shares: %w", err)
+	}
+	stats["share_links"] += cleared
+	ch.PostCreated, ch.PostIDs = append(ch.PostCreated, found.PostCreated...), append(ch.PostIDs, found.PostIDs...)
+	if err := ch.posts(e.DB.Query(ctx, `SELECT (s->>0)::timestamptz, (s->>1)::bigint
+		FROM erasure_requests, jsonb_array_elements(coalesce(input->'shares', '[]')) s WHERE id = $1`, r.id)); err != nil {
+		return fmt.Errorf("shares: %w", err)
 	}
 	return nil
 }

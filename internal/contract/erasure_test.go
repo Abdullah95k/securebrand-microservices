@@ -195,10 +195,19 @@ func TestErasuresRepublishAndTombstone(t *testing.T) {
 	}
 }
 
+// shareOf31 is another page's share (33) of page n's post 31, as read.
+func shareOf31(o *fbv1.Observation, created *timestamppb.Timestamp, n int64) *fbv1.Post {
+	native := strconv.FormatInt(n, 10)
+	link := "https://www.facebook.com/permalink.php?story_fbid=31&id=" + native
+	return &fbv1.Post{Obs: o, PostId: 33, PageId: 1002, CreatedAt: created, Text: "worth reading", SharedPostId: n64(31), SharedPostUrl: link,
+		SharedOwnerId: native, SharedOwnerUrl: "https://www.facebook.com/" + native, SharedOwnerType: "Page",
+		FacebookLinks: []string{link}, Status: fbv1.PostStatus_POST_STATUS_VISIBLE}
+}
+
 // accountAsPost stores what fbs held in November: page n with a real post
 // (31) and a "post" filed under the page's own number, with two comments
-// that have counts, beside another page's post that shares it. It returns
-// what the persister of then sent.
+// that have counts, beside another page's posts that share them (32 the
+// account, 33 the real post). It returns what the persister of then sent.
 func accountAsPost(t *testing.T, db *pgxpool.Pool, now time.Time, n int64) contract.Batch {
 	t.Helper()
 	ctx := context.Background()
@@ -220,6 +229,7 @@ func accountAsPost(t *testing.T, db *pgxpool.Pool, now time.Time, n int64) contr
 		{Obs: ob(seen, "p2"), PostId: 31, PageId: n, CreatedAt: created, Text: "a real post", CommentCount: n64(0), Status: fbv1.PostStatus_POST_STATUS_VISIBLE},
 		{Obs: ob(seen, "p3"), PostId: 32, PageId: 1002, CreatedAt: created, Text: "a share", SharedPostId: n64(n), SharedPostUrl: link,
 			Status: fbv1.PostStatus_POST_STATUS_VISIBLE},
+		shareOf31(ob(seen, "p4"), created, n),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +262,9 @@ func accountAsPost(t *testing.T, db *pgxpool.Pool, now time.Time, n int64) contr
 // account leaves its number nowhere in what consumers hold. The post is
 // withdrawn from the topics keyed by post, its comments go out again (with
 // their counts) under fb:post:erased:<...>, and the share of it points at
-// nothing. The eraser and the publisher run together, as in the scheduler.
+// nothing. The share of its real post keeps that post's ID and says nothing
+// else of the account, also once it is read again. The eraser and the
+// publisher run together, as in the scheduler.
 func TestErasureWithdrawsAnAccountFiledAsAPost(t *testing.T) {
 	db := testenv.Postgres(t)
 	brokers := testenv.Kafka(t)
@@ -282,6 +294,30 @@ func TestErasureWithdrawsAnAccountFiledAsAPost(t *testing.T) {
 	var status, rep string
 	if err := db.QueryRow(ctx, `SELECT status, replacement_id FROM erasure_requests`).Scan(&status, &rep); err != nil || status != "done" {
 		t.Fatalf("request %q: %v", status, err)
+	}
+	newPost := func() *contentv1.Post { return &contentv1.Post{} }
+	share := func(when string, sent int, owner string) {
+		t.Helper()
+		p, n := last(t, records(t, brokers, prod, prefix)[contract.TopicPost], "fb:post:33", newPost)
+		if r := p.Reshare; n != sent || r.GetPostId() != "fb:post:31" || r.GetPostUrl() != "" || r.GetOwner().GetId() != owner ||
+			r.GetOwner().GetUrl() != "" || len(p.Links) != 0 || p.Text.GetText() != "worth reading" {
+			t.Errorf("share, %s (%d sent): %+v links %v text %q", when, n, r, p.Links, p.Text.GetText())
+		}
+	}
+	share("erased", 2, "")
+	var again contract.Batch
+	w := &persist.Writer{DB: db, Collect: &again, HMACKey: key}
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := w.Posts(ctx, []*fbv1.Post{shareOf31(ob(now.Add(time.Minute), "p5"), live.Posts[0].CreatedAt, account)}); err != nil {
+		t.Fatal(err)
+	}
+	if r := pub.Publish(ctx, again); r.Failed+r.Invalid > 0 || r.Published == 0 {
+		t.Fatalf("read again: %+v", r)
+	}
+	share("read again", 3, rep)
+	var links int
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM posts WHERE post_id IN (32, 33) AND shared_post_url IS NOT NULL`).Scan(&links); err != nil || links != 0 {
+		t.Errorf("%d shares stored with a link (%v)", links, err)
 	}
 
 	got := records(t, brokers, prod, prefix)

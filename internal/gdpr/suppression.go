@@ -232,24 +232,28 @@ func ScrubMentions(rs []*fbv1.TextRange) {
 	}
 }
 
-// MentionedKeys returns the author keys (AuthorKey with key) of the people
-// rs mention, in order, nil for a range that names no person.
+// accountEntity reports whether an entity type may name an account, a
+// person's or a page's: both can be erased (D-098).
+func accountEntity(entityType string) bool { return entityType == "Page" || PersonEntity(entityType) }
+
+// MentionedKeys returns the author keys (AuthorKey with key) of the accounts
+// rs mention, in order, nil for a range that names none.
 func MentionedKeys(key []byte, rs []*fbv1.TextRange) [][]byte {
 	out := make([][]byte, len(rs))
 	for i, r := range rs {
-		if r.EntityId != "" && PersonEntity(r.EntityType) {
+		if r.EntityId != "" && accountEntity(r.EntityType) {
 			out[i] = AuthorKey(key, r.EntityId)
 		}
 	}
 	return out
 }
 
-// ActorKeys returns the author keys of the actors in as who may be people
-// (nil for a page or an actor without id).
+// ActorKeys returns the author keys of the actors in as, nil for one without
+// an id.
 func ActorKeys(key []byte, as []*fbv1.Actor) [][]byte {
 	out := make([][]byte, len(as))
 	for i, a := range as {
-		if a.Id != "" && PersonEntity(a.Type) {
+		if a.Id != "" && accountEntity(a.Type) {
 			out[i] = AuthorKey(key, a.Id)
 		}
 	}

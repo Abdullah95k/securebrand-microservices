@@ -5,6 +5,7 @@ import (
 	"time"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/fb/fbref"
 	"github.com/abdullah95k/securebrand-microservices/internal/relevance"
 )
 
@@ -84,11 +85,11 @@ func (t *targets) add(ref string, id int64, kind, via string) {
 // entity adds an account named by id and/or link: the id when numeric,
 // else the link.
 func (t *targets) entity(id, link, typename, via string) {
-	if ref := IDRef(id); ref != "" {
+	if ref := fbref.ID(id); ref != "" {
 		t.add(ref, RefID(ref), kindOf(typename), via)
 		return
 	}
-	if ref := URLRef(link); ref != "" {
+	if ref := fbref.URL(link); ref != "" {
 		t.add(ref, RefID(ref), kindOf(typename), via)
 	}
 }
@@ -102,13 +103,13 @@ func (t *targets) ranges(rs []*fbv1.TextRange) {
 		case "User", "Person", "Page":
 			t.entity(r.EntityId, r.Url, r.EntityType, ViaTag)
 		case "ExternalUrl", "":
-			t.add(URLRef(r.Url), 0, KindUnknown, ViaLink)
+			t.add(fbref.URL(r.Url), 0, KindUnknown, ViaLink)
 		}
 	}
 }
 
 func (t *targets) text(s string) {
-	for _, ref := range TextRefs(s) {
+	for _, ref := range fbref.InText(s) {
 		t.add(ref, 0, KindUnknown, ViaLink)
 	}
 }
@@ -124,12 +125,12 @@ func FromPost(p *fbv1.Post) []Target {
 	t.ranges(p.TextRanges)
 	t.text(p.Text)
 	for _, l := range p.FacebookLinks {
-		t.add(URLRef(l), 0, KindUnknown, ViaLink)
+		t.add(fbref.URL(l), 0, KindUnknown, ViaLink)
 	}
 	if p.SharedOwnerId != "" || p.SharedOwnerUrl != "" {
 		t.entity(p.SharedOwnerId, p.SharedOwnerUrl, p.SharedOwnerType, ViaShare)
 	} else if p.SharedPostUrl != "" {
-		t.add(URLRef(p.SharedPostUrl), 0, KindUnknown, ViaShare)
+		t.add(fbref.URL(p.SharedPostUrl), 0, KindUnknown, ViaShare)
 	}
 	for _, a := range p.Coauthors {
 		t.entity(a.Id, a.Url, a.Type, ViaCoauthor)

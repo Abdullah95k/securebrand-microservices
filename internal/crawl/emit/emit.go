@@ -91,11 +91,12 @@ func (e *Emitter) Post(ctx context.Context, b *kafka.Batch, src Source, p *fbv1.
 	if e.Suppression.PageSuppressed(p.PageId) {
 		return nil
 	}
+	// Erased accounts first: their ids say which links go with them.
+	e.erased().Post(p)
 	if e.Pseudonymize {
 		gdpr.ScrubMentions(p.TextRanges)
 		e.pseudonymizePost(p)
 	}
-	e.erased().Post(p)
 	e.stamp(src, "post:"+strconv.FormatInt(p.PostId, 10), p, func(o *fbv1.Observation) { p.Obs = o })
 	key := strconv.FormatInt(p.PostId, 10)
 	if err := b.AddProto(ctx, topics.Post, key, p); err != nil {

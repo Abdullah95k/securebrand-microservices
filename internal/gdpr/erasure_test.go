@@ -642,3 +642,87 @@ func TestErasureDropsPostsFiledUnderTheAccountsNumber(t *testing.T) {
 	pass(t, db, e)
 	gone(SyntheticID(next))
 }
+
+// A share of an erased account's post keeps its words and the shared post's
+// ID, and loses the link, which holds the account's handle or number. It is
+// found by the shared post (the account's own, or one it wrote on another
+// page) or by the link (a post fbs doesn't hold). Shares of other accounts'
+// posts keep theirs. A pass that couldn't send them sends them again.
+func TestErasureUnlinksSharesOfTheAccountsPosts(t *testing.T) {
+	db := testenv.Postgres(t)
+	ctx := context.Background()
+	prod, err := kafka.NewProducer(kafka.ClientConfig{Brokers: testenv.Kafka(t), TopicPrefix: testenv.TopicPrefix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prod.Close()
+	const page = int64(100064000000777)
+	created := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	if err := store.EnsurePartitionFor(ctx, db, "posts", created); err != nil {
+		t.Fatal(err)
+	}
+	post := func(id, pageID int64, author any) query {
+		return query{`INSERT INTO posts (post_created_at, post_id, page_id, post_type, author_id, content_hash, first_seen_at, last_seen_at)
+			VALUES ($1, $2, $3, 'status', $4, '\x01', now(), now())`, []any{created, id, pageID, author}}
+	}
+	share := func(id int64, of, link any) query {
+		return query{`INSERT INTO posts (post_created_at, post_id, page_id, post_type, text, shared_post_id, shared_post_url, content_hash, first_seen_at, last_seen_at)
+			VALUES ($1, $2, 9, 'share', 'worth reading', $3, $4, '\x01', now(), now())`, []any{created, id, of, link}}
+	}
+	shares := map[int64]struct {
+		of, link any
+		unlinked bool
+	}{
+		51: {int64(41), "https://www.facebook.com/reel/41", true},                 // the page's post: known by its ID only
+		52: {int64(42), "https://www.facebook.com/other.page/posts/42", true},     // the page wrote it on another page
+		53: {int64(901), "https://www.facebook.com/The.Page/posts/pfbid0a", true}, // not stored here: the handle
+		54: {int64(902), "https://www.facebook.com/permalink.php?story_fbid=902&id=100064000000777", true},
+		55: {nil, "https://www.facebook.com/photo.php?fbid=903&set=pb.100064000000777.-2207520000", true},
+		56: {int64(41), nil, true},                                             // no link to clear, but it was sent with its owner
+		57: {int64(43), "https://www.facebook.com/other.page/posts/43", false}, // another page's post
+		58: {int64(904), "https://www.facebook.com/the.page.fans/posts/904", false},
+		59: {int64(905), "https://www.facebook.com/reel/1000640000007771", false},
+		60: {int64(44), "https://www.facebook.com/a.guest/posts/44", false}, // a guest's post on the page
+	}
+	run(t, db, post(41, page, nil), post(42, 7, "100064000000777"), post(43, 7, nil), post(44, page, "100000000000555"),
+		query{`INSERT INTO post_index (post_id, page_id, post_created_at) VALUES (41, $2, $1), (42, 7, $1), (43, 7, $1), (44, $2, $1)`, []any{created, page}},
+		query{`INSERT INTO pages (page_id, vanity, name) VALUES ($1, 'The.Page', 'The Page')`, []any{page}},
+		query{`INSERT INTO erasure_requests (id, subject_type, page_id, input, status) VALUES (gen_random_uuid(), 'page', $1, '{}', 'pending')`, []any{page}})
+	for id, s := range shares {
+		run(t, db, share(id, s.of, s.link))
+	}
+	stored := func(when string) {
+		t.Helper()
+		for id, s := range shares {
+			var of *int64
+			var link *string
+			var text string
+			if err := db.QueryRow(ctx, `SELECT shared_post_id, shared_post_url, text FROM posts WHERE post_id = $1`, id).Scan(&of, &link, &text); err != nil {
+				t.Fatal(err)
+			}
+			if (link == nil) != s.unlinked || (of == nil) != (s.of == nil) || text != "worth reading" {
+				t.Errorf("%s, share %d: post %v, link kept %v, text %q", when, id, of, link != nil, text)
+			}
+		}
+	}
+	rec := &recorder{fail: errors.New("kafka is down")}
+	e := &Eraser{DB: db, Producer: prod, HMACKey: []byte("secret"), Mode: ModeRecord, Republisher: rec}
+	if err := e.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(t, db, 9, query{`SELECT count(*) FROM posts WHERE shared_post_url IS NOT NULL`, nil}) // record: nothing changes
+	e.Mode = ModeApply
+	pass(t, db, e)
+	stored("not sent")
+	rec.fail = nil
+	pass(t, db, e)
+	for id, s := range shares {
+		if slices.Contains(rec.posts, id) != s.unlinked {
+			t.Errorf("share %d sent again: %v, want %v", id, !s.unlinked, s.unlinked)
+		}
+	}
+	run(t, db, query{`UPDATE posts SET shared_post_url = 'https://www.facebook.com/the.page/posts/pfbid0a' WHERE post_id = 53`, nil}) // in flight
+	pass(t, db, e)
+	stored("done")
+	check(t, db, 1, query{`SELECT count(*) FROM erasure_requests WHERE status = 'done' AND NOT input ?| array['refs', 'shares']`, nil})
+}

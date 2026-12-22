@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/abdullah95k/securebrand-microservices/internal/fb/fbref"
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
-	"github.com/abdullah95k/securebrand-microservices/internal/mentions"
 )
 
 // Scrubber cleans raw responses of erased accounts (D-098):
@@ -152,7 +152,7 @@ func (p *pass) id(s string) string {
 	if len(s) < 5 {
 		return ""
 	}
-	return p.ref(mentions.IDRef(s))
+	return p.ref(fbref.ID(s))
 }
 
 // link resolves a facebook.com link to an account (its profile or page, or
@@ -165,7 +165,7 @@ func (p *pass) link(s string) string {
 	if !strings.Contains(l, "facebook.com") && !strings.Contains(l, "fb.com") {
 		return ""
 	}
-	return p.ref(mentions.URLRef(s))
+	return p.ref(fbref.URL(s))
 }
 
 // walk cleans a decoded JSON value, returning what replaces it.
@@ -245,7 +245,7 @@ func (p *pass) object(m map[string]any) any {
 	}
 	for k, v := range m {
 		if s, ok := v.(string); ok && usernameKeys[k] {
-			if rep := p.ref(mentions.VanityRef(s)); rep != "" {
+			if rep := p.ref(fbref.Vanity(s)); rep != "" {
 				p.changed = true
 				m[k] = rep
 				continue
@@ -328,13 +328,13 @@ func (p *pass) names(text string) bool {
 			return true
 		}
 	}
-	for _, ref := range mentions.TextRefs(text) {
+	for _, ref := range fbref.InText(text) {
 		if p.ref(ref) != "" || p.drop {
 			return true
 		}
 	}
 	for _, m := range usernameRe.FindAllStringSubmatch(text, -1) {
-		if p.ref(mentions.VanityRef(m[1])) != "" {
+		if p.ref(fbref.Vanity(m[1])) != "" {
 			return true
 		}
 	}
