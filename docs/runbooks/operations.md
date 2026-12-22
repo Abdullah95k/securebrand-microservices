@@ -262,7 +262,7 @@ One record for each page job that ends, keyed by the job ID: whose page (`subjec
 * **Turning it on:** `config.contract.coverage: true`, with `contract.enabled`. The scheduler sends the records; the crawlers note how far each job looked, so both need the setting (one values file sets both). Jobs that were already past their timeline when it was turned on have no window.
 * **Status:** the job's own, with three differences. A read stopped by one of the job's caps (`max_comments_per_post`, `max_posts`) or a reply thread cut short is `PARTIAL`, and a page without a timeline is `FAILED`. The job itself still says `completed`.
 * **`window_from`, `window_to`:** the oldest and newest post time on the page's timeline that the job looked through. Older posts the job only refreshed don't count. While the timeline goes on, `window_from` is the newest of the last three posts read, since one or two may be out of order: it can leave out a post that was read, never claim one that wasn't. No window: the job read no post there.
-* **Reasons:** `wall`, `limit`, `removed`, `rate_limited`, `parse_error`; and two the contract doesn't list: `failed` (reads given up after every retry) and `stalled` (the reaper closed a job that had stopped moving, as igs says it).
+* **Reasons:** `wall`, `limit`, `removed`, `rate_limited`, `parse_error`, `stalled` (the reaper closed a job that had stopped moving); and one the contract doesn't list: `failed` (reads given up after every retry).
 * **An erased account's page** (D-098) gets no record.
 * **Watch** `fbs_contract_events_total{kind="coverage"}`: `published` or `failed`. A record that can't be delivered is logged with its job and not sent again; it never holds a job open. The page's next job sends its own.
 
@@ -341,7 +341,10 @@ platform's account or a person known only by face is counted and left.
 is changed or stored about them (the topic is read by group
 `fbs-erasure-record`). The platform switches every service to `apply` in
 one change; group `fbs-erasure` then reads the topic from the start, so no
-request is missed, and a request seen again changes nothing.
+request is missed. A request seen again is not carried out twice: it is
+answered again (below), and one that failed is tried again. A second
+request for the same account waits for the first and is carried out too; its
+replacement is the one that stays.
 
 In `apply`, the scheduler leader runs each request twice,
 `privacy.erasure_second_pass` (10m) apart, to catch what was in flight. A
@@ -394,6 +397,47 @@ the keyed hash (the id, links and handles it named are dropped), and an
 `fb.erasure.v1` event (by keyed hash) goes out. Logs and metrics carry
 counts and the request ID, never whom it erases. Pages and comments
 erased before D-098 stay as they were (deleted, or redacted).
+
+**An account known by a handle only.** Its ID is looked up by the handle in
+the profile links stored with commenters and with posts' authors, besides
+the pages and the accounts checked. When a handle changed hands, the
+account seen with it last is the one erased.
+
+**The answer (`lifecycle.erasure_outcomes.v1`, the platform, 22 Dec).** In
+`apply`, with `contract.erasures`, the scheduler leader answers each of the
+platform's requests for a Facebook account, so the portal can tell the
+person. Key `<request_id>:fbs`, where `request_id` is the platform's own.
+
+| Result | When |
+|---|---|
+| `DONE` | after the second pass, once everything sent again is delivered, and after a raw-file sweep that started later. fbs held something |
+| `NOTHING_HELD` | the same, and neither the passes nor the sweeps since the request came found anything |
+| `REFUSED`, `INVALID` | at once: the record fails the contract's checks, or the subject is no Facebook ID or username |
+| `REFUSED`, `REPLACEMENT_TAKEN` | at the first pass: its replacement already stands for another account. Nothing is changed |
+
+- Sweeps run at most once a day, so `DONE` comes up to a day after the
+  second pass, plus the sweep's own time. One sweep cleans the raw files of
+  every erased account: when it changed any file, a request it covers is
+  answered `DONE`, never `NOTHING_HELD`.
+- **No answer means "not yet".** A request given up after 12 attempts gets
+  none: no reason of the contract's fits it. Fix the cause and have the
+  platform send the record again: it starts over.
+- A refused request keeps its reference and nothing of its subject. It has
+  to be corrected and sent again.
+- An answer that can't be delivered is tried again, within a minute. The
+  request counts as answered (`outcome_sent_at`) only once Kafka took it.
+- Neither the answer nor a log names the subject or its replacement. A
+  request whose own reference does (or has none) is carried out and not
+  answered; the scheduler logs an error without saying which.
+- With `s3.raw_bucket` set and `privacy.raw_erasure` off, no request is
+  ever answered as done: the scheduler warns at its start.
+- The platform creates the topic; `fbs-kafka` needs write rights on it
+  before `apply`.
+- **Watch** `fbs_erasure_outcomes_total{result}` and
+  `fbs_erasure_unanswered` (requests not answered yet, for any reason). One
+  that stays up for more than two days needs a look: `erasure_requests`
+  has each request's `status`, `error`, `raw_done_at` and
+  `outcome_sent_at`.
 
 Not rewritten: Kafka topics, which age out by retention (7 days).
 
@@ -470,8 +514,8 @@ the backups bucket (`fbs/shared-server/2026-11-07/`, its database dump and
 A request that fails on a passing error (database, object store, Kafka)
 stays `pending` and is retried after 1m, 2m, 4m, ... up to 4h between
 attempts; after 12 attempts (about 16 hours) it is `failed`, with the last
-error in `error`. A request no retry can complete (no author key or page id)
-fails at once. Every step is idempotent, so a retry starts over safely.
+error in `error`. A request no retry can complete (no author key or page id, a
+replacement that is taken) fails at once. Every step is idempotent, so a retry starts over safely.
 
 ## Stuck jobs
 
