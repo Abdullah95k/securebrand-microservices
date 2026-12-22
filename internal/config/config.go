@@ -525,6 +525,10 @@ type HotPages struct {
 	// counter grew.
 	CommentsFresh    time.Duration `koanf:"comments_fresh"`
 	CommentsInterval time.Duration `koanf:"comments_interval"`
+	// LateCounts reads the counts of a hot page's posts (reactions,
+	// comments, shares, views) once more when they are 7 days old and once
+	// more at 30 days, with Enabled. The checks themselves stop at 3 days.
+	LateCounts bool `koanf:"late_counts"`
 }
 
 // Tier is one adaptive scheduling tier.

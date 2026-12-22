@@ -65,6 +65,12 @@ message PageScope {
   // when its identity already has tokens: page loads are what Facebook
   // walls, GraphQL is not.
   google.protobuf.Timestamp profile_seen_at = 8;
+  // Only the counts of these posts are wanted, once more
+  // (scheduler.hot_pages.late_counts): the scan goes down to counts_from,
+  // the oldest one's time, and takes nothing else it passes. posts_seen
+  // counts the ones read.
+  repeated int64 counts_of = 9;
+  google.protobuf.Timestamp counts_from = 10;
 }
 
 message PostScope {

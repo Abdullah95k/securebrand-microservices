@@ -28,6 +28,9 @@ func hashID(parts ...string) string {
 func ScopeKey(t *taskv1.Task) string {
 	switch s := t.Scope.(type) {
 	case *taskv1.Task_Page:
+		if len(s.Page.CountsOf) > 0 {
+			return "counts:" + strconv.FormatInt(s.Page.PageId, 10) // beside the page's own scan
+		}
 		if s.Page.PageId != 0 {
 			return "page:" + strconv.FormatInt(s.Page.PageId, 10)
 		}
@@ -111,6 +114,16 @@ func NewPage(jobID string, lane taskv1.Lane, mode fbv1.CrawlMode, ref string, pa
 	return Finalize(&taskv1.Task{
 		JobId: jobID, Lane: lane, Kind: taskv1.Kind_KIND_PAGE, Mode: mode, Limits: lim,
 		Scope: &taskv1.Task_Page{Page: &taskv1.PageScope{PageRef: ref, PageId: pageID, Url: url}},
+	})
+}
+
+// NewCounts creates the task that reads some of a page's older posts' counts
+// once more, in the job of root (the page's own task).
+func NewCounts(root *taskv1.Task, posts []int64, from time.Time) *taskv1.Task {
+	p := root.GetPage()
+	return Finalize(&taskv1.Task{
+		JobId: root.JobId, Lane: root.Lane, Kind: taskv1.Kind_KIND_PAGE, Mode: root.Mode, Limits: root.Limits, Hot: root.Hot,
+		Scope: &taskv1.Task_Page{Page: &taskv1.PageScope{PageRef: p.PageRef, PageId: p.PageId, CountsOf: posts, CountsFrom: timestamppb.New(from)}},
 	})
 }
 

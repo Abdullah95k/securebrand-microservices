@@ -49,6 +49,9 @@ func (s *PageStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	if sc == nil {
 		return Outcome{Result: Fail, Reason: "page task without page scope"}
 	}
+	if len(sc.CountsOf) > 0 {
+		return d.lateCounts(ctx, t, sc)
+	}
 	id, err := d.identity(ctx, "timeline", t.Stalls)
 	if err != nil {
 		return noIdentity(t, err, c)
@@ -201,42 +204,14 @@ timeline:
 		if d.Jobs.Cancelled(ctx, t.JobId) {
 			return done(map[string]int64{"cancelled": 1})
 		}
-		vars := map[string]any{"page_id": strconv.FormatInt(sc.PageId, 10), "count": d.Cfg.Crawler.TimelinePageSize}
-		if st.Cursor != "" {
-			vars["cursor"] = st.Cursor
+		tl, walled, stop := d.timelinePage(ctx, t, id, sc.PageId, &st, c)
+		if walled {
+			truncated = "login_wall"
+			break
 		}
-		resp, err := d.GQL.Do(ctx, id, graphql.Request{Query: "timeline", Vars: vars, PageID: sc.PageId,
-			Fast: t.Lane == taskv1.Lane_LANE_P0, Lane: topics.LaneName(t.Lane), Referer: id.Base.String()})
-		c["requests"]++
-		if err != nil {
-			c["transport_errors"]++
-			return retry(t, st.Cursor, "30s", err.Error(), c)
+		if stop != nil {
+			return *stop
 		}
-		c["wire_bytes"] += resp.BytesIn + resp.BytesOut
-		if resp.Class == detect.LoginWall {
-			if wallTruncates(&st, st.Cursor) {
-				truncated = "login_wall"
-				metrics.TimelineTruncated.WithLabelValues("login_wall").Inc()
-				break
-			}
-			_ = d.saveCkpt(ctx, t, st, c)
-		}
-		if resp.Class != detect.OK {
-			return classOutcome(t, resp.Class, resp.Reason, st.Cursor, c)
-		}
-		tl, rep := parse.Timeline(resp.Parts, sc.PageId, id.Base.String())
-		d.GQL.Parsed(resp, rep.OK())
-		if rep.OK() {
-			d.Shadow.CompareTimeline("timeline", resp, tl, sc.PageId, id.Base.String())
-		}
-		for _, f := range rep.Optional {
-			metrics.ParseMissingField.WithLabelValues("timeline", f).Inc()
-		}
-		if !rep.OK() {
-			metrics.ParseTotal.WithLabelValues("timeline", "1", "drift").Inc()
-			return classOutcome(t, detect.SchemaDrift, fmt.Sprint(rep.Missing), st.Cursor, c)
-		}
-		metrics.ParseTotal.WithLabelValues("timeline", "1", "ok").Inc()
 		if tl.NodeNull && st.Pages == 0 && st.Cursor == "" {
 			_ = d.emitUnavailable(ctx, t, sc)
 			c["pages_unavailable"]++
@@ -344,6 +319,49 @@ timeline:
 	next.Mode = mode
 	metrics.TaskYields.WithLabelValues("page").Inc()
 	return Outcome{Result: Continue, Next: next, Counters: c}
+}
+
+// timelinePage requests the page of the timeline at st.Cursor and parses it.
+// walled: a second identity hit the login wall there, so the timeline ends
+// here for logged-out visitors. stop, when set, ends this run of the task.
+func (d *Deps) timelinePage(ctx context.Context, t *taskv1.Task, id *session.Identity, pageID int64, st *checkpoint.State, c map[string]int64) (tl parse.TimelineResult, walled bool, stop *Outcome) {
+	end := func(o Outcome) (parse.TimelineResult, bool, *Outcome) { return tl, false, &o }
+	vars := map[string]any{"page_id": strconv.FormatInt(pageID, 10), "count": d.Cfg.Crawler.TimelinePageSize}
+	if st.Cursor != "" {
+		vars["cursor"] = st.Cursor
+	}
+	resp, err := d.GQL.Do(ctx, id, graphql.Request{Query: "timeline", Vars: vars, PageID: pageID,
+		Fast: t.Lane == taskv1.Lane_LANE_P0, Lane: topics.LaneName(t.Lane), Referer: id.Base.String()})
+	c["requests"]++
+	if err != nil {
+		c["transport_errors"]++
+		return end(retry(t, st.Cursor, "30s", err.Error(), c))
+	}
+	c["wire_bytes"] += resp.BytesIn + resp.BytesOut
+	if resp.Class == detect.LoginWall {
+		if wallTruncates(st, st.Cursor) {
+			metrics.TimelineTruncated.WithLabelValues("login_wall").Inc()
+			return tl, true, nil
+		}
+		_ = d.saveCkpt(ctx, t, *st, c)
+	}
+	if resp.Class != detect.OK {
+		return end(classOutcome(t, resp.Class, resp.Reason, st.Cursor, c))
+	}
+	tl, rep := parse.Timeline(resp.Parts, pageID, id.Base.String())
+	d.GQL.Parsed(resp, rep.OK())
+	if rep.OK() {
+		d.Shadow.CompareTimeline("timeline", resp, tl, pageID, id.Base.String())
+	}
+	for _, f := range rep.Optional {
+		metrics.ParseMissingField.WithLabelValues("timeline", f).Inc()
+	}
+	if !rep.OK() {
+		metrics.ParseTotal.WithLabelValues("timeline", "1", "drift").Inc()
+		return end(classOutcome(t, detect.SchemaDrift, fmt.Sprint(rep.Missing), st.Cursor, c))
+	}
+	metrics.ParseTotal.WithLabelValues("timeline", "1", "ok").Inc()
+	return tl, false, nil
 }
 
 // looked records the posts a page of the job's timeline scan gave, and

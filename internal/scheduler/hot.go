@@ -2,8 +2,10 @@ package scheduler
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	contentv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/content/v1"
 	registryv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/registry/v1"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/task"
+	"github.com/abdullah95k/securebrand-microservices/internal/dispatch"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
 )
 
@@ -138,6 +141,57 @@ func requestedPage(a *contentv1.AccountRef) (id int64, name string) {
 		}
 	}
 	return id, name
+}
+
+// The counts of a hot page's posts are read once more at each of
+// lateCountAges (scheduler.hot_pages.late_counts), in one scan a day at most:
+// it has to go down the timeline to the oldest post due, whatever their
+// number. A post not found is due again the next day, until lateCountsGrace
+// past the age.
+var lateCountAges = []time.Duration{7 * 24 * time.Hour, 30 * 24 * time.Hour}
+
+const (
+	lateCountsEvery = 24 * time.Hour
+	lateCountsGrace = 48 * time.Hour
+)
+
+// lateCounts are the page's posts that reached one of lateCountAges and
+// haven't been read since: none while the page's last scan for them is less
+// than a day old. Any reading of a post renews last_seen_at.
+func (p *Planner) lateCounts(ctx context.Context, ref string, pageID int64) (dispatch.Counts, error) {
+	var c dispatch.Counts
+	ages := make([]float64, len(lateCountAges))
+	for i, a := range lateCountAges {
+		ages[i] = a.Seconds()
+	}
+	// The checks come every Interval: the one nearest to a day later.
+	rest := lateCountsEvery - p.Cfg.Scheduler.HotPages.Interval/2
+	rows, err := p.DB.Query(ctx, `
+		SELECT p.post_id, p.post_created_at
+		FROM posts p JOIN unnest($2::float8[]) AS a(age) ON p.post_created_at <= now() - make_interval(secs => a.age)
+			AND p.post_created_at > now() - make_interval(secs => a.age + $3)
+			AND p.last_seen_at < p.post_created_at + make_interval(secs => a.age)
+		WHERE p.page_id = $1 AND p.status = 'visible' AND p.post_created_at > now() - make_interval(secs => $4)
+			AND EXISTS (SELECT 1 FROM page_schedule WHERE page_ref = $5
+				AND (late_counts_at IS NULL OR late_counts_at < now() - make_interval(secs => $6)))
+		ORDER BY p.post_created_at`,
+		pageID, ages, lateCountsGrace.Seconds(), (slices.Max(lateCountAges) + lateCountsGrace).Seconds(), ref, rest.Seconds())
+	if err != nil {
+		return c, err
+	}
+	var id int64
+	var created time.Time
+	_, err = pgx.ForEachRow(rows, []any{&id, &created}, func() error {
+		if len(c.Posts) == 0 {
+			c.From = created
+		}
+		c.Posts = append(c.Posts, id)
+		return nil
+	})
+	if err != nil {
+		return dispatch.Counts{}, err
+	}
+	return c, nil
 }
 
 // hotGauges publishes how many pages are hot, against the cap, and how many

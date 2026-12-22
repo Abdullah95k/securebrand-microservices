@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/proto"
 
+	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	taskv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fbs/task/v1"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
@@ -27,6 +29,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/ratelimit"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
+	"github.com/abdullah95k/securebrand-microservices/internal/store"
 	"github.com/abdullah95k/securebrand-microservices/internal/testenv"
 	"github.com/abdullah95k/securebrand-microservices/internal/topics"
 )
@@ -414,4 +417,140 @@ func TestHotPagesLate(t *testing.T) {
 			t.Fatalf("%s: %v hot, %v scheduled, %v late; want %v, %v, %v", c.name, h, s, l, hot, scheduled, late)
 		}
 	}
+}
+
+// The counts of a hot page's posts at 7 and at 30 days ride on one check a
+// day at most, and only posts not read since they reached that age.
+func TestLateCounts(t *testing.T) {
+	db := testenv.Postgres(t)
+	ctx := context.Background()
+	kcfg := kafka.ClientConfig{Brokers: testenv.Kafka(t), TopicPrefix: testenv.TopicPrefix()}
+	prod, err := kafka.NewProducer(kcfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prod.Close()
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Scheduler.HotPages.LateCounts {
+		t.Fatal("on by default")
+	}
+	h := &cfg.Scheduler.HotPages
+	h.Enabled, h.LateCounts = true, true
+	p := &Planner{DB: db, Cfg: cfg, Dispatch: &dispatch.Dispatcher{DB: db, Jobs: jobs.New(testenv.Redis(t)), Producer: prod, BaseURL: "https://www.facebook.com"}}
+	if _, err := store.EnsurePartitions(ctx, db, time.Now(), store.PartitionWindow{MonthsBack: 3, MonthsAhead: 1, DaysBack: 1, DaysAhead: 1}); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for id, x := range map[int64]struct {
+		age, read float64 // days: the post's age, and its age when it was last read
+		status    string
+	}{
+		11: {6.9, 3, "visible"},    // not yet
+		12: {7.1, 3, "visible"},    // due
+		13: {8.9, 3, "visible"},    // due, missed yesterday
+		14: {8, 7.2, "visible"},    // read
+		15: {9.1, 3, "visible"},    // given up
+		16: {8, 3, "deleted"},      // gone
+		17: {15, 7.5, "visible"},   // between the two
+		18: {30.5, 7.5, "visible"}, // due
+		19: {31, 30.1, "visible"},  // read
+		20: {32.1, 7.5, "visible"}, // given up
+	} {
+		for _, page := range []int64{1, 2} { // page 2 isn't hot
+			exec(`INSERT INTO posts (post_created_at, post_id, page_id, post_type, status, content_hash, first_seen_at, last_seen_at)
+				VALUES (now() - make_interval(secs => $1), $2, $3, 'status', $4, '\x01', now() - make_interval(secs => $1), now() - make_interval(secs => $5))`,
+				x.age*86400, id+100*page, page, x.status, (x.age-x.read)*86400)
+		}
+	}
+	exec(`INSERT INTO page_schedule (page_ref, page_id, interval_seconds, next_run_at, hot_since) VALUES
+		('id:1', 1, 10800, now(), now()), ('id:2', 2, 10800, now(), NULL)`)
+
+	cl, err := kgo.NewClient(kgo.SeedBrokers(kcfg.Brokers...), kgo.ConsumeTopics(prod.Topic(topics.Task(taskv1.Kind_KIND_PAGE, taskv1.Lane_LANE_P1))),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	// tick runs both pages' checks and returns what each job's tasks read:
+	// how many scan the timeline, and the scan for counts, if any.
+	tick := func(when string, want ...int64) *taskv1.Task {
+		t.Helper()
+		exec(`UPDATE jobs SET status = 'completed'; UPDATE page_schedule SET next_run_at = now()`)
+		if err := p.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		tasks := 2
+		if len(want) > 0 {
+			tasks++
+		}
+		scans, counts := 0, (*taskv1.Task)(nil)
+		for deadline := time.Now().Add(20 * time.Second); tasks > 0 && time.Now().Before(deadline); {
+			pctx, cancel := context.WithTimeout(ctx, time.Second)
+			for _, r := range cl.PollFetches(pctx).Records() {
+				tk := &taskv1.Task{}
+				if err := proto.Unmarshal(r.Value, tk); err != nil {
+					t.Fatal(err)
+				}
+				tasks--
+				if len(tk.GetPage().CountsOf) == 0 {
+					scans++
+					continue
+				}
+				counts = tk
+			}
+			cancel()
+		}
+		var got []int64
+		if counts != nil {
+			got = slices.Sorted(slices.Values(counts.GetPage().CountsOf))
+		}
+		if scans != 2 || !slices.Equal(got, want) {
+			t.Errorf("%s: %d scans, counts of %v, want %v", when, scans, got, want)
+		}
+		return counts
+	}
+	before := counterValue(metrics.LateCounts.WithLabelValues("due"))
+	tk := tick("first check", 112, 113, 118)
+	if tk == nil {
+		t.FailNow()
+	}
+	pg := tk.GetPage()
+	if age := time.Since(pg.CountsFrom.AsTime()).Hours() / 24; pg.PageId != 1 || !tk.Hot || tk.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL || age < 30.4 || age > 30.6 {
+		t.Errorf("the scan for counts: %v", tk)
+	}
+	if n := counterValue(metrics.LateCounts.WithLabelValues("due")) - before; n != 3 {
+		t.Errorf("due: %v", n)
+	}
+	var id uuid.UUID
+	if err := db.QueryRow(ctx, `SELECT last_job_id FROM page_schedule WHERE page_id = 1`).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	j, err := p.Dispatch.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := json.Marshal(j); strings.Contains(strings.ToLower(string(b)), "count") {
+		t.Errorf("the job tells: %s", b)
+	}
+
+	tick("the next check")
+	exec(`UPDATE page_schedule SET late_counts_at = now() - interval '23 hours'`)
+	tick("23 hours later")
+	// A day later: the ones read since are done, the others tried again.
+	exec(`UPDATE page_schedule SET late_counts_at = now() - interval '23 hours 40 minutes'`)
+	exec(`UPDATE posts SET last_seen_at = now() WHERE post_id IN (112, 118)`)
+	h.LateCounts = false
+	tick("switched off")
+	h.LateCounts, h.Enabled = true, false
+	tick("no hot pages")
+	h.Enabled = true
+	tick("a day later", 113)
 }

@@ -346,6 +346,11 @@ scheduler:
     max: 300
     comments_fresh: 48h
     comments_interval: 3h
+    # Read a post's counts once more at 7 days and once more at 30 days
+    # (the checks stop at 3 days). At most once a day a hot page's check also
+    # goes down its timeline to the oldest post due: about one request per 10
+    # posts of the last month.
+    late_counts: false
 
 media:
   concurrency: 50

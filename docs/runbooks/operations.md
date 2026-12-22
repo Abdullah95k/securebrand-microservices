@@ -579,6 +579,26 @@ This is not the account-score tier called hot: that one only orders pages.
 | 10 | 340 | 580 |
 | 20 | 650 | 1,130 |
 
+### Counts at 7 and 30 days
+
+The checks stop reading a post's counts (reactions, comments, shares, views) when it is 3 days old. With `scheduler.hot_pages.late_counts` on, they are read once more when the post is 7 days old and once more at 30 days, and go out as `content.metrics.v1` like every reading. **Switch:** `scheduler.hot_pages.late_counts`, off by default; it needs `scheduler.hot_pages.enabled`.
+
+- **How:** Facebook gives shares, views and reactions in the page's timeline only, not where the comments are read. So once a day at most, a hot page's check also goes down the timeline to the oldest post due, with the same requests, exits and pacing as every check. Of what it passes it takes only the posts due: no other post, no comments, no files.
+- **When exactly:** in the first daily scan after the post reaches the age, so up to a day later. A post not found (deleted, or below where Facebook shows a login wall) is looked for again the next day, then given up: two tries for each age.
+- **A post read anyway** at that age (an on-demand job, a backfill) is not read again.
+- **Extra requests** (an estimate, not measured): one per 10 posts of the last month, once a day.
+
+| Posts a day | Extra a day |
+|---|---|
+| 2 | 7 |
+| 5 | 16 |
+| 10 | 32 |
+| 20 | 64 |
+
+- **It rides on the check's job,** so that check ends later, by about 20 seconds for 60 requests at `fb.page_rps` (3 a second), longer when requests are blocked. If it still runs when the next check is due, that one is skipped. A scan given up after every retry makes the job `partial`.
+- **Watch** `fbs_late_counts_total{outcome}`: `due` (put on a check), `read`, `missed` (the scan ended without them). `missed` staying near `due` with `fbs_timeline_truncated_total` rising means Facebook doesn't show logged-out visitors that far back: turn it off.
+- **Confidential,** like the hot pages: neither the job, its counters nor its coverage record tells, and no log names the page.
+
 ## Comment refresh of older posts
 
 The timeline scan re-reads posts younger than `scheduler.incremental_overlap` (24h). Older posts are registered in `post_refresh` after each job and ride on the page's next scheduled job as extra post tasks, at most `post_refresh.max_per_job` (50) per job.

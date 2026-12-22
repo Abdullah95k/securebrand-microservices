@@ -196,8 +196,14 @@ func (p *Planner) Tick(ctx context.Context) error {
 				posts, commit = nil, func(context.Context) error { return nil }
 			}
 		}
+		var counts dispatch.Counts
+		if d.hot && p.Cfg.Scheduler.HotPages.LateCounts && d.pageID != nil {
+			if counts, err = p.lateCounts(ctx, d.ref, *d.pageID); err != nil {
+				slog.Warn("planner: late counts", "err", err) // no page: which are hot is confidential
+			}
+		}
 		j, _, err := p.Dispatch.Create(ctx, dispatch.Request{Kind: dispatch.KindScheduled, Lane: taskv1.Lane_LANE_P1,
-			Mode: "incremental", PageRef: d.ref, Limits: lim, Posts: posts, Hot: d.hot}, 0)
+			Mode: "incremental", PageRef: d.ref, Limits: lim, Posts: posts, Hot: d.hot, Counts: counts}, 0)
 		if err != nil {
 			slog.Warn("planner: dispatch failed", "page", d.ref, "err", err)
 			continue // the refreshes stay due
@@ -215,9 +221,12 @@ func (p *Planner) Tick(ctx context.Context) error {
 				metrics.FirstRunHistory.Inc()
 			}
 		}
-		if _, err := p.DB.Exec(ctx, `UPDATE page_schedule SET last_job_id = $2 WHERE page_ref = $1`, d.ref, j.ID); err != nil {
+		if _, err := p.DB.Exec(ctx, `UPDATE page_schedule SET last_job_id = $2,
+				late_counts_at = CASE WHEN $3 THEN now() ELSE late_counts_at END
+			WHERE page_ref = $1`, d.ref, j.ID, len(counts.Posts) > 0); err != nil {
 			return err
 		}
+		metrics.LateCounts.WithLabelValues("due").Add(float64(len(counts.Posts)))
 	}
 	var lag float64
 	_ = p.DB.QueryRow(ctx, `SELECT coalesce(extract(epoch FROM now() - min(next_run_at)), 0) FROM page_schedule

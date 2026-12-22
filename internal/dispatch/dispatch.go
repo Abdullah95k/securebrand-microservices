@@ -50,8 +50,17 @@ type Request struct {
 	// with the job: the API shows jobs, and which pages are hot is
 	// confidential (D-088).
 	Hot bool
+	// Counts are older posts whose counts are read once more, in a scan of
+	// their own that rides on the job. Like Hot, not stored with it.
+	Counts Counts
 	// MaxRunningInLane caps jobs running in Lane fleet-wide (0 = no cap).
 	MaxRunningInLane int
+}
+
+// Counts names posts of the job's page and the oldest one's time.
+type Counts struct {
+	Posts []int64
+	From  time.Time
 }
 
 // PostRoot is a post task to start with a job.
@@ -227,6 +236,9 @@ func (d *Dispatcher) Create(ctx context.Context, r Request, maxRunning int) (*Jo
 		root.GetPage().ProfileSeenAt = d.profileSeen(ctx, pageID)
 	}
 	roots := []*taskv1.Task{root}
+	if len(r.Counts.Posts) > 0 && known {
+		roots = append(roots, task.NewCounts(root, r.Counts.Posts, r.Counts.From))
+	}
 	for _, p := range r.Posts {
 		pt := task.NewPost(root, p.Mode, p.Scope)
 		roots = append(roots, pt)
