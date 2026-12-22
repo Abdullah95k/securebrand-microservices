@@ -520,7 +520,9 @@ contract:
   discovered_keywords: false
   # lifecycle.erasure.v1: people's accepted requests from the client portal
   # (D-098), taken in as privacy.erasure_mode says (group fbs-erasure;
-  # fbs-erasure-record while recording). Independent of enabled.
+  # fbs-erasure-record while recording), and in apply answered on
+  # lifecycle.erasure_outcomes.v1 once each is over (the platform creates
+  # the topic). Independent of enabled.
   erasures: false
   # collection.coverage.v1, with enabled: one record for each page job that
   # ends (completed, partial, failed or cancelled), with what it missed and

@@ -1,7 +1,5 @@
-github.com/abdullah95k/securebrand-contracts v1.7.0 h1:zt9fQEYWg+DZCblXliGvyyvADpCtC9QFZw74eyq3P3U=
-github.com/abdullah95k/securebrand-contracts v1.7.0/go.mod h1:u+FKXRwTV6g6eohS61WtlVDEEawSW1mmtbM7rsK+/6Y=
-github.com/abdullah95k/securebrand-contracts v1.8.0 h1:PC67pU41zgRMnBsLJoMkWih1/q3l3p5WrAS7PQfTQcg=
-github.com/abdullah95k/securebrand-contracts v1.8.0/go.mod h1:u+FKXRwTV6g6eohS61WtlVDEEawSW1mmtbM7rsK+/6Y=
+github.com/abdullah95k/securebrand-contracts v1.15.0 h1:A0fPUrTrwRsYHXxRIEF5+9O1nQwMNUVTbWKdA0k1WR4=
+github.com/abdullah95k/securebrand-contracts v1.15.0/go.mod h1:u+FKXRwTV6g6eohS61WtlVDEEawSW1mmtbM7rsK+/6Y=
 github.com/alicebob/miniredis/v2 v2.40.0 h1:6IgTQbvm2JiMYZ8yur/acNJzVjtSOWCelxXbk/LUBXc=
 github.com/alicebob/miniredis/v2 v2.40.0/go.mod h1:TcL7YfarKPGDAthEtl5NBeHZfeUQj6OXMm/+iu5cLMM=
 github.com/andybalholm/brotli v1.2.7 h1:UgafRPGMam5ySHfRkhthMqOFA6IFoeF3D7mWIDLjG5A=

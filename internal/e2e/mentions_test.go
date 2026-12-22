@@ -267,8 +267,10 @@ func TestMentionsCheckAccountsAndAddPublicOnes(t *testing.T) {
 	if err := s.Planner.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// A new page gets two jobs, its fresh posts and its history: both may
+	// end between two looks.
 	waitFor(t, "the added page's first crawl", 3*time.Minute, func() bool {
-		return count(t, s, `SELECT count(*) FROM jobs WHERE page_ref = $1 AND status = 'completed'`, refs["page"]) == 1
+		return count(t, s, `SELECT count(*) FROM jobs WHERE page_ref = $1 AND status = 'completed'`, refs["page"]) >= 1
 	})
 	if n := count(t, s, `SELECT count(*) FROM posts WHERE page_id = $1`, pubPage.ID); n == 0 {
 		t.Fatal("the added page's posts were not stored")

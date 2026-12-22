@@ -55,8 +55,8 @@ var sharedCounters = map[string]string{
 }
 
 // missedCounters maps the counters of what a job missed to the contract's
-// reason classes (coverage.proto, Reason). "failed" and "stalled" are not
-// among those it lists; igs sends "stalled" too.
+// reason classes (coverage.proto, Reason). "failed" is not among those it
+// lists.
 var missedCounters = []struct{ counter, class, detail string }{
 	{"timelines_truncated", "wall", "timeline cut short by the login wall"},
 	{"posts_truncated", "wall", "posts whose comments were cut short by the login wall"},
