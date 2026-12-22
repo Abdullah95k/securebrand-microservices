@@ -464,6 +464,21 @@ func (w *World) AddComments(postID int64, n int) error {
 	return fmt.Errorf("fakefb: no post %d", postID)
 }
 
+// AddShares adds n shares to every post of page pageID, as if people kept
+// sharing them.
+func (w *World) AddShares(pageID, n int64) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	p, ok := w.pages[pageID]
+	if !ok {
+		return fmt.Errorf("fakefb: no page %d", pageID)
+	}
+	for _, post := range p.Posts {
+		post.Shares += n
+	}
+	return nil
+}
+
 // AddReplies adds n new replies (without replies of their own) to a
 // comment, as when people answer an old comment.
 func (w *World) AddReplies(commentID int64, n int) error {

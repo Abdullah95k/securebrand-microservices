@@ -79,8 +79,9 @@ config:
   contract: {enabled: false, candidates: true, keyword_variants: true, discovered_keywords: false, erasures: true, coverage: false}
   # Clients' pages checked every 45 minutes (D-088), as the platform names
   # them on registry.account_request.v1. Off until the platform turns it on.
+  # late_counts reads their posts' counts once more at 7 and at 30 days.
   scheduler:
-    hot_pages: {enabled: false}
+    hot_pages: {enabled: false, late_counts: false}
   # No daily caps in production (D-008; the owner, 7 November): 0 means no
   # limit. Mention checks are held to 20% of the exits' page loads instead
   # (mentions.page_load_share), so collection keeps the rest. It was 0.3

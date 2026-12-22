@@ -20,11 +20,68 @@ import (
 // key or missing headers, and returns the entity IDs per topic.
 func contractIDs(t *testing.T, s *Stack) map[string]map[string]bool {
 	t.Helper()
+	out := map[string]map[string]bool{}
+	for _, tp := range contract.Topics {
+		out[tp] = map[string]bool{}
+	}
+	for _, r := range contractRecords(t, s, contract.Topics...) {
+		tp := strings.TrimPrefix(r.Topic, s.Cfg.Kafka.TopicPrefix)
+		var m proto.Message
+		switch tp {
+		case contract.TopicAccount:
+			m = &contentv1.Account{}
+		case contract.TopicAccountSnapshot:
+			m = &contentv1.AccountSnapshot{}
+		case contract.TopicPost:
+			m = &contentv1.Post{}
+		case contract.TopicComment:
+			m = &contentv1.Comment{}
+		case contract.TopicMetrics:
+			m = &contentv1.Metrics{}
+		case contract.TopicCoverage:
+			t.Fatal("a job's coverage record with contract.coverage off")
+		}
+		if err := proto.Unmarshal(r.Value, m); err != nil {
+			t.Fatalf("%s: %v", tp, err)
+		}
+		if got := kafka.HeaderValue(r, contract.HeaderType); got != string(proto.MessageName(m)) {
+			t.Fatalf("%s: sb-type %q", tp, got)
+		}
+		if err := contract.Check(contract.Event{Msg: m}, true); err != nil {
+			t.Fatalf("%s: refused by the contract's checks: %v", tp, err)
+		}
+		var id, key string
+		switch v := m.(type) {
+		case *contentv1.Account:
+			id, key = v.Envelope.Id, v.Envelope.Id
+		case *contentv1.AccountSnapshot:
+			id, key = v.Envelope.Id, v.Envelope.Id
+		case *contentv1.Post:
+			id, key = v.Envelope.Id, v.Envelope.Id
+		case *contentv1.Comment:
+			id, key = v.Envelope.Id, v.PostId
+		case *contentv1.Metrics:
+			id, key = v.Envelope.Id, v.Envelope.Id
+			if v.TargetKind == "comment" {
+				key = v.ParentId
+			}
+		}
+		if string(r.Key) != key {
+			t.Fatalf("%s %s keyed %q, want %q", tp, id, r.Key, key)
+		}
+		out[tp][id] = true
+	}
+	return out
+}
+
+// contractRecords reads what is on these contract topics so far.
+func contractRecords(t *testing.T, s *Stack, topics ...string) (out []*kgo.Record) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	prefix := s.Cfg.Kafka.TopicPrefix
-	names := make([]string, len(contract.Topics))
-	for i, tp := range contract.Topics {
+	names := make([]string, len(topics))
+	for i, tp := range topics {
 		names[i] = prefix + tp
 	}
 	ends, err := kadm.NewClient(s.Producer.Client()).ListEndOffsets(ctx, names...)
@@ -48,65 +105,17 @@ func contractIDs(t *testing.T, s *Stack) map[string]map[string]bool {
 		t.Fatal(err)
 	}
 	defer cl.Close()
-	out := map[string]map[string]bool{}
-	for _, tp := range contract.Topics {
-		out[tp] = map[string]bool{}
-	}
 	for parts > 0 {
 		fs := cl.PollFetches(ctx)
 		if ctx.Err() != nil {
 			t.Fatalf("reading the contract topics: %d partitions not read to the end", parts)
 		}
 		fs.EachRecord(func(r *kgo.Record) {
-			tp := strings.TrimPrefix(r.Topic, prefix)
 			if end, ok := left[r.Topic][r.Partition]; ok && r.Offset+1 >= end {
 				delete(left[r.Topic], r.Partition)
 				parts--
 			}
-			var m proto.Message
-			switch tp {
-			case contract.TopicAccount:
-				m = &contentv1.Account{}
-			case contract.TopicAccountSnapshot:
-				m = &contentv1.AccountSnapshot{}
-			case contract.TopicPost:
-				m = &contentv1.Post{}
-			case contract.TopicComment:
-				m = &contentv1.Comment{}
-			case contract.TopicMetrics:
-				m = &contentv1.Metrics{}
-			case contract.TopicCoverage:
-				t.Fatal("a job's coverage record with contract.coverage off")
-			}
-			if err := proto.Unmarshal(r.Value, m); err != nil {
-				t.Fatalf("%s: %v", tp, err)
-			}
-			if got := kafka.HeaderValue(r, contract.HeaderType); got != string(proto.MessageName(m)) {
-				t.Fatalf("%s: sb-type %q", tp, got)
-			}
-			if err := contract.Check(contract.Event{Msg: m}, true); err != nil {
-				t.Fatalf("%s: refused by the contract's checks: %v", tp, err)
-			}
-			var id, key string
-			switch v := m.(type) {
-			case *contentv1.Account:
-				id, key = v.Envelope.Id, v.Envelope.Id
-			case *contentv1.AccountSnapshot:
-				id, key = v.Envelope.Id, v.Envelope.Id
-			case *contentv1.Post:
-				id, key = v.Envelope.Id, v.Envelope.Id
-			case *contentv1.Comment:
-				id, key = v.Envelope.Id, v.PostId
-			case *contentv1.Metrics:
-				id, key = v.Envelope.Id, v.Envelope.Id
-				if v.TargetKind == "comment" {
-					key = v.ParentId
-				}
-			}
-			if string(r.Key) != key {
-				t.Fatalf("%s %s keyed %q, want %q", tp, id, r.Key, key)
-			}
-			out[tp][id] = true
+			out = append(out, r)
 		})
 	}
 	return out

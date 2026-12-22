@@ -26,7 +26,8 @@ import (
 // fbs_fb_requests_total. A file that is missing, empty or refused records
 // "none" and is not tried again; a transport failure leaves the post
 // untried, for the next read. Once read, the stored captions ride on every
-// later read of the post, so its content stays as stored.
+// later read of the post, however old it is by then, so its content stays as
+// stored.
 const (
 	captionMaxAge    = 7 * 24 * time.Hour
 	captionMaxTracks = 3
@@ -42,7 +43,7 @@ func (d *Deps) captions(ctx context.Context, id *session.Identity, posts []parse
 	var n captionCount
 	var due []parse.PostBundle
 	for _, pb := range posts {
-		if len(pb.Captions) > 0 && time.Since(pb.Post.GetCreatedAt().AsTime()) <= captionMaxAge {
+		if len(pb.Captions) > 0 {
 			due = append(due, pb)
 		}
 	}
@@ -54,6 +55,9 @@ func (d *Deps) captions(ctx context.Context, id *session.Identity, posts []parse
 		p := pb.Post
 		if s, ok := stored[p.PostId]; ok && s.state != "" {
 			p.CaptionsState, p.Captions = s.state, s.tracks
+			continue
+		}
+		if time.Since(p.GetCreatedAt().AsTime()) > captionMaxAge {
 			continue
 		}
 		tracks, state := d.readCaptions(ctx, id, pb.Captions)
