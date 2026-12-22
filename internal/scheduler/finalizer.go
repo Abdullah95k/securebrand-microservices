@@ -12,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	coveragev1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/coverage/v1"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -19,6 +20,7 @@ import (
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
+	"github.com/abdullah95k/securebrand-microservices/internal/contract"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/emit"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
 	"github.com/abdullah95k/securebrand-microservices/internal/persist"
@@ -43,6 +45,9 @@ type Finalizer struct {
 	// Deletions, when enabled, marks known top-level comments deleted when a
 	// full read of their post during the job no longer returned them.
 	Deletions Deletions
+	// Coverage, when set, sends each finished job's collection.coverage.v1
+	// record (contract.coverage).
+	Coverage *contract.Publisher
 
 	pending []finalBatch
 	held    map[string]bool // jobs in pending
@@ -129,6 +134,9 @@ type Completeness struct {
 	MinRatio          float64 `json:"min_ratio"`
 	CommentsReported  int64   `json:"comments_reported"`
 	CommentsCollected int64   `json:"comments_collected"`
+	// PostsCapped are the posts among PostsComplete read only as far as the
+	// job's max_comments_per_post.
+	PostsCapped int64 `json:"-"`
 }
 
 func (f *Finalizer) finalize(ctx context.Context, id string) error {
@@ -205,6 +213,8 @@ func (f *Finalizer) finalize(ctx context.Context, id string) error {
 	if err := b.Wait(ctx); err != nil {
 		return err
 	}
+	sendCoverage(ctx, f.Coverage, f.Jobs, contract.Job{ID: id, Kind: kind, Status: final, PageRef: pageRef, PageID: ev.PageId,
+		Created: created, Ended: now, Counters: st.Counters, PostsCapped: comp.PostsCapped, Completeness: comp.contract()})
 	cb, _ := json.Marshal(st.Counters)
 	compb, _ := json.Marshal(comp)
 	// Guarded: a job something else made terminal meanwhile keeps that.
@@ -223,6 +233,32 @@ func (f *Finalizer) finalize(ctx context.Context, id string) error {
 	slog.Info("job finished", "job", id, "status", final, "posts", st.Counters["posts"], "comments", st.Counters["comments"],
 		"replies", st.Counters["replies"], "median_completeness", comp.MedianRatio)
 	return nil
+}
+
+// contract is the coverage record's completeness. The ratios say something
+// only when the job read a post's comments; a post whose read a cap stopped
+// counts as cut short.
+func (c Completeness) contract() *coveragev1.Completeness {
+	out := &coveragev1.Completeness{Posts: c.Posts, PostsComplete: c.PostsComplete - c.PostsCapped,
+		PostsTruncated: c.PostsTruncated + c.PostsCapped, CommentsReported: c.CommentsReported, CommentsCollected: c.CommentsCollected}
+	if c.Posts > 0 {
+		out.MedianRatio, out.MinRatio = &c.MedianRatio, &c.MinRatio
+	}
+	return out
+}
+
+// sendCoverage sends an ended job's coverage record (pub nil: off), with how
+// far its timeline scan looked. When that is unknown the record goes out
+// without it: nothing then counts as looked through.
+func sendCoverage(ctx context.Context, pub *contract.Publisher, tr *jobs.Tracker, j contract.Job) {
+	if pub == nil {
+		return
+	}
+	var err error
+	if j.From, j.To, err = tr.Window(ctx, j.ID); err != nil {
+		slog.Warn("coverage: how far the job looked is unknown", "job", j.ID, "err", err)
+	}
+	pub.PublishCoverage(ctx, j)
 }
 
 // Deletions configures deletion detection.
@@ -375,16 +411,20 @@ func (f *Finalizer) coverage(ctx context.Context, posts []jobs.PostState, lane s
 	var states []string
 	for _, p := range posts {
 		switch p.State {
-		case jobs.PostComplete, jobs.PostTruncated, jobs.PostFailed, jobs.PostPending:
+		case jobs.PostComplete, jobs.PostCapped, jobs.PostTruncated, jobs.PostFailed, jobs.PostPending:
 			ids = append(ids, p.PostID)
 			created = append(created, p.CreatedAt)
 			state := p.State
 			if state == jobs.PostPending || state == jobs.PostFailed {
 				state = "partial"
 			}
+			if state == jobs.PostCapped {
+				state = jobs.PostComplete
+				c.PostsCapped++
+			}
 			states = append(states, state)
 			switch p.State {
-			case jobs.PostComplete:
+			case jobs.PostComplete, jobs.PostCapped:
 				c.PostsComplete++
 			case jobs.PostTruncated:
 				c.PostsTruncated++

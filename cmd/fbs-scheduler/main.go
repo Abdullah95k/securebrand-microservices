@@ -83,6 +83,15 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 		Backlog: func(ctx context.Context) (map[int16]int64, error) {
 			return scheduler.TaskBacklog(ctx, admin, cfg.Kafka.TopicPrefix)
 		}}
+	// One coverage record for each page job that ends.
+	if cfg.Contract.PublishesCoverage() {
+		pub, err := app.ContractPublisher(cfg, db, version)
+		if err != nil {
+			return err
+		}
+		defer pub.Producer.Close()
+		fin.Coverage, reaper.Coverage = pub, pub
+	}
 	maint := &scheduler.Maintenance{DB: db, Cfg: cfg}
 	eraser := &gdpr.Eraser{DB: db, S3: s3, Producer: producer, HMACKey: []byte(cfg.Privacy.AuthorHMACKey),
 		Mode: cfg.Privacy.ErasureMode, SecondPass: cfg.Privacy.ErasureSecondPass}

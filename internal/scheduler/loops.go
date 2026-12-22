@@ -17,6 +17,7 @@ import (
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	taskv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fbs/task/v1"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
+	"github.com/abdullah95k/securebrand-microservices/internal/contract"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/task"
 	"github.com/abdullah95k/securebrand-microservices/internal/dispatch"
@@ -360,6 +361,9 @@ type Reaper struct {
 	Backlog func(context.Context) (map[int16]int64, error)
 	// PageSize bounds the jobs one tick looks at (default 500).
 	PageSize int
+	// Coverage, when set, sends each closed job's collection.coverage.v1
+	// record, as the finalizer does (contract.coverage).
+	Coverage *contract.Publisher
 
 	// The tick after a full page goes on from its last job (by creation),
 	// so more than a page of long-running jobs can't keep a stuck one from
@@ -384,7 +388,7 @@ func stalled(st jobs.Status, queued, overdue bool, after time.Duration, now time
 func (r *Reaper) Tick(ctx context.Context) error {
 	maxAge := max(r.MaxAge, r.After)
 	page := cmp.Or(r.PageSize, 500)
-	rows, err := r.DB.Query(ctx, `SELECT job_id, kind, page_ref, created_at, lane, created_at < now() - $2::interval FROM jobs
+	rows, err := r.DB.Query(ctx, `SELECT job_id, kind, page_ref, coalesce(page_id, 0), created_at, lane, created_at < now() - $2::interval FROM jobs
 		WHERE status IN ('running','cancelling') AND created_at < now() - $1::interval AND (created_at, job_id) > ($3, $4)
 		ORDER BY created_at, job_id LIMIT $5`, r.After.String(), maxAge.String(), r.afterCreated, r.afterID, page)
 	if err != nil {
@@ -394,13 +398,14 @@ func (r *Reaper) Tick(ctx context.Context) error {
 		id      uuid.UUID
 		kind    string
 		ref     string
+		page    int64
 		created time.Time
 		lane    int16
 		overdue bool
 	}
 	list, err := pgx.CollectRows(rows, func(c pgx.CollectableRow) (row, error) {
 		var x row
-		return x, c.Scan(&x.id, &x.kind, &x.ref, &x.created, &x.lane, &x.overdue)
+		return x, c.Scan(&x.id, &x.kind, &x.ref, &x.page, &x.created, &x.lane, &x.overdue)
 	})
 	if err != nil {
 		return err
@@ -443,10 +448,11 @@ func (r *Reaper) Tick(ctx context.Context) error {
 			WHERE job_id = $1 AND status IN ('running','cancelling') RETURNING old.status`, j.id, final, eb, cb).Scan(&prev); err != nil {
 			continue // finalized meanwhile, or the database failed: next tick
 		}
+		ended := time.Now().UTC()
 		b := r.Producer.NewBatch()
 		err = b.AddProto(ctx, topics.Job, j.id.String(), &fbv1.JobEvent{EventId: j.id.String() + ":" + final, JobId: j.id.String(),
 			Status: jobStatus(final), Kind: j.kind, PageRef: j.ref, CreatedAt: timestamppb.New(j.created),
-			FinishedAt: timestamppb.Now(), Counters: st.Counters, Errors: []string{reason}})
+			FinishedAt: timestamppb.New(ended), Counters: st.Counters, Errors: []string{reason}})
 		if err == nil {
 			err = b.Wait(ctx)
 		}
@@ -459,6 +465,8 @@ func (r *Reaper) Tick(ctx context.Context) error {
 			}
 			continue
 		}
+		sendCoverage(ctx, r.Coverage, r.Jobs, contract.Job{ID: j.id.String(), Kind: j.kind, Status: final, PageRef: j.ref,
+			PageID: j.page, Created: j.created, Ended: ended, Counters: st.Counters, Stalled: reason})
 		// Its tasks still waiting (on the retry topics, for exits that can
 		// load pages) stop when they come back, as a cancelled job's do,
 		// instead of cycling for hours for a job that is over. A later job

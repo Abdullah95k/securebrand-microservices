@@ -90,7 +90,7 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 		return retry(t, st.Cursor, "30s", "full pass: "+err.Error(), c)
 	}
 
-	finished, truncated, exhausted := false, false, false
+	finished, truncated, exhausted, capped := false, false, false, false
 	var olderRun int
 	var reported int64 // Facebook's comment count on the last page read
 	for !finished {
@@ -174,10 +174,10 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 		switch {
 		case !res.PageInfo.HasNext || res.PageInfo.EndCursor == "":
 			finished, exhausted = true, true
-		case max > 0 && st.ItemsSeen >= max:
-			finished = true
 		case !watermark.IsZero() && olderRun >= incrementalOlderStop:
 			finished = true
+		case max > 0 && st.ItemsSeen >= max:
+			finished, capped = true, true
 		default:
 			st.Cursor = res.PageInfo.EndCursor
 		}
@@ -197,6 +197,8 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 		if truncated {
 			state = jobs.PostTruncated
 			c["posts_truncated"]++
+		} else if capped && d.Cfg.Contract.PublishesCoverage() {
+			state = jobs.PostCapped
 		}
 		_ = d.Jobs.UpdatePostState(ctx, t.JobId, sc.PostId, state)
 		prev, known := d.Ckpt.GetPost(ctx, sc.PostId)

@@ -169,3 +169,82 @@ func TestFullPasses(t *testing.T) {
 		t.Fatalf("after clear: %v %v %v", done, posts, seen)
 	}
 }
+
+// How far a job's timeline scan looked: the coverage record's window. A
+// stretch it may not have read is never claimed.
+func TestWindow(t *testing.T) {
+	r := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	tr := New(r)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	ago := func(hours ...int) (out []time.Time) {
+		for _, h := range hours {
+			out = append(out, base.Add(-time.Duration(h)*time.Hour))
+		}
+		return out
+	}
+	type page struct {
+		posts, pinned []time.Time
+		end           bool
+	}
+	for name, c := range map[string]struct {
+		pages    []page
+		from, to int // hours ago; -1: no window
+	}{
+		"nothing read":               {nil, -1, -1},
+		"no post on the timeline":    {[]page{{end: true}}, -1, -1},
+		"one page, more follow":      {[]page{{posts: ago(1, 2, 3, 4)}}, 2, 1},
+		"read to the end":            {[]page{{posts: ago(1, 2, 3)}, {posts: ago(4, 5), end: true}}, 5, 1},
+		"an old post out of order":   {[]page{{posts: ago(1, 2, 900, 3)}}, 2, 1},
+		"two of them at the end":     {[]page{{posts: ago(1, 2, 900, 800)}}, 2, 1},
+		"a page of one post":         {[]page{{posts: ago(1, 2, 3, 4)}, {posts: ago(5)}}, 3, 1},
+		"an old pinned post":         {[]page{{posts: ago(5, 6, 7), pinned: ago(5000)}}, 5, 5},
+		"a new pinned post":          {[]page{{posts: ago(5, 6, 7), pinned: ago(1)}}, 5, 1},
+		"a page read again":          {[]page{{posts: ago(1, 2, 3)}, {posts: ago(4, 5, 6)}, {posts: ago(4, 5, 6)}}, 4, 1},
+		"the last page has no posts": {[]page{{posts: ago(1, 2, 3)}, {end: true}}, 3, 1},
+	} {
+		for _, p := range c.pages {
+			if err := tr.Looked(ctx, name, p.posts, p.pinned, p.end); err != nil {
+				t.Fatal(err)
+			}
+		}
+		from, to, err := tr.Window(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.from < 0 {
+			if !from.IsZero() || !to.IsZero() {
+				t.Errorf("%s: window %s to %s, want none", name, from, to)
+			}
+			continue
+		}
+		if want := ago(c.from, c.to); !from.Equal(want[0]) || !to.Equal(want[1]) {
+			t.Errorf("%s: window %s to %s, want %s to %s", name, from, to, want[0], want[1])
+		}
+	}
+	if err := tr.Expire(ctx, "read to the end", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if d := r.TTL(ctx, key("read to the end", "looked")).Val(); d > time.Minute {
+		t.Errorf("a finished job's window stays for %s", d)
+	}
+}
+
+// A post read as far as the job's comment cap keeps that when the timeline
+// reaches it later in the same job.
+func TestCappedPostIsNotReadAgain(t *testing.T) {
+	tr := New(redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()}))
+	ctx := context.Background()
+	if _, err := tr.SetPost(ctx, "j", 7, 100, 50, PostPending); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.UpdatePostState(ctx, "j", 7, PostCapped); err != nil {
+		t.Fatal(err)
+	}
+	if collected, err := tr.SetPost(ctx, "j", 7, 100, 50, PostPending); err != nil || !collected {
+		t.Fatalf("collected %v, %v", collected, err)
+	}
+	if ps, err := tr.Posts(ctx, "j"); err != nil || len(ps) != 1 || ps[0].State != PostCapped {
+		t.Fatalf("%+v, %v", ps, err)
+	}
+}

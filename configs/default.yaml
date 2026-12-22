@@ -517,3 +517,8 @@ contract:
   # (D-098), taken in as privacy.erasure_mode says (group fbs-erasure;
   # fbs-erasure-record while recording). Independent of enabled.
   erasures: false
+  # collection.coverage.v1, with enabled: one record for each page job that
+  # ends (completed, partial, failed or cancelled), with what it missed and
+  # why, and the oldest and newest post time it looked through. The platform
+  # creates the topic.
+  coverage: false

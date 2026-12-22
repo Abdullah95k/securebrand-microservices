@@ -192,7 +192,7 @@ timeline:
 	q, _ := d.GQL.Registry.Get("timeline")
 	src := emit.Source{JobID: t.JobId, Query: "timeline", DocID: q.DocID, ParserVersion: parse.TimelineVersion, Mode: mode}
 	var oldest time.Time
-	finished, truncated := false, ""
+	finished, capped, truncated := false, false, ""
 
 	for !finished {
 		if kafka.IsDraining(ctx) || st.Pages >= d.Cfg.Crawler.YieldPages || time.Since(started) > d.Cfg.Crawler.YieldAfter {
@@ -256,7 +256,8 @@ timeline:
 		c["captions_none"] += cn.none
 		b := d.Producer.NewBatch()
 		var children []*taskv1.Task
-		for _, pb := range tl.Posts {
+		read := len(tl.Posts) // fewer when the job's cap stops the scan
+		for i, pb := range tl.Posts {
 			p := pb.Post
 			created := p.CreatedAt.AsTime()
 			pinned := p.IsPinned != nil && *p.IsPinned
@@ -268,7 +269,7 @@ timeline:
 			}
 			st.ConsecutiveOld = 0
 			if t.Limits.GetMaxPosts() > 0 && st.PostsSeen >= t.Limits.MaxPosts {
-				finished = true
+				finished, capped, read = true, true, i
 				break
 			}
 			st.PostsSeen++
@@ -303,6 +304,9 @@ timeline:
 		if err := d.spawn(ctx, children...); err != nil {
 			return retry(t, st.Cursor, "30s", err.Error(), c)
 		}
+		if d.Cfg.Contract.PublishesCoverage() {
+			d.looked(ctx, t, tl.Posts[:read], !capped && (!tl.PageInfo.HasNext || tl.PageInfo.EndCursor == ""))
+		}
 		st.Pages++
 		if st.ConsecutiveOld >= stopOld || !tl.PageInfo.HasNext || tl.PageInfo.EndCursor == "" {
 			finished = true
@@ -322,6 +326,9 @@ timeline:
 			state = "truncated"
 			c["timelines_truncated"]++
 		}
+		if capped {
+			c["timelines_capped"]++
+		}
 		if err := d.savePageWatermark(ctx, sc.PageId, passNewest(st, mode, truncated != ""), oldest, state, truncated, mode == fbv1.CrawlMode_CRAWL_MODE_FULL); err != nil {
 			return retry(t, st.Cursor, "30s", "watermark: "+err.Error(), c)
 		}
@@ -337,6 +344,25 @@ timeline:
 	next.Mode = mode
 	metrics.TaskYields.WithLabelValues("page").Inc()
 	return Outcome{Result: Continue, Next: next, Counters: c}
+}
+
+// looked records the posts a page of the job's timeline scan gave, and
+// whether the timeline ended there, for the job's coverage record. The scan
+// doesn't depend on it.
+func (d *Deps) looked(ctx context.Context, t *taskv1.Task, posts []parse.PostBundle, end bool) {
+	var read, pinned []time.Time
+	for _, pb := range posts {
+		switch p := pb.Post; {
+		case p.CreatedAt == nil:
+		case p.GetIsPinned():
+			pinned = append(pinned, p.CreatedAt.AsTime())
+		default:
+			read = append(read, p.CreatedAt.AsTime())
+		}
+	}
+	if err := d.Jobs.Looked(ctx, t.JobId, read, pinned, end); err != nil {
+		slog.Warn("page: how far the job looked was not recorded", "job", t.JobId, "err", err)
+	}
 }
 
 // commentsTask decides whether a post's comments must be (re)collected.

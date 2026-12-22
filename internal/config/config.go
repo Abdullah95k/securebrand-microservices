@@ -109,7 +109,15 @@ type Contract struct {
 	// doesn't need Enabled: a request is honoured whether or not fbs
 	// publishes content.
 	Erasures bool `koanf:"erasures"`
+	// Coverage adds collection.coverage.v1, with Enabled: one record for
+	// each page job that ends, saying how it went, what it missed and why,
+	// and how far back it looked. Needed by the crawler (which notes how far
+	// a job looked) and the scheduler (which sends the record).
+	Coverage bool `koanf:"coverage"`
 }
+
+// PublishesCoverage reports whether jobs' coverage records are sent.
+func (c Contract) PublishesCoverage() bool { return c.Enabled && c.Coverage }
 
 type Mentions struct {
 	Enabled bool `koanf:"enabled"`

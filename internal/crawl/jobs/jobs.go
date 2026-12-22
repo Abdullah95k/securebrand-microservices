@@ -6,9 +6,11 @@ package jobs
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,8 +32,12 @@ const (
 	PostPending   = "pending"
 	PostComplete  = "complete"
 	PostTruncated = "truncated"
-	PostSkipped   = "skipped" // unchanged since the last scrape, or no comments
-	PostFailed    = "failed"
+	// PostCapped: read as far as the job's max_comments_per_post. It is
+	// stored as complete (the job got what it asked for); only the coverage
+	// record tells it apart (contract.coverage; off, it is PostComplete).
+	PostCapped  = "capped"
+	PostSkipped = "skipped" // unchanged since the last scrape, or no comments
+	PostFailed  = "failed"
 )
 
 func key(job, name string) string { return "{job:" + job + "}:" + name }
@@ -131,7 +137,7 @@ local v = ARGV[2] .. '|' .. ARGV[3]
 local kept = 0
 if cur then
   local st = string.match(cur, '[^|]*$')
-  if st == 'complete' or st == 'truncated' or st == 'failed' then
+  if st == 'complete' or st == 'truncated' or st == 'capped' or st == 'failed' then
     v = ARGV[2] .. '|' .. st
     kept = 1
   end
@@ -193,6 +199,71 @@ func (t *Tracker) Posts(ctx context.Context, job string) ([]PostState, error) {
 		out = append(out, PostState{PostID: id, CreatedAt: time.Unix(c, 0).UTC(), Reported: r, State: parts[2]})
 	}
 	return out, nil
+}
+
+// tailPosts is how many posts at the end of a timeline scan decide how far
+// back it looked: one or two of them may be out of order (an old post shared
+// or moved up), as crawler.consecutive_old_stop also takes them to be.
+const tailPosts = 3
+
+// looked is what a job's timeline scan has looked through so far.
+type looked struct {
+	Tail   []int64 `json:"tail,omitempty"` // creation times of the last posts read, pinned ones aside
+	Newest int64   `json:"newest,omitempty"`
+	End    bool    `json:"end,omitempty"` // the timeline has no more posts
+}
+
+// Looked records one page of the job's timeline scan: the creation times of
+// its posts in the timeline's order (pinned ones, which stand outside it,
+// apart), and whether the timeline ended there. A page read again after a
+// failure only repeats posts.
+func (t *Tracker) Looked(ctx context.Context, job string, posts, pinned []time.Time, end bool) error {
+	l, err := t.looked(ctx, job)
+	if err != nil {
+		return err
+	}
+	for _, p := range posts {
+		l.Tail = append(l.Tail, p.Unix())
+		l.Newest = max(l.Newest, p.Unix())
+	}
+	for _, p := range pinned {
+		l.Newest = max(l.Newest, p.Unix())
+	}
+	l.Tail = l.Tail[max(0, len(l.Tail)-tailPosts):]
+	l.End = end
+	b, err := json.Marshal(l)
+	if err != nil {
+		return err
+	}
+	return t.r.Set(ctx, key(job, "looked"), b, ttl).Err()
+}
+
+func (t *Tracker) looked(ctx context.Context, job string) (l looked, err error) {
+	b, err := t.r.Get(ctx, key(job, "looked")).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return l, nil
+	}
+	if err != nil {
+		return l, err
+	}
+	return l, json.Unmarshal(b, &l)
+}
+
+// Window is the stretch of the page's timeline the job looked through: from
+// the oldest post it surely reached to the newest it saw. Both are zero when
+// it read no post of the timeline. While more posts follow, the newest of the
+// last few read counts as the oldest reached, so that one old post out of
+// order doesn't claim the ones before it.
+func (t *Tracker) Window(ctx context.Context, job string) (from, to time.Time, err error) {
+	l, err := t.looked(ctx, job)
+	if err != nil || len(l.Tail) == 0 {
+		return from, to, err
+	}
+	oldest := slices.Max(l.Tail)
+	if l.End {
+		oldest = slices.Min(l.Tail)
+	}
+	return time.Unix(oldest, 0).UTC(), time.Unix(l.Newest, 0).UTC(), nil
 }
 
 // Full passes. A post task that reads a known post's comments from the
@@ -390,7 +461,7 @@ func (t *Tracker) Finalized(ctx context.Context, job string) error {
 // Expire shortens the retention of a finished job's keys.
 func (t *Tracker) Expire(ctx context.Context, job string, d time.Duration) error {
 	pipe := t.r.Pipeline()
-	for _, n := range []string{"spawned", "done", "pending", "counters", "last", "posts", "cancel", "passes", "passed"} {
+	for _, n := range []string{"spawned", "done", "pending", "counters", "last", "posts", "cancel", "passes", "passed", "looked"} {
 		pipe.PExpire(ctx, key(job, n), d)
 	}
 	_, err := pipe.Exec(ctx)
