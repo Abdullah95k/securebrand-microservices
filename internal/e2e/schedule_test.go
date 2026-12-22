@@ -9,10 +9,17 @@ import (
 	"testing"
 	"time"
 
+	contentv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/content/v1"
+	registryv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/registry/v1"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"google.golang.org/protobuf/proto"
+
 	"github.com/abdullah95k/securebrand-microservices/internal/api"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
+	"github.com/abdullah95k/securebrand-microservices/internal/crawl/checkpoint"
 	"github.com/abdullah95k/securebrand-microservices/internal/fakefb"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/ratelimit"
+	"github.com/abdullah95k/securebrand-microservices/internal/scheduler"
 )
 
 func (s *Stack) waitJob(t *testing.T, key, id string, d time.Duration) jobView {
@@ -328,4 +335,134 @@ func TestBackfillIsNotStartedTwice(t *testing.T) {
 	if n := count(t, s, `SELECT count(*) FROM jobs WHERE kind = 'backfill'`); n != 2 {
 		t.Fatalf("%d backfills started, want one per page", n)
 	}
+}
+
+// A hot page (D-088) is checked every 45 minutes, so what a check reads is
+// paced: a post under 48 hours old gives its new comments at every check,
+// an older one, and replies to a post's older comments, at most every three
+// hours. Nothing is lost in between: the check after that time reads what
+// the earlier ones left, though Facebook's count didn't move again.
+func TestHotPageReadsNewCommentsOnly(t *testing.T) {
+	s := Start(t, Options{Spec: fakefb.Spec{Seed: 11, Pages: 1, PostsPerPage: 12, PostSpacing: 6 * time.Hour,
+		MaxComments: 200, ReplyProbability: 0.2, MaxReplies: 3},
+		Config: func(c *config.Config) { c.Scheduler.HotPages.Enabled = true }})
+	ctx := context.Background()
+	key := s.Key(t, api.ScopePagesWrite, api.ScopeJobsWrite, api.ScopeDataRead)
+	page := s.Fake.World.Pages()[0]
+	type registered struct {
+		Backfill jobView `json:"backfill_job"`
+	}
+	reg := decodeBody[registered](t, s.Do(t, key, "POST", "/v1/pages", []byte(fmt.Sprintf(`{"page":%q}`, page.Vanity))), http.StatusCreated)
+	if bf := s.waitJob(t, key, reg.Backfill.ID, 3*time.Minute); bf.Status != "completed" {
+		t.Fatalf("backfill: %+v", bf)
+	}
+	value, err := proto.Marshal(&registryv1.AccountRequest{Platform: "fb", Action: registryv1.Action_ACTION_UPDATE, Tier: registryv1.Tier_TIER_HOT,
+		Account: &contentv1.AccountRef{Id: fmt.Sprintf("fb:account:%d", page.ID)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (&scheduler.AccountRequests{DB: s.DB, Cfg: s.Cfg.Scheduler.HotPages}).Handle(ctx, &kgo.Record{Value: value}); err != nil {
+		t.Fatal(err)
+	}
+	// The daily refreshes stay out of the way.
+	if _, err := s.DB.Exec(ctx, `UPDATE post_refresh SET next_refresh_at = now() + interval '1 day'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh: its oldest comment is well past the first page of a
+	// newest-first read. Older: two to three days old.
+	var fresh, older *fakefb.Post
+	for _, p := range page.Posts {
+		switch age := time.Since(p.CreatedAt); {
+		case p.Pinned:
+		case age < 47*time.Hour && len(p.Comments) > 40 && fresh == nil:
+			fresh = p
+		case age > 49*time.Hour && age < 70*time.Hour && len(p.Comments) > 0 && older == nil:
+			older = p
+		}
+	}
+	if fresh == nil || older == nil {
+		t.Fatal("no posts for the test")
+	}
+	oldest := fresh.Comments[0]
+	for _, c := range fresh.Comments {
+		if c.CreatedAt.Before(oldest.CreatedAt) {
+			oldest = c
+		}
+	}
+	freshHad, olderHad := s.comments(t, fresh.ID), s.comments(t, older.ID)
+	for _, err := range []error{s.Fake.World.AddComments(fresh.ID, 3), s.Fake.World.AddReplies(oldest.ID, 2), s.Fake.World.AddComments(older.ID, 4)} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func() jobView {
+		t.Helper()
+		if _, err := s.DB.Exec(ctx, `UPDATE page_schedule SET next_run_at = now() - interval '1 second' WHERE page_id = $1`, page.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Planner.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var id string
+		if err := s.DB.QueryRow(ctx, `SELECT last_job_id::text FROM page_schedule WHERE page_id = $1`, page.ID).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		j := s.waitJob(t, key, id, 3*time.Minute)
+		if j.Status != "completed" {
+			t.Fatalf("check: %+v", j)
+		}
+		return j
+	}
+	stored := func(when string, wantFresh, wantOlder int) {
+		t.Helper()
+		if f, o := s.comments(t, fresh.ID)-freshHad, s.comments(t, older.ID)-olderHad; f != wantFresh || o != wantOlder {
+			t.Errorf("%s: %d and %d new comments stored, want %d and %d", when, f, o, wantFresh, wantOlder)
+		}
+	}
+	// Both posts were read whole a moment ago.
+	if j := check(); j.Counters["recrawls_spawned"] != 0 {
+		t.Errorf("the first check read a post whole: %v", j.Counters)
+	}
+	stored("first check", 3, 0)
+
+	// Its daily refresh doesn't forget the replies still to read.
+	if _, err := s.DB.Exec(ctx, `UPDATE post_refresh SET next_refresh_at = now() - interval '1 second' WHERE post_id = $1`, fresh.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(t, s, `SELECT count(*) FROM post_refresh WHERE post_id = $1`, fresh.ID); n != 1 {
+		t.Fatalf("%d refreshes of the fresh post", n)
+	}
+	if j := check(); j.Counters["recrawls_spawned"] != 0 {
+		t.Errorf("the second check read a post whole: %v", j.Counters)
+	}
+	stored("second check", 3, 0)
+
+	// Three hours on.
+	ckpt := checkpoint.New(s.Redis)
+	for _, id := range []int64{fresh.ID, older.ID} {
+		pc, ok := ckpt.GetPost(ctx, id)
+		if !ok || pc.ReadAt == 0 || pc.FullAt == 0 {
+			t.Fatalf("post cache: %+v %v", pc, ok)
+		}
+		pc.ReadAt -= 3 * 3600
+		pc.FullAt -= 3 * 3600
+		if err := ckpt.SetPost(ctx, id, pc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if j := check(); j.Counters["recrawls_spawned"] != 1 {
+		t.Errorf("the check three hours on: %v, want one post read whole", j.Counters)
+	}
+	stored("three hours on", 5, 4)
+	// All read: the next check reads no comments.
+	if j := check(); j.Counters["comment_pages"] != 0 {
+		t.Errorf("a check with nothing new: %v", j.Counters)
+	}
+}
+
+// comments counts the post's stored comments and replies.
+func (s *Stack) comments(t *testing.T, postID int64) int {
+	t.Helper()
+	return count(t, s, `SELECT count(*) FROM comments WHERE post_id = $1`, postID)
 }

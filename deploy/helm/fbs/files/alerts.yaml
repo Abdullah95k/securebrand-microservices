@@ -375,6 +375,19 @@ groups:
             budget stretches it). Add crawler capacity or move pages to slower
             tiers.
           runbook_url: https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#schedule-and-tiers
+      - alert: FbsHotPagesNearCap
+        # max(): every instance but the leader reads 0.
+        expr: max(fbs_hot_pages) / max(fbs_hot_pages_max > 0) >= 0.9
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of the places for hot pages are taken"
+          description: >-
+            Clients' pages are checked every 45 minutes up to
+            scheduler.hot_pages.max. At the cap the next one keeps its usual
+            schedule (fbs_account_requests_total, outcome full) until there is
+            room. Raise the cap if the exits can carry more.
+          runbook_url: https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#hot-pages
       - alert: FbsCommentCompletenessLow
         expr: fbs:comment_completeness:p50_1h < 0.8
         for: 2h

@@ -89,6 +89,9 @@ const (
 	ErasureRecordGroup = "fbs-erasure-record"
 )
 
+// AccountRequestsGroup reads registry.account_request.v1.
+const AccountRequestsGroup = "fbs-account-requests"
+
 // ErasureConsumer reads lifecycle.erasure.v1 (the platform's, with
 // contract.topic_prefix) from the start: compacted and kept for good, it
 // holds every request ever accepted.

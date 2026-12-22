@@ -167,4 +167,7 @@ message Task {
   // the task's, so they count toward neither stalls nor attempt;
   // crawler.max_waits bounds them.
   uint32 waits = 20;
+  // The job is a check of a hot page (scheduler.hot_pages). Only the task
+  // carries it: the job row, which the API shows, doesn't say.
+  bool hot = 23;
 }

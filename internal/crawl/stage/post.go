@@ -199,27 +199,39 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 			c["posts_truncated"]++
 		}
 		_ = d.Jobs.UpdatePostState(ctx, t.JobId, sc.PostId, state)
-		prev, _ := d.Ckpt.GetPost(ctx, sc.PostId)
+		prev, known := d.Ckpt.GetPost(ctx, sc.PostId)
 		newest := prev.NewestComment
 		if st.NewestSeenUnix > newest {
 			newest = st.NewestSeenUnix
 		}
-		_ = d.Ckpt.SetPost(ctx, sc.PostId, checkpoint.PostCache{Reported: sc.ReportedCommentCount, NewestComment: newest, ThreadsComplete: !truncated})
+		pc := checkpoint.PostCache{Reported: sc.ReportedCommentCount, NewestComment: newest, ThreadsComplete: !truncated,
+			ReadAt: d.now().Unix(), FullAt: prev.FullAt}
+		if t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
+			pc.FullAt = pc.ReadAt
+		}
 		if sc.IncompleteMark != "" && exhausted && !truncated && t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
 			_ = d.Ckpt.ClearIncomplete(ctx, sc.PostId, sc.IncompleteMark)
 		}
 		// An incremental newest-first pass cannot see replies added to older
 		// comments. If the count grew more than the new comments the pass
 		// found (in every segment; the older ones read before stopping don't
-		// count), do a full pass.
+		// count), do a full pass. A hot page's checks come too often to
+		// read a busy post whole each time: within comments_interval of its
+		// last full pass, what wasn't found stays uncounted, so that a
+		// later check sees the growth again and does the pass.
 		out := done(c)
 		if t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL && !truncated {
 			grew := sc.ReportedCommentCount - sc.CommentsSeen
-			if grew > 0 && sc.NewSeen+st.NewSeen < grew {
+			found := sc.NewSeen + st.NewSeen
+			switch {
+			case grew > 0 && found < grew && !d.hotRest(t, prev.FullAt):
 				out.FollowUps = append(out.FollowUps, task.NewPost(t, fbv1.CrawlMode_CRAWL_MODE_RECRAWL, cloneScope(sc)))
 				c["recrawls_spawned"]++
+			case t.Hot && known:
+				pc.Reported = min(pc.Reported, prev.Reported+found)
 			}
 		}
+		_ = d.Ckpt.SetPost(ctx, sc.PostId, pc)
 		return out
 	}
 	next := task.Continuation(t, st.Cursor)

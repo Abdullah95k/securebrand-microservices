@@ -87,6 +87,7 @@ func cloneShallow(t *taskv1.Task) *taskv1.Task {
 	c := &taskv1.Task{
 		TaskId: t.TaskId, LineageId: t.LineageId, Seq: t.Seq, JobId: t.JobId, Lane: t.Lane, Kind: t.Kind,
 		Mode: t.Mode, Cursor: t.Cursor, Limits: t.Limits, Affinity: t.Affinity, Attempt: t.Attempt, Stalls: t.Stalls, Waits: t.Waits, Trace: t.Trace,
+		Hot: t.Hot,
 	}
 	switch s := t.Scope.(type) {
 	case *taskv1.Task_Page:
@@ -117,7 +118,7 @@ func NewPage(jobID string, lane taskv1.Lane, mode fbv1.CrawlMode, ref string, pa
 func NewPost(parent *taskv1.Task, mode fbv1.CrawlMode, s *taskv1.PostScope) *taskv1.Task {
 	return Finalize(&taskv1.Task{
 		JobId: parent.JobId, Lane: parent.Lane, Kind: taskv1.Kind_KIND_POST, Mode: mode, Limits: parent.Limits,
-		Scope: &taskv1.Task_Post{Post: s}, Trace: parent.Trace,
+		Scope: &taskv1.Task_Post{Post: s}, Trace: parent.Trace, Hot: parent.Hot,
 	})
 }
 

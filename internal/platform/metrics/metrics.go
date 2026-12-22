@@ -46,7 +46,7 @@ func ResetLeaderGauges() {
 		v.Reset()
 	}
 	for _, g := range []prometheus.Gauge{MentionChecksUsed, MentionInFlight, MentionEvents, AIMDCeiling, FleetRPS,
-		BudgetBackfillPaused, BudgetStretch, FleetBlockRate} {
+		BudgetBackfillPaused, BudgetStretch, FleetBlockRate, HotPages, HotPagesMax} {
 		g.Set(0)
 	}
 }
@@ -192,8 +192,12 @@ var (
 	// PageScoreTier and ScoreScheduleLag are the same by account-score tier
 	// (hot, warm, long_tail, dormant): the long tail waits longest when the
 	// crawl can't keep up.
-	PageScoreTier        = gaugeVec("scheduled_pages_by_score", "Scheduled pages per account-score tier.", "score_tier")
-	ScoreScheduleLag     = gaugeVec("schedule_lag_by_score_seconds", "Age of the oldest due page per account-score tier.", "score_tier")
+	PageScoreTier    = gaugeVec("scheduled_pages_by_score", "Scheduled pages per account-score tier.", "score_tier")
+	ScoreScheduleLag = gaugeVec("schedule_lag_by_score_seconds", "Age of the oldest due page per account-score tier.", "score_tier")
+	// The pages clients watch (scheduler.hot_pages): counts only, never which.
+	HotPages             = gauge("hot_pages", "Hot pages, disabled ones included.")
+	HotPagesMax          = gauge("hot_pages_max", "Most pages that may be hot (scheduler.hot_pages.max; 0 = no cap).")
+	AccountRequests      = counterVec("account_requests_total", "registry.account_request.v1 records by outcome (hot, normal, unchanged, unknown_page, full, other_action, other_platform, invalid).", "outcome")
 	PostRefreshes        = counterVec("post_refreshes_total", "Post comment refreshes dispatched, by kind (refresh, recrawl).", "kind")
 	BreakerState         = gaugeVec("breaker_state", "Circuit breaker state (0 closed, 1 half-open, 2 open).", "name")
 	QueryShortCircuit    = counterVec("fb_query_short_circuit_total", "Requests not sent because the query's breaker is open.", "query")

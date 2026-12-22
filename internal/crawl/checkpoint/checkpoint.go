@@ -150,6 +150,10 @@ type PostCache struct {
 	Reported        int64 `json:"reported"`
 	NewestComment   int64 `json:"newest_comment"`
 	ThreadsComplete bool  `json:"threads_complete"`
+	// ReadAt and FullAt are when its comments were last read, and last read
+	// whole (unix; 0 = not known).
+	ReadAt int64 `json:"read_at,omitempty"`
+	FullAt int64 `json:"full_at,omitempty"`
 }
 
 const cacheTTL = 45 * 24 * time.Hour
