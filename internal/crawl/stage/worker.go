@@ -94,11 +94,10 @@ func (w *Worker) Run(ctx context.Context, t *taskv1.Task) error {
 		}
 		return w.finish(ctx, t, map[string]int64{"cancelled": 1})
 	}
-	if isDone, err := d.Ckpt.IsDone(ctx, t.TaskId); err != nil {
+	if end, isDone, err := d.Ckpt.Done(ctx, t.TaskId); err != nil {
 		return err
 	} else if isDone {
-		_, err := d.Jobs.Done(ctx, t.JobId, t.TaskId, nil)
-		return ignoreUnspawned(err)
+		return w.report(ctx, t, end)
 	}
 	// The owner is this run: another copy of the same task (a redelivery
 	// while this run still goes, a record produced twice) waits for it
@@ -133,10 +132,13 @@ func (w *Worker) Run(ctx context.Context, t *taskv1.Task) error {
 		return w.finish(ctx, t, out.Counters)
 	case Continue:
 		metrics.Tasks.WithLabelValues(name, lane, "yield").Inc()
+		if err := d.Ckpt.Announce(ctx, t.TaskId, out.Next.TaskId); err != nil {
+			return err
+		}
 		if err := d.spawn(ctx, append([]*taskv1.Task{out.Next}, out.FollowUps...)...); err != nil {
 			return err
 		}
-		return w.finish(ctx, t, out.Counters)
+		return w.end(ctx, t, checkpoint.End{Counters: out.Counters})
 	case Retry:
 		next := out.Next
 		after, _, afterErr := d.Ckpt.Load(ctx, t.LineageId, t.Seq)
@@ -288,12 +290,43 @@ func (w *Worker) markIncomplete(ctx context.Context, t *taskv1.Task) {
 	}
 }
 
+// finish ends a task that has no next segment. An earlier run of it may have
+// announced one: a stopping crawler makes its tasks yield, and it can die
+// before the segment is sent. This run did the rest instead, so the job must
+// not wait for that segment, which may never come.
 func (w *Worker) finish(ctx context.Context, t *taskv1.Task, c map[string]int64) error {
-	if err := w.D.Ckpt.MarkDone(ctx, t.TaskId); err != nil {
+	next, err := w.D.Ckpt.Announced(ctx, t.TaskId)
+	if err != nil {
 		return err
 	}
-	_, err := w.D.Jobs.Done(ctx, t.JobId, t.TaskId, c)
-	return ignoreUnspawned(err)
+	return w.end(ctx, t, checkpoint.End{Counters: c, Unsent: next})
+}
+
+// end marks a task done, then reports it to its job.
+func (w *Worker) end(ctx context.Context, t *taskv1.Task, e checkpoint.End) error {
+	if err := w.D.Ckpt.MarkDone(ctx, t.TaskId, e); err != nil {
+		return err
+	}
+	return w.report(ctx, t, e)
+}
+
+// report tells the job of a task's end; again, for a copy redelivered after
+// a crash, changes nothing.
+func (w *Worker) report(ctx context.Context, t *taskv1.Task, e checkpoint.End) error {
+	if e.Unsent != "" {
+		if _, err := w.D.Jobs.Done(ctx, t.JobId, e.Unsent, nil); ignoreUnspawned(err) != nil {
+			return err
+		}
+	}
+	if _, err := w.D.Jobs.Done(ctx, t.JobId, t.TaskId, e.Counters); ignoreUnspawned(err) != nil {
+		return err
+	}
+	if len(e.Counters) > 0 || e.Unsent != "" {
+		if err := w.D.Ckpt.Reported(ctx, t.TaskId); err != nil {
+			slog.Debug("worker: done mark not slimmed", "task", t.TaskId, "err", err)
+		}
+	}
+	return nil
 }
 
 // toRetry parks t on the retry topic for delay.
