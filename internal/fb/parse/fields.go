@@ -114,6 +114,17 @@ func PostIDFromStoryID(id string) int64 {
 	return 0
 }
 
+// accountFromStoryID extracts the account a Story graph id names
+// ("S:_I<account>:<post_id>[:...]"), 0 if it names none.
+func accountFromStoryID(id string) int64 {
+	parts := strings.Split(decodeB64ID(id), ":")
+	if len(parts) < 3 {
+		return 0
+	}
+	v, _ := strconv.ParseInt(strings.TrimPrefix(parts[1], "_I"), 10, 64)
+	return v
+}
+
 // CommentIDFromGraphID extracts the comment id from "comment:<post>_<comment>".
 func CommentIDFromGraphID(id string) int64 {
 	d := decodeB64ID(id)

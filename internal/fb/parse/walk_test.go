@@ -1,6 +1,10 @@
 package parse
 
 import (
+	"encoding/base64"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/tidwall/gjson"
@@ -316,5 +320,84 @@ func TestCommentsWithoutPageInfoAreReported(t *testing.T) {
 		if got != want || !rep.OK() {
 			t.Errorf("%d comments, page_info found %v: reported %v, want %v (missing %v)", len(res.Comments), res.PageInfo.Found, got, want, rep.Missing)
 		}
+	}
+}
+
+// An id on Facebook names one object, so an account's number is never a
+// post's: a story that gives one where its post id belongs takes its post id
+// from the next place that has a real one, its feedback last, and is left out
+// (counted, not drift) when none does. The page's other posts are kept.
+func TestTimelineNeverFilesAnAccountAsAPost(t *testing.T) {
+	const page, author, post = "100064999000001", "100001999000002", "5550000000000101"
+	id := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	for _, c := range []struct {
+		name, story string
+		want        string // "" when the story is left out
+	}{
+		{"post_id is the page's", `"id":"S:1","post_id":"` + page + `"`, ""},
+		{"post_id is a number, the page's", `"id":"S:1","post_id":` + page, ""},
+		{"story id repeats the account", `"id":"` + id("S:_I"+page+":"+page+":"+page) + `"`, ""},
+		{"story id repeats another account", `"id":"` + id("S:_I"+author+":"+author) + `"`, ""},
+		{"the first post_id deeper is the page's", `"id":"S:1","context":{"post_id":"` + page + `"}`, ""},
+		{"post_id is the author's", `"id":"S:1","post_id":"` + author + `","actors":[{"__typename":"User","id":"` + author + `"}]`, ""},
+		{"post_id is the page's, the story id has the post's", `"id":"` + id("S:_I"+page+":"+post+":"+post) + `","post_id":"` + page + `"`, post},
+		{"both are the page's, the post's is deeper", `"id":"` + id("S:_I"+page+":"+page) + `","post_id":"` + page +
+			`","a":{"post_id":"` + page + `"},"b":{"post_id":"` + post + `"}`, post},
+		{"only the feedback names the post", `"id":"S:1","post_id":"` + page + `","feedback":{"__typename":"Feedback","id":"` + id("feedback:"+post) + `"}`, post},
+		{"the feedback is the account's too", `"id":"S:1","post_id":"` + page + `","feedback":{"__typename":"Feedback","id":"` + id("feedback:"+page) + `"}`, ""},
+		{"the feedback is a comment's", `"id":"S:1","post_id":"` + page + `","feedback":{"__typename":"Feedback","id":"` + id("feedback:"+post+"_7") + `"}`, ""},
+		{"a post's own id", `"id":"` + id("S:_I"+page+":"+post) + `","post_id":"` + post + `","actors":[{"__typename":"User","id":"` + page + `"}]`, post},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			other := `{"__typename":"Story","id":"S:2","post_id":"22","creation_time":1700000100}`
+			body := `{"data":{"node":{"__typename":"User","id":"` + page + `","timeline_list_feed_units":{"edges":[` +
+				wrapEdges(`{"__typename":"Story",`+c.story+`,"creation_time":1700000200},`+other) +
+				`],"page_info":{"has_next_page":false,"end_cursor":""}}}}}`
+			res, rep := Timeline([]gjson.Result{gjson.Parse(body)}, 100064999000001, "https://www.facebook.com")
+			if !rep.OK() {
+				t.Fatalf("reported as drift: %v", rep.Missing)
+			}
+			var got []string
+			for _, b := range res.Posts {
+				got = append(got, strconv.FormatInt(b.Post.PostId, 10))
+			}
+			want := []string{"22"}
+			if c.want != "" {
+				want = []string{c.want, "22"}
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("posts %v, want %v", got, want)
+			}
+			// Said of a post whose old ID was the page's number, not an author's.
+			refiled := c.want != "" && strings.Contains(c.name, "page's") || c.name == "only the feedback names the post"
+			for _, b := range res.Posts {
+				if b.Post.RefiledFromPage != (refiled && b.Post.PostId != 22) {
+					t.Errorf("post %d: refiled %v", b.Post.PostId, b.Post.RefiledFromPage)
+				}
+			}
+			if left := slices.Contains(rep.Optional, "story.post_id_is_account"); left != (c.want == "") {
+				t.Errorf("counted %v: %v", left, rep.Optional)
+			}
+		})
+	}
+
+	// A story without any id is still drift.
+	body := `{"data":{"node":{"__typename":"User","timeline_list_feed_units":{"edges":[` +
+		wrapEdges(`{"__typename":"Story","id":"S:1","creation_time":1700000200}`) + `]}}}}`
+	if _, rep := Timeline([]gjson.Result{gjson.Parse(body)}, 100064999000001, "https://www.facebook.com"); rep.OK() {
+		t.Error("a story without a post id is not reported")
+	}
+
+	// A share whose attached story names only its owner: a share still, by
+	// its link, that points at no post.
+	body = `{"data":{"node":{"__typename":"User","timeline_list_feed_units":{"edges":[` + wrapEdges(`{"__typename":"Story","id":"S:1",
+		"post_id":"11","creation_time":1700000200,"attached_story":{"__typename":"Story","id":"S:3","post_id":"`+author+`",
+		"url":"https://www.facebook.com/p/3","actors":[{"__typename":"User","id":"`+author+`"}]}}`) + `]}}}}`
+	res, _ := Timeline([]gjson.Result{gjson.Parse(body)}, 100064999000001, "https://www.facebook.com")
+	if len(res.Posts) != 1 {
+		t.Fatalf("posts %d", len(res.Posts))
+	}
+	if p := res.Posts[0].Post; p.SharedPostId != nil || p.SharedOwnerId != author || p.Type != fbv1.PostType_POST_TYPE_SHARE {
+		t.Errorf("shared post %v, owner %q, type %v", p.SharedPostId, p.SharedOwnerId, p.Type)
 	}
 }

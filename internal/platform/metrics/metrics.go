@@ -169,7 +169,8 @@ var (
 	// ContractEvents counts the unified contract's events (content.*) by
 	// kind and outcome: published, unchanged (content or counts as last
 	// sent), invalid (refused by the contract's conformance checks, not
-	// sent) or failed (the produce failed; the backfill sends it later).
+	// sent), failed (the produce failed; the backfill sends it later) or
+	// withdrawn (the old ID of a post once filed under its page's number).
 	ContractEvents = counterVec("contract_events_total", "Events for the unified contract's topics, by kind and outcome.", "kind", "outcome")
 	// CandidatesIn counts the candidates read from discovery.candidate.v1 by
 	// result: new (taken in), counted (one more sighting of an account in

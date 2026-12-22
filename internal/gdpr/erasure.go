@@ -39,7 +39,9 @@ const (
 // account's personal data goes (its profile with its history, its profile
 // pictures and banners, notes about it, its discovery candidates and links,
 // its schedule), and its posts, comments, replies, media and metrics stay,
-// with the text as written, under the account's replacement ID. Each
+// with the text as written, under the account's replacement ID. A post
+// filed under the account's own number is no post of its own and names the
+// account by its ID: it goes (dropAccountPosts). Each
 // request gets two passes, SecondPass apart, so content that was in flight
 // during the first is caught by the second; the request keeps the
 // account's id until then, and drops it once the second is done.
@@ -66,7 +68,8 @@ type Republisher interface {
 	// every earlier one, and returns how many events went out.
 	Republish(ctx context.Context, ch *Changed, at time.Time) (int, error)
 	// Tombstone withdraws the account (its numeric id, 0 if unknown) and
-	// forgets what was sent about it and the references it was known by
+	// the post filed under its number, if there ever was one, and forgets
+	// what was sent about them and the references the account was known by
 	// ("id:<n>", "v:<name>").
 	Tombstone(ctx context.Context, account int64, refs []string) error
 }
@@ -369,6 +372,9 @@ func (e *Eraser) process(ctx context.Context, r request) (map[string]int64, erro
 		if err := e.deletePersonal(ctx, tx, &a, stats); err != nil {
 			return err
 		}
+		if err := e.dropAccountPosts(ctx, tx, &a, stats); err != nil {
+			return err
+		}
 		return e.replaceIndexed(ctx, tx, &a, stats)
 	})
 	if err != nil {
@@ -540,10 +546,11 @@ func (e *Eraser) deletePersonal(ctx context.Context, tx pgx.Tx, a *account, stat
 		{"mention_accounts_deleted", `DELETE FROM checked_accounts WHERE ($1::bigint > 0 AND account_id = $1) OR account_ref = ANY($2)`, []any{a.id, a.refs}},
 		{"mention_pages_deleted", `DELETE FROM mention_pages WHERE account_ref = ANY($1)`, []any{a.refs}},
 		{"mention_events_deleted", `DELETE FROM mention_events WHERE ($1::bigint > 0 AND account_id = $1) OR account_ref = ANY($2)`, []any{a.id, a.refs}},
-		{"discovery_mentions_deleted", `DELETE FROM discovery_mentions WHERE ($1::bigint > 0 AND owner_id = $1) OR owner_ref = ANY($2) OR page_ref = ANY($2)`, []any{a.id, a.refs}},
+		{"discovery_mentions_deleted", `DELETE FROM discovery_mentions WHERE ($1::bigint > 0 AND owner_id = $1) OR owner_ref = ANY($2) OR page_ref = ANY($2)
+			OR ($1::bigint > 0 AND post_fb_id = $1::bigint::text)`, []any{a.id, a.refs}},
 		// Its registrations go with it.
 		{"schedule_deleted", `DELETE FROM page_schedule WHERE ($1::bigint > 0 AND page_id = $1) OR page_ref = ANY($2)`, []any{a.id, a.refs}},
-		{"post_refresh_deleted", `DELETE FROM post_refresh WHERE $1::bigint > 0 AND page_id = $1`, []any{a.id}},
+		{"post_refresh_deleted", `DELETE FROM post_refresh WHERE $1::bigint > 0 AND (page_id = $1 OR post_id = $1)`, []any{a.id}},
 		{"crawl_cursors_deleted", `DELETE FROM crawl_cursors WHERE $1::bigint > 0 AND scope_type = 'page_timeline' AND scope_id = $1`, []any{a.id}},
 	} {
 		tag, err := tx.Exec(ctx, q.sql, q.args...)
@@ -551,6 +558,49 @@ func (e *Eraser) deletePersonal(ctx context.Context, tx pgx.Tx, a *account, stat
 			return fmt.Errorf("%s: %w", q.name, err)
 		}
 		stats[q.name] += tag.RowsAffected()
+	}
+	return nil
+}
+
+// dropAccountPosts removes what was filed as a post under the account's own
+// number (a story whose post id was read as its account's, which the parser
+// now leaves out): kept, its ID and the link made from it would still name
+// the account. The post goes with its counts. The comments on it are other
+// people's words, so they stay, under the account's stand-in number as their
+// post, without the ids and the link that hold the old number; media stays
+// too, naming no post (a file can be announced again, and stand-in numbers
+// aren't sent). (Posts an index doesn't find: replaceScanned.)
+func (e *Eraser) dropAccountPosts(ctx context.Context, tx pgx.Tx, a *account, stats map[string]int64) error {
+	type step struct {
+		name, sql string
+		args      []any
+	}
+	var steps []step
+	if a.id > 0 {
+		steps = append(steps,
+			step{"account_posts_deleted", `DELETE FROM posts WHERE post_id = $1
+				AND (page_id = $1 OR post_created_at IN (SELECT post_created_at FROM post_index WHERE post_id = $1))`, []any{a.id}},
+			step{"account_post_index_deleted", `DELETE FROM post_index WHERE post_id = $1`, []any{a.id}},
+			step{"account_post_metrics_deleted", `DELETE FROM post_metrics WHERE post_id = $1`, []any{a.id}},
+			step{"account_post_media", `UPDATE media SET post_id = NULL,
+				owner_id = CASE WHEN owner_type = 'post' THEN NULL ELSE owner_id END WHERE post_id = $1`, []any{a.id}})
+	}
+	for _, f := range a.froms() {
+		steps = append(steps,
+			// Moved by the first pass and written again since: the moved one stays.
+			step{"account_post_comments_deleted", `DELETE FROM comments c USING comments m WHERE c.post_id = $1 AND m.post_id = $2
+				AND m.post_created_at = c.post_created_at AND m.comment_id = c.comment_id`, []any{f.num, a.syn}},
+			step{"account_post_comments", `UPDATE comments SET post_id = $2, url = NULL, graph_id = NULL, feedback_id = NULL, extra = NULL
+				WHERE post_id = $1`, []any{f.num, a.syn}},
+			step{"mention_events", `UPDATE mention_events SET post_id = $2 WHERE post_id = $1`, []any{f.num, a.syn}},
+			step{"mention_first_posts", `UPDATE checked_accounts SET first_post_id = $2 WHERE first_post_id = $1`, []any{f.num, a.syn}})
+	}
+	for _, s := range steps {
+		tag, err := tx.Exec(ctx, s.sql, s.args...)
+		if err != nil {
+			return fmt.Errorf("%s: %w", s.name, err)
+		}
+		stats[s.name] += tag.RowsAffected()
 	}
 	return nil
 }
@@ -607,11 +657,20 @@ func (e *Eraser) replaceIndexed(ctx context.Context, tx pgx.Tx, a *account, stat
 // scan finds it, without the erasure lock (writers already apply the
 // suppression entries): posts it wrote on other pages, co-authorships,
 // mentions by id in posts and comments (their names and links go too), and
-// comments that name its page by number. What changed is republished.
+// comments that name its page by number. A post filed under the account's
+// number that no index found goes, and so does a share's pointer to one.
+// What changed is republished.
 func (e *Eraser) replaceScanned(ctx context.Context, a *account, ch *Changed, stats map[string]int64) error {
 	const mention = `jsonb_build_array(jsonb_build_object('entity_id', $1::text))`
 	const ranges = `(SELECT jsonb_agg(CASE WHEN x.r->>'entity_id' = $1 THEN jsonb_set(x.r - 'url' - 'name', '{entity_id}', to_jsonb($2::text))
 		ELSE x.r END ORDER BY x.i) FROM jsonb_array_elements(text_ranges) WITH ORDINALITY AS x(r, i))`
+	if a.id > 0 {
+		tag, err := e.DB.Exec(ctx, `DELETE FROM posts WHERE post_id = $1`, a.id)
+		if err != nil {
+			return fmt.Errorf("posts under the account's number: %w", err)
+		}
+		stats["account_posts_deleted"] += tag.RowsAffected()
+	}
 	for _, f := range a.froms() {
 		before := len(ch.PostIDs)
 		if err := ch.posts(e.DB.Query(ctx, `UPDATE posts SET
@@ -622,9 +681,12 @@ func (e *Eraser) replaceScanned(ctx context.Context, a *account, ch *Changed, st
 				(SELECT jsonb_agg(CASE WHEN x.c->>'id' = $1 THEN jsonb_strip_nulls(jsonb_build_object('id', $2::text, 'type', x.c->'type'))
 					ELSE x.c END ORDER BY x.i) FROM jsonb_array_elements(coauthors) WITH ORDINALITY AS x(c, i))
 				ELSE coauthors END,
+			shared_post_url = CASE WHEN shared_post_id = $3 THEN NULL ELSE shared_post_url END,
+			shared_post_id = CASE WHEN shared_post_id = $3 THEN NULL ELSE shared_post_id END,
 			text_ranges = CASE WHEN text_ranges @> `+mention+` THEN `+ranges+` ELSE text_ranges END
 			WHERE author_id = $1 OR coauthors @> jsonb_build_array(jsonb_build_object('id', $1::text)) OR text_ranges @> `+mention+`
-			RETURNING post_created_at, post_id`, f.id, a.rep)); err != nil {
+				OR shared_post_id = $3
+			RETURNING post_created_at, post_id`, f.id, a.rep, f.num)); err != nil {
 			return fmt.Errorf("posts naming the account: %w", err)
 		}
 		stats["posts_naming"] += int64(len(ch.PostIDs) - before)
@@ -643,8 +705,9 @@ func (e *Eraser) replaceScanned(ctx context.Context, a *account, ch *Changed, st
 }
 
 // underReplacement adds everything already under the replacement: the
-// account's posts and their comments, its comments, and the posts and
-// comments that name it. Republishing all of it each pass sends what an
+// account's posts and their comments, the comments moved off a post filed
+// under its number, its own comments, and the posts and comments that name
+// it. Republishing all of it each pass sends what an
 // earlier, failed pass rewrote but didn't send (the publisher skips what
 // is unchanged).
 func (e *Eraser) underReplacement(ctx context.Context, a *account, keys [][]byte, ch *Changed) error {
@@ -660,7 +723,7 @@ func (e *Eraser) underReplacement(ctx context.Context, a *account, keys [][]byte
 		}
 	}
 	if err := ch.comments(e.DB.Query(ctx, `SELECT post_created_at, post_id, comment_id FROM comments
-		WHERE author_key = ANY($1) AND NOT redacted`, keys)); err != nil {
+		WHERE post_id = $2 OR author_key = ANY($1) AND NOT redacted`, keys, a.syn)); err != nil {
 		return err
 	}
 	const mention = `jsonb_build_array(jsonb_build_object('entity_id', $1::text))`

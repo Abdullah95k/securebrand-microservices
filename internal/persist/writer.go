@@ -119,6 +119,89 @@ func (w *Writer) erased(sup *gdpr.Suppression) gdpr.Erased {
 	return gdpr.Erased{S: sup, Key: w.HMACKey, Pages: true}
 }
 
+// notAccounts leaves out posts filed under their page's own number, and the
+// comments on them: an account read as a post, which the parser refuses
+// now (what an older crawler sent may still be in flight). Stored, they
+// would keep the account's number through its erasure.
+func notAccounts[T interface {
+	GetPostId() int64
+	GetPageId() int64
+}](entity string, xs []T) []T {
+	kept := make([]T, 0, len(xs))
+	for _, x := range xs {
+		if x.GetPostId() != x.GetPageId() {
+			kept = append(kept, x)
+		}
+	}
+	metrics.PersistRows.WithLabelValues(entity, "account_as_post").Add(float64(len(xs) - len(kept)))
+	return kept
+}
+
+// refile moves what was stored under the page's own number, before the
+// parser refused that, to the post's real ID (p, just stored): the row whose
+// creation time is p's, its comments, and, when no other post of the page
+// was filed that way, the counts, media and mentions, which name only the
+// number. The old row goes; what it held that p's lacks is kept.
+func refile(ctx context.Context, tx pgx.Tx, p *fbv1.Post) (contract.Refiled, error) {
+	created := p.CreatedAt.AsTime()
+	out := contract.Refiled{PageID: p.PageId, PostID: p.PostId, CreatedAt: created}
+	tag, err := tx.Exec(ctx, `WITH old AS (DELETE FROM posts WHERE post_created_at = $1 AND post_id = $2 AND page_id = $2
+			RETURNING first_seen_at, captions, captions_state)
+		UPDATE posts p SET first_seen_at = LEAST(p.first_seen_at, old.first_seen_at),
+			captions = COALESCE(p.captions, old.captions), captions_state = COALESCE(p.captions_state, old.captions_state)
+		FROM old WHERE p.post_created_at = $1 AND p.post_id = $3`, created, p.PageId, p.PostId)
+	if err != nil || tag.RowsAffected() == 0 {
+		return out, err
+	}
+	out.Moved = true
+	rows, err := tx.Query(ctx, `UPDATE comments c SET post_id = $3
+		WHERE post_created_at = $1 AND post_id = $2
+		AND NOT EXISTS (SELECT 1 FROM comments m WHERE m.post_created_at = $1 AND m.post_id = $3 AND m.comment_id = c.comment_id)
+		RETURNING comment_id`, created, p.PageId, p.PostId)
+	if err != nil {
+		return out, err
+	}
+	if out.Comments, err = pgx.CollectRows(rows, pgx.RowTo[int64]); err != nil {
+		return out, err
+	}
+	ids := make([]string, len(out.Comments))
+	for i, id := range out.Comments {
+		ids[i] = contract.CommentID(id)
+	}
+	// Already stored under the real ID: that one stays. The counts of those
+	// moved are the same but name another post: they are due again.
+	if _, err := tx.Exec(ctx, `DELETE FROM comments WHERE post_created_at = $1 AND post_id = $2`, created, p.PageId); err != nil {
+		return out, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE contract_state SET counts_hash = NULL WHERE id = ANY($1)`, ids); err != nil {
+		return out, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM post_index WHERE post_id = $2 AND post_created_at = $1`, created, p.PageId); err != nil {
+		return out, err
+	}
+	var others bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM posts WHERE page_id = $1 AND post_id = $1)`, p.PageId).Scan(&others); err != nil || others {
+		return out, err
+	}
+	for _, q := range []string{
+		`UPDATE post_metrics o SET post_id = $2 WHERE post_id = $1
+			AND NOT EXISTS (SELECT 1 FROM post_metrics m WHERE m.post_id = $2 AND m.captured_at = o.captured_at)`,
+		`UPDATE media SET post_id = $2, owner_id = CASE WHEN owner_type = 'post' AND owner_id = $1 THEN $2 ELSE owner_id END WHERE post_id = $1`,
+		`UPDATE mention_events SET post_id = $2 WHERE page_id = $1 AND post_id = $1`,
+		`UPDATE checked_accounts SET first_post_id = $2 WHERE first_page_id = $1 AND first_post_id = $1`,
+	} {
+		if _, err := tx.Exec(ctx, q, p.PageId, p.PostId); err != nil {
+			return out, err
+		}
+	}
+	for _, q := range []string{`DELETE FROM post_metrics WHERE post_id = $1`, `DELETE FROM post_refresh WHERE post_id = $1`} {
+		if _, err := tx.Exec(ctx, q, p.PageId); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
 // latest keeps the most recently observed message per key.
 // It also removes NUL characters, which Postgres can't store (stripNUL).
 func latest[T interface {
@@ -172,6 +255,7 @@ func copyTemp(ctx context.Context, tx pgx.Tx, tmp, like string, cols []string, r
 // Posts upserts posts, maintains post_index and appends post_metrics rows
 // when engagement changed.
 func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
+	posts = notAccounts("post", posts)
 	posts = latest(posts, func(p *fbv1.Post) string { return strconv.FormatInt(p.PostId, 10) })
 	if len(posts) == 0 {
 		return nil
@@ -200,8 +284,9 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 	var written int64
 	var found map[string]int
 	var stored []*fbv1.Post
+	var refiled []contract.Refiled
 	err := w.withPartitions(ctx, "posts", months, func() error {
-		written, found, stored = 0, nil, nil
+		written, found, stored, refiled = 0, nil, nil, nil
 		return pgx.BeginFunc(ctx, w.DB, func(tx pgx.Tx) error {
 			// Posts of a page erased before D-098 still in flight are
 			// dropped; erased accounts give way to their replacement IDs.
@@ -300,6 +385,17 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 					return err
 				}
 			}
+			for _, p := range stored {
+				// An erased page's (its number is a stand-in now): the
+				// erasure dealt with what was under the real one.
+				if p.RefiledFromPage && p.PageId > 0 {
+					r, err := refile(ctx, tx, p)
+					if err != nil {
+						return fmt.Errorf("refiling: %w", err)
+					}
+					refiled = append(refiled, r)
+				}
+			}
 			return nil
 		})
 	})
@@ -308,6 +404,7 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 	}
 	if w.Collect != nil {
 		w.Collect.Posts = append(w.Collect.Posts, stored...)
+		w.Collect.Refiled = append(w.Collect.Refiled, refiled...)
 	}
 	countMentions(found)
 	metrics.PersistRows.WithLabelValues("post", "written").Add(float64(written))
@@ -387,6 +484,7 @@ func postRelevance(ctx context.Context, tx pgx.Tx, evs []mentions.Event) error {
 // a newer one with other text counts as an edit, and one newer than the
 // comment's deletion makes it visible again.
 func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
+	cs = notAccounts("comment", cs)
 	cs = latest(cs, func(c *fbv1.Comment) string { return strconv.FormatInt(c.CommentId, 10) })
 	if len(cs) == 0 {
 		return nil

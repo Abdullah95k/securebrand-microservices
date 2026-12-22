@@ -8,15 +8,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/twmb/franz-go/pkg/kgo"
-
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 )
 
 // Erasures sends what an erasure changed to the unified contract
 // (gdpr.Republisher, D-098): the kept posts and comments again, under the
 // erased account's replacement ID and with a version above every earlier
-// one, and a tombstone for the account on the account topics.
+// one, and a tombstone for the account on the account topics (and for a
+// post filed under its number, on the post's).
 type Erasures struct {
 	Pub     *Publisher
 	HMACKey []byte
@@ -127,6 +126,14 @@ func dedupeComments(created []time.Time, posts, ids []int64) ([]time.Time, []int
 // no value under its key) and forgets what was sent about it: its rows in
 // contract_state, and those of the candidates it was proposed as (under
 // its id or a handle it is known by).
+//
+// It also withdraws fb:post:<the account's number> from the topics keyed by
+// post: the post, its counts, and the comments and their counts filed under
+// it (those fbs holds were just sent again under another post ID). An
+// account's number is never a post's, so this is safe for every account,
+// and it is sent for every one: a retried pass no longer finds the row the
+// first try deleted, and consumers may hold one fbs's database doesn't (the
+// pilot's).
 func (r *Erasures) Tombstone(ctx context.Context, account int64, refs []string) error {
 	var ids, prefixes []string
 	if account > 0 {
@@ -147,12 +154,10 @@ func (r *Erasures) Tombstone(ctx context.Context, account int64, refs []string) 
 		}
 	}
 	if len(ids) > 0 {
-		var recs []*kgo.Record
-		for _, id := range ids {
-			for _, t := range []string{TopicAccount, TopicAccountSnapshot} {
-				recs = append(recs, &kgo.Record{Topic: r.Pub.Producer.Topic(t), Key: []byte(id)})
-			}
-		}
+		recs := r.Pub.tombstones(ids[0], TopicAccount, TopicAccountSnapshot)
+		post := PostID(account)
+		recs = append(recs, r.Pub.tombstones(post, TopicPost, TopicMetrics, TopicComment)...)
+		ids = append(ids, post)
 		if err := r.Pub.Producer.ProduceSync(ctx, recs...); err != nil {
 			return err
 		}

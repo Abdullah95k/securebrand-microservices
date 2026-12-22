@@ -354,10 +354,21 @@ pass:
   other pages, co-authorships, and mentions by id (their names and links
   go). Posts and mentions elsewhere are found by a scan, run outside the
   erasure lock so writers never wait on it;
+- deletes a post filed under the account's own number (an account read as a
+  post: 2 of 122,432 posts in November 2026), with its counts and index row:
+  its ID and link would still name the account. Comments on it stay, moved to
+  the stand-in number as their post, without the link and the graph and
+  feedback ids that hold the old number; its media stays, naming no post
+  (`account_post*` in the request's `stats`);
 - with `contract.enabled`, sends every changed post and comment again on
   `content.*` with a higher version, and a tombstone for the account on
-  `content.account.v1` and `content.account_snapshot.v1`. A send that fails
-  retries the pass; the contract backfill also sends what differs.
+  `content.account.v1` and `content.account_snapshot.v1`. It also sends one
+  for `fb:post:<the account's number>` on `content.post.v1`,
+  `content.metrics.v1` and `content.comment.v1`, for every erased account:
+  a number is never both an account's and a post's, and a consumer may hold
+  a row fbs no longer does. Comments moved off such a post go out again,
+  with their counts, under `fb:post:erased:<...>`, which is no post. A send
+  that fails retries the pass; the contract backfill also sends what differs.
 
 After the second pass the request is `done`, keeps only the replacement and
 the keyed hash (the id, links and handles it named are dropped), and an
@@ -366,6 +377,28 @@ counts and the request ID, never whom it erases. Pages and comments
 erased before D-098 stay as they were (deleted, or redacted).
 
 Not rewritten: Kafka topics, which age out by retention (7 days).
+
+**Accounts read as posts.** The timeline parser never takes an account's
+number (the page's, an author's, or the one in the story id) as a post id. It
+looks further, in the story id, deeper in the story, then the story's
+feedback id, and files the post under what it finds; if there is nothing
+else, the story is left out. Both are counted in
+`fbs_parse_missing_field_total{query="timeline"}`, `field` being
+`story.post_id_from_feedback` or `story.post_id_is_account` (no ids). The
+persister refuses such posts and their comments from older crawlers
+(`fbs_persist_rows_total{op="account_as_post"}`), and the contract backfill
+skips those already stored. They stay in the database until their page is
+read again and the post is found under its real id, or the account is erased.
+
+A post read again that way carries `refiled_from_page`. The persister moves
+what was stored under the page's number to the real id: the row, its
+comments, and, once no other post is left under that number, its counts,
+media and mentions. With `contract.enabled` the comments go out again under
+the real id, then a tombstone for `fb:post:<the page's number>` on
+`content.post.v1` and `content.metrics.v1`, and on `content.comment.v1` when
+fbs held the row and so sent its comments again
+(`fbs_contract_events_total{outcome="withdrawn"}`). It is sent on every read of
+such a post, which makes up for one that failed.
 
 **Raw files (D-098 item e, the owner, 21 Dec).** Raw responses
 (`fb.capture_raw`, under `fbs/keep/` and `fbs/30d/` in the raw bucket) are

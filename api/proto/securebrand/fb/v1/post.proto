@@ -91,6 +91,11 @@ message Post {
   // The post's other actors: co-authors and the accounts it was posted
   // with, in Facebook's order. Cleared like a person mention.
   repeated Actor coauthors = 34;
+  // True when Facebook's response gave the page's own number where the
+  // post's id belongs, and the id here was found elsewhere in it. Before 22
+  // December 2026 fbs filed such a post under the page's number: what is
+  // stored and was sent under that ID is this post's.
+  bool refiled_from_page = 35;
 }
 
 // CaptionTrack is one language of a video's captions, as plain text.

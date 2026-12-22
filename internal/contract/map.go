@@ -44,6 +44,20 @@ func (m Meta) pageAccount(pageID int64) string {
 	return AccountID(strconv.FormatInt(pageID, 10))
 }
 
+// commentPost is the post ID of a comment's post. A comment on what was
+// filed as a post under an erased account's own number is kept under the
+// account's stand-in number (gdpr.Eraser): fb:post:erased:<...>, which is no
+// post, and names the replacement rather than the account.
+func (m Meta) commentPost(postID int64) string {
+	if postID >= 0 {
+		return PostID(postID)
+	}
+	if rep := m.Erased.Synthetic(postID); rep != "" {
+		return "fb:post:" + strings.TrimPrefix(rep, AccountID(""))
+	}
+	return "" // unknown: the event fails the contract's checks and isn't sent
+}
+
 // pageNative is a page's native id; none for an erased account's.
 func pageNative(pageID int64) string {
 	if pageID < 0 {
@@ -428,7 +442,7 @@ var attachmentTypes = map[string]contentv1.MediaType{
 // persister redacted (its author was erased) has neither text nor author.
 func Comment(c *fbv1.Comment, m Meta) []Event {
 	id, native := CommentID(c.CommentId), strconv.FormatInt(c.CommentId, 10)
-	post := PostID(c.PostId)
+	post := m.commentPost(c.PostId)
 	cc := &contentv1.Comment{PostId: post, AccountId: m.pageAccount(c.PageId), Depth: c.Depth}
 	if c.Depth > 0 {
 		parent, root := c.ParentCommentId, c.RootCommentId
@@ -486,6 +500,11 @@ func Comment(c *fbv1.Comment, m Meta) []Event {
 	if counts != nil {
 		mt := &contentv1.Metrics{TargetKind: "comment", ParentId: post, Counts: counts}
 		ch := hashOf(counts)
+		if c.PostId < 0 {
+			// Moved off its post: its counts go out again, once, though they
+			// are the same, so that none keeps the old post's ID.
+			ch = hashOf(mt)
+		}
 		mt.Envelope = envelope(m, "metrics", id, native, c.Obs, ch, false)
 		out = append(out, Event{Topic: TopicMetrics, Key: post, ID: id, Counts: true, Hash: ch, Msg: mt})
 	}
