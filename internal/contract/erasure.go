@@ -8,8 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/twmb/franz-go/pkg/kgo"
-
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 )
 
@@ -156,16 +154,9 @@ func (r *Erasures) Tombstone(ctx context.Context, account int64, refs []string) 
 		}
 	}
 	if len(ids) > 0 {
-		var recs []*kgo.Record
-		for _, id := range ids {
-			for _, t := range []string{TopicAccount, TopicAccountSnapshot} {
-				recs = append(recs, &kgo.Record{Topic: r.Pub.Producer.Topic(t), Key: []byte(id)})
-			}
-		}
+		recs := r.Pub.tombstones(ids[0], TopicAccount, TopicAccountSnapshot)
 		post := PostID(account)
-		for _, t := range []string{TopicPost, TopicMetrics, TopicComment} {
-			recs = append(recs, &kgo.Record{Topic: r.Pub.Producer.Topic(t), Key: []byte(post)})
-		}
+		recs = append(recs, r.Pub.tombstones(post, TopicPost, TopicMetrics, TopicComment)...)
 		ids = append(ids, post)
 		if err := r.Pub.Producer.ProduceSync(ctx, recs...); err != nil {
 			return err

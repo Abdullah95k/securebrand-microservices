@@ -387,8 +387,18 @@ else, the story is left out. Both are counted in
 `story.post_id_from_feedback` or `story.post_id_is_account` (no ids). The
 persister refuses such posts and their comments from older crawlers
 (`fbs_persist_rows_total{op="account_as_post"}`), and the contract backfill
-skips those already stored; they stay in the database until the account is
-erased.
+skips those already stored. They stay in the database until their page is
+read again and the post is found under its real id, or the account is erased.
+
+A post read again that way carries `refiled_from_page`. The persister moves
+what was stored under the page's number to the real id: the row, its
+comments, and, once no other post is left under that number, its counts,
+media and mentions. With `contract.enabled` the comments go out again under
+the real id, then a tombstone for `fb:post:<the page's number>` on
+`content.post.v1` and `content.metrics.v1`, and on `content.comment.v1` when
+fbs held the row and so sent its comments again
+(`fbs_contract_events_total{outcome="withdrawn"}`). It is sent on every read of
+such a post, which makes up for one that failed.
 
 **Raw files (D-098 item e, the owner, 21 Dec).** Raw responses
 (`fb.capture_raw`, under `fbs/keep/` and `fbs/30d/` in the raw bucket) are

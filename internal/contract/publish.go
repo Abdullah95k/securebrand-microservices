@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"time"
 
 	contracts "github.com/abdullah95k/securebrand-contracts"
@@ -55,6 +56,21 @@ type Batch struct {
 	Pages    []*fbv1.Page
 	Posts    []*fbv1.Post
 	Comments []*fbv1.Comment
+	// Refiled are the posts among Posts that were once filed under their
+	// page's own number.
+	Refiled []Refiled
+}
+
+// Refiled is a post filed under its page's own number before the parser
+// refused that, and read again under its real ID.
+type Refiled struct {
+	PageID, PostID int64
+	CreatedAt      time.Time
+	// Moved: the row stored under the page's number was found, and it and
+	// everything under it was moved to PostID; Comments are the comments
+	// moved, to send again.
+	Moved    bool
+	Comments []int64
 }
 
 // Events maps a batch: accounts first, then posts, then comments, so a
@@ -176,12 +192,69 @@ func (r *Result) add(o Result) {
 // the old hashes, so `fbctl contract backfill` sends what was missed.
 func (p *Publisher) Publish(ctx context.Context, b Batch) Result {
 	res := p.PublishEvents(ctx, events(b, p.withErased(ctx, b, p.Meta)))
+	for _, r := range b.Refiled {
+		res.add(p.withdrawRefiled(ctx, r))
+	}
 	if p.Candidates {
 		// Sent apart: a candidate that can't be delivered never holds back
 		// the content events.
 		res.add(p.PublishEvents(ctx, Candidates(b, p.Meta)))
 	}
 	return res
+}
+
+// withdrawRefiled sends the comments that moved with a refiled post again,
+// under its real ID, and then a tombstone for the old one,
+// fb:post:<the page's number>. The comments' topic gets one only when they
+// moved: a consumer may hold some that fbs doesn't, which nothing would send
+// again. An account's number is never a post's, so a repeat (every read of
+// such a post) is harmless, and makes up for one that failed.
+func (p *Publisher) withdrawRefiled(ctx context.Context, r Refiled) Result {
+	var res Result
+	fail := func(what string, err error) Result {
+		slog.Warn("contract: "+what+" failed; sent when the post is read again", "err", err)
+		res.Failed++
+		metrics.ContractEvents.WithLabelValues("post", "failed").Inc()
+		return res
+	}
+	if len(r.Comments) > 0 {
+		s, err := readSchema(ctx, p.DB)
+		if err != nil {
+			return fail("reading a refiled post's comments", err)
+		}
+		for ids := range slices.Chunk(r.Comments, 500) {
+			cs, err := commentsByKey(ctx, p.DB, s, slices.Repeat([]time.Time{r.CreatedAt}, len(ids)), slices.Repeat([]int64{r.PostID}, len(ids)), ids)
+			if err != nil {
+				return fail("reading a refiled post's comments", err)
+			}
+			b := Batch{Comments: cs}
+			res.add(p.PublishEvents(ctx, events(b, p.withErased(ctx, b, p.Meta))))
+		}
+		if res.Failed > 0 {
+			return res // the old ones stay until these are delivered
+		}
+	}
+	old, topics := PostID(r.PageID), []string{TopicPost, TopicMetrics}
+	if r.Moved {
+		topics = append(topics, TopicComment)
+	}
+	if err := p.Producer.ProduceSync(ctx, p.tombstones(old, topics...)...); err != nil {
+		return fail("withdrawing a refiled post's old ID", err)
+	}
+	if _, err := p.DB.Exec(ctx, `DELETE FROM contract_state WHERE id = $1`, old); err != nil {
+		slog.Warn("contract: recording contract_state failed", "err", err)
+	}
+	metrics.ContractEvents.WithLabelValues("post", "withdrawn").Inc()
+	return res
+}
+
+// tombstones withdraw id from topics: records with its key and no value.
+func (p *Publisher) tombstones(id string, topics ...string) []*kgo.Record {
+	recs := make([]*kgo.Record, len(topics))
+	for i, t := range topics {
+		recs[i] = &kgo.Record{Topic: p.Producer.Topic(t), Key: []byte(id)}
+	}
+	return recs
 }
 
 // PublishEvents sends events that changed since contract_state's record of

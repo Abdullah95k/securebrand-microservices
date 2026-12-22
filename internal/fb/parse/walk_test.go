@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/tidwall/gjson"
@@ -366,6 +367,13 @@ func TestTimelineNeverFilesAnAccountAsAPost(t *testing.T) {
 			}
 			if !slices.Equal(got, want) {
 				t.Errorf("posts %v, want %v", got, want)
+			}
+			// Said of a post whose old ID was the page's number, not an author's.
+			refiled := c.want != "" && strings.Contains(c.name, "page's") || c.name == "only the feedback names the post"
+			for _, b := range res.Posts {
+				if b.Post.RefiledFromPage != (refiled && b.Post.PostId != 22) {
+					t.Errorf("post %d: refiled %v", b.Post.PostId, b.Post.RefiledFromPage)
+				}
 			}
 			if left := slices.Contains(rep.Optional, "story.post_id_is_account"); left != (c.want == "") {
 				t.Errorf("counted %v: %v", left, rep.Optional)

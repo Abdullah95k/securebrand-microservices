@@ -912,3 +912,73 @@ func TestAccountsFiledAsPostsAreNotWritten(t *testing.T) {
 		t.Errorf("sent on: posts %v comments %v", live.Posts, live.Comments)
 	}
 }
+
+// Two posts of a page were filed under its number: each comment follows the
+// post of its time, and what names only the number (counts, media) waits
+// until one post is left under it. A post never stored here, or of an erased
+// page, moves nothing.
+func TestRefilingTellsPostsOfOnePageApart(t *testing.T) {
+	db := testenv.Postgres(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := store.EnsurePartitions(ctx, db, now, store.PartitionWindow{MonthsBack: 2, MonthsAhead: 1, DaysBack: 1, DaysAhead: 1}); err != nil {
+		t.Fatal(err)
+	}
+	const page = int64(100064000000777)
+	at := []time.Time{now.Add(-3 * time.Hour), now.Add(-2 * time.Hour), now.Add(-time.Hour)}
+	if _, err := db.Exec(ctx, `INSERT INTO posts (post_created_at, post_id, page_id, post_type, content_hash, first_seen_at, last_seen_at, captions, captions_state)
+		SELECT c, $2, $2, 'status', '\x01', now(), now(), '[{"text":"kept"}]', 'fetched' FROM unnest($1::timestamptz[]) c`, at[:2], page); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`INSERT INTO post_index (post_id, page_id, post_created_at) VALUES ($1, $1, $2)`,
+		`INSERT INTO comments (post_created_at, post_id, comment_id, page_id, depth, text, content_hash, first_seen_at, last_seen_at)
+			VALUES ($2, $1, 70, $1, 0, 'on the first', '\x01', now(), now()), ($2::timestamptz + interval '1 hour', $1, 71, $1, 0, 'on the second', '\x01', now(), now())`,
+		`INSERT INTO media (media_id, fb_media_id, variant, kind, owner_type, owner_id, post_id, page_id, status, discovered_at)
+			VALUES (gen_random_uuid(), 'f', 'orig', 'photo', 'post', $1, $1, $1, 'discovered', $2)`,
+	} {
+		if _, err := db.Exec(ctx, q, page, at[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(id int64, created time.Time) contract.Refiled {
+		t.Helper()
+		var live contract.Batch
+		w := &Writer{DB: db, Collect: &live}
+		if err := w.Posts(ctx, []*fbv1.Post{{Obs: obs(now, "again"), PostId: id, PageId: page, CreatedAt: timestamppb.New(created), RefiledFromPage: true}}); err != nil {
+			t.Fatal(err)
+		}
+		if len(live.Refiled) != 1 {
+			t.Fatalf("post %d: refiled %+v", id, live.Refiled)
+		}
+		return live.Refiled[0]
+	}
+	where := func(q string, args ...any) (post int64) {
+		t.Helper()
+		if err := db.QueryRow(ctx, q, args...).Scan(&post); err != nil {
+			t.Fatal(err)
+		}
+		return post
+	}
+	if r := read(5551, at[2]); r.Moved || len(r.Comments) != 0 {
+		t.Errorf("a post never stored moved %+v", r)
+	}
+	if r := read(5552, at[0]); !r.Moved || len(r.Comments) != 1 || r.Comments[0] != 70 {
+		t.Errorf("first: %+v", r)
+	}
+	if c, m := where(`SELECT post_id FROM comments WHERE comment_id = 71`), where(`SELECT post_id FROM media`); c != page || m != page {
+		t.Errorf("moved with the first post: the second's comment to %d, media to %d", c, m)
+	}
+	if r := read(5553, at[1]); !r.Moved || len(r.Comments) != 1 || r.Comments[0] != 71 {
+		t.Errorf("second: %+v", r)
+	}
+	if c, m := where(`SELECT post_id FROM comments WHERE comment_id = 70`), where(`SELECT post_id FROM media WHERE owner_id = post_id`); c != 5552 || m != 5553 {
+		t.Errorf("the first's comment is under %d, media under %d", c, m)
+	}
+	if n := where(`SELECT count(*) FROM posts WHERE post_id = $1`, page); n != 0 {
+		t.Errorf("%d posts left under the page's number", n)
+	}
+	if n := where(`SELECT count(*) FROM posts WHERE captions IS NOT NULL AND captions_state = 'fetched'`); n != 2 {
+		t.Errorf("captions kept on %d posts, want 2", n)
+	}
+}

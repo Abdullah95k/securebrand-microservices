@@ -404,3 +404,93 @@ func TestBackfillLeavesOutAccountsFiledAsPosts(t *testing.T) {
 		}
 	}
 }
+
+// A post sent under its page's number is read again and filed under its
+// real ID: what fbs stored moves with it, its comments go out again (with
+// their counts) under the real ID, and the old one is withdrawn. A second
+// read changes nothing, and nothing is left for an erasure to find.
+func TestRefiledPostWithdrawsItsOldID(t *testing.T) {
+	db := testenv.Postgres(t)
+	brokers := testenv.Kafka(t)
+	ctx := context.Background()
+	const account, post = int64(100064000000777), int64(5550000000000101)
+	const number = "100064000000777"
+	now := time.Now().UTC().Truncate(time.Second)
+	live := accountAsPost(t, db, now, account)
+	if _, err := db.Exec(ctx, `INSERT INTO media (media_id, fb_media_id, variant, kind, owner_type, owner_id, post_id, page_id, status)
+		VALUES ('00000000-0000-0000-0000-0000000000c1', 'f1', 'orig', 'photo', 'post', $1, $1, $1, 'discovered')`, account); err != nil {
+		t.Fatal(err)
+	}
+	prefix := testenv.TopicPrefix()
+	prod := newProducer(t, brokers, prefix)
+	pub := &contract.Publisher{DB: db, Producer: prod, Meta: backfillMeta, Production: true}
+	if r := pub.Publish(ctx, live); r.Failed+r.Invalid > 0 {
+		t.Fatalf("live: %+v", r)
+	}
+	var first time.Time
+	if err := db.QueryRow(ctx, `UPDATE posts SET first_seen_at = first_seen_at - interval '40 days' WHERE post_id = $1 RETURNING first_seen_at`, account).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
+
+	read := func(at time.Time) contract.Batch {
+		t.Helper()
+		var b contract.Batch
+		w := &persist.Writer{DB: db, Collect: &b}
+		if err := w.Posts(ctx, []*fbv1.Post{{Obs: ob(at, "again"), PostId: post, PageId: account, CreatedAt: timestamppb.New(now.Add(-time.Hour)),
+			Text: "the account", CommentCount: n64(2), Status: fbv1.PostStatus_POST_STATUS_VISIBLE, RefiledFromPage: true}}); err != nil {
+			t.Fatal(err)
+		}
+		if r := pub.Publish(ctx, b); r.Failed+r.Invalid > 0 {
+			t.Fatalf("read again: %+v", r)
+		}
+		return b
+	}
+	b := read(now)
+	if len(b.Refiled) != 1 || !b.Refiled[0].Moved || len(b.Refiled[0].Comments) != 2 {
+		t.Fatalf("refiled: %+v", b.Refiled)
+	}
+	var old, comments, counts, media int
+	var seen time.Time
+	if err := db.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM posts WHERE post_id = $1) + (SELECT count(*) FROM post_index WHERE post_id = $1) + (SELECT count(*) FROM post_metrics WHERE post_id = $1)
+			+ (SELECT count(*) FROM comments WHERE post_id = $1) + (SELECT count(*) FROM media WHERE post_id = $1 OR owner_id = $1)
+			+ (SELECT count(*) FROM contract_state WHERE id = 'fb:post:' || $1::bigint),
+		(SELECT count(*) FROM comments WHERE post_id = $2), (SELECT count(*) FROM post_metrics WHERE post_id = $2),
+		(SELECT count(*) FROM media WHERE post_id = $2 AND owner_id = $2), (SELECT first_seen_at FROM posts WHERE post_id = $2)`, account, post).
+		Scan(&old, &comments, &counts, &media, &seen); err != nil {
+		t.Fatal(err)
+	}
+	if old != 0 || comments != 2 || counts != 2 || media != 1 || !seen.Equal(first) {
+		t.Errorf("%d rows left under the page's number; moved %d comments, %d counts, %d media, first seen %v (was %v)", old, comments, counts, media, seen, first)
+	}
+	if b := read(now.Add(time.Minute)); len(b.Refiled) != 1 || b.Refiled[0].Moved || len(b.Refiled[0].Comments) != 0 {
+		t.Errorf("read a third time: %+v", b.Refiled)
+	}
+
+	got := records(t, brokers, prod, prefix)
+	for tp, want := range map[string]int{contract.TopicPost: 2, contract.TopicMetrics: 2, contract.TopicComment: 1} {
+		withdrawn, last := 0, false
+		for _, r := range got[tp] {
+			if string(r.Key) == "fb:post:"+number {
+				if last = r.Value == nil; last {
+					withdrawn++
+				}
+			}
+		}
+		if !last || withdrawn != want {
+			t.Errorf("%s: old ID withdrawn %d times (want %d), last record a tombstone: %v", tp, withdrawn, want, last)
+		}
+	}
+	const real = "fb:post:5550000000000101"
+	if p, _ := last(t, got[contract.TopicPost], real, func() *contentv1.Post { return &contentv1.Post{} }); p.Text.GetText() != "the account" {
+		t.Errorf("the post under its real ID: %q", p.Text.GetText())
+	}
+	for _, id := range []string{"fb:comment:701", "fb:comment:702"} {
+		if c, n := last(t, got[contract.TopicComment], id, func() *contentv1.Comment { return &contentv1.Comment{} }); c.PostId != real || n != 2 {
+			t.Errorf("%s: post %q, sent %d times", id, c.PostId, n)
+		}
+		if m, n := last(t, got[contract.TopicMetrics], id, func() *contentv1.Metrics { return &contentv1.Metrics{} }); m.ParentId != real || n != 2 {
+			t.Errorf("%s counts: parent %q, sent %d times", id, m.ParentId, n)
+		}
+	}
+}

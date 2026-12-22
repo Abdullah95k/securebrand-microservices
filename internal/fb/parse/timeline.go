@@ -101,8 +101,13 @@ func story(n *Node, all []*Node, pageID int64, baseURL string) (PostBundle, Repo
 		postID = Int64(FindWhere(v, "post_id", func(r gjson.Result) bool { return isPostID(Int64(r), accounts) }, skip...))
 	}
 	fbs := storyFeedback(n, all, skip)
+	// The first number given as the post's id, an account's or not.
+	given := ownPostID(v, nil)
+	if given == 0 {
+		given = Int64(Find(v, "post_id", skip...))
+	}
 	if postID == 0 {
-		if ownPostID(v, nil) == 0 && Int64(Find(v, "post_id", skip...)) == 0 {
+		if given == 0 {
 			rep.missing("story.post_id")
 			return PostBundle{}, rep
 		}
@@ -137,6 +142,8 @@ func story(n *Node, all []*Node, pageID int64, baseURL string) (PostBundle, Repo
 		CreatedAt: created,
 		StoryId:   v.Get("id").String(),
 		Status:    fbv1.PostStatus_POST_STATUS_VISIBLE,
+
+		RefiledFromPage: given == pageID,
 	}
 	p.Permalink = First(v, "permalink_url", "url", "comet_sections.context_layout.story.comet_sections.metadata.0.story.url").String()
 	if p.Permalink == "" {
