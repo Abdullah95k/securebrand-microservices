@@ -77,6 +77,10 @@ config:
   # (analysis.discovered_keywords.v1) wait for the platform to confirm the
   # topic.
   contract: {enabled: false, candidates: true, keyword_variants: true, discovered_keywords: false, erasures: true}
+  # Clients' pages checked every 45 minutes (D-088), as the platform names
+  # them on registry.account_request.v1. Off until the platform turns it on.
+  scheduler:
+    hot_pages: {enabled: false}
   # No daily caps in production (D-008; the owner, 7 November): 0 means no
   # limit. Mention checks are held to 20% of the exits' page loads instead
   # (mentions.page_load_share), so collection keeps the rest. It was 0.3

@@ -362,6 +362,9 @@ func (s *PageStage) commentsTask(ctx context.Context, t *taskv1.Task, mode fbv1.
 			if reported <= prev.Reported && prev.ThreadsComplete && s.D.Ckpt.Incomplete(ctx, p.PostId) == "" {
 				return nil, jobs.PostSkipped
 			}
+			if t.Hot && s.D.now().Sub(p.CreatedAt.AsTime()) >= s.D.Cfg.Scheduler.HotPages.CommentsFresh && s.D.hotRest(t, prev.ReadAt) {
+				return nil, jobs.PostSkipped // a later check reads it
+			}
 			cmode = fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL
 			if prev.NewestComment > 0 {
 				scope.CommentsWatermark = timestamppb.New(time.Unix(prev.NewestComment, 0))
@@ -370,6 +373,18 @@ func (s *PageStage) commentsTask(ctx context.Context, t *taskv1.Task, mode fbv1.
 		}
 	}
 	return task.NewPost(t, cmode, scope), ""
+}
+
+// hotRest reports whether a hot page's check is too soon after last (unix)
+// for a read that scheduler.hot_pages.comments_interval paces. Checks come
+// every scheduler.hot_pages.interval, so the read falls on the check nearest
+// to that interval.
+func (d *Deps) hotRest(t *taskv1.Task, last int64) bool {
+	if !t.Hot {
+		return false
+	}
+	h := d.Cfg.Scheduler.HotPages
+	return d.now().Sub(time.Unix(last, 0)) < h.CommentsInterval-h.Interval/2
 }
 
 func (d *Deps) emitUnavailable(ctx context.Context, t *taskv1.Task, sc *taskv1.PageScope) error {

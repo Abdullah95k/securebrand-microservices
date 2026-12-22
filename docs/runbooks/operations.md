@@ -535,6 +535,37 @@ Pages registered without `schedule.interval_hours` are scheduled adaptively. Eve
 - **Low relevance is kept, crawled last:** nothing is skipped for it. It lowers the account score above, and in the mentions queue an account's highest relevance seen adds half its value to its priority.
 - **Commenters on Iraqi posts:** a comment's mention events (its author, and whom it names) take its post's relevance when that is higher (`post_index.relevance`), so the people who comment on Iraqi posts are checked first, whatever the comment says. An edit to the post changes it for the comments read after.
 
+## Hot pages
+
+The pages clients watch (D-088) are checked every 45 minutes instead of every 3 hours. The platform names them on `registry.account_request.v1`; fbs reads it with group `fbs-account-requests`. **Switch:** `scheduler.hot_pages.enabled`, off until the platform turns it on. Off again, every page is back on its usual schedule at once, and the marks are kept for the next time.
+
+This is not the account-score tier called hot: that one only orders pages.
+
+- **What a request does:** `ACTION_UPDATE` with `TIER_HOT` makes a page on the schedule hot and brings its next check forward to 45 minutes at most. Any other tier returns it to its usual schedule. The page is found by its id, or by its username where no id is known. Other actions, other platforms and pages not on the schedule are counted and passed over. A repeat changes nothing.
+- **What stays the same underneath:** the page's tier, interval and score follow its posting rate as always, so it returns to where it belongs. While it is hot, neither they nor the budget's stretch moves it.
+- **Failed visits** double the wait, but never past the page's usual interval: a page that is gone costs 8 visits a day, not 32. As for every page, a check is skipped while the page's last job still runs.
+- **Comments,** only when Facebook's count grew:
+
+| Post age | Read |
+|---|---|
+| up to 48h | at every check, new comments only |
+| over 48h | at most every 3h |
+| any age | daily refreshes and recrawls as for every page (next section) |
+
+- **Replies to older comments** need the post read whole. On a hot page that is at most every 3 hours per post, about as often as on any other page. Until then the replies stay counted as unread, so none is forgotten.
+- **Cap:** `scheduler.hot_pages.max` (300; 0 = no cap). At the cap the next page keeps its usual schedule. Its daily request makes it hot once there is room.
+- **Confidential:** which pages are hot is never logged, and the API has no field for it. But the API shows every page's next check and its jobs, so whoever holds a key with a read scope can tell which pages are checked every 45 minutes: give keys only to our own services. Look at the counts:
+  - `fbs_hot_pages` and `fbs_hot_pages_max`; alert `FbsHotPagesNearCap` at 90%;
+  - `fbs_account_requests_total{outcome}`: `hot`, `normal`, `unchanged`, `unknown_page`, `full`, `other_action`, `other_platform`, `invalid`.
+- **Extra requests** (an estimate, not measured): 24 more checks a day, each one timeline request per 10 posts of the last 3 days, plus one per post under 48 hours old whose count grew.
+
+| Posts a day | Extra a day, half the posts growing | At most |
+|---|---|---|
+| 2 | 70 | 120 |
+| 5 | 170 | 290 |
+| 10 | 340 | 580 |
+| 20 | 650 | 1,130 |
+
 ## Comment refresh of older posts
 
 The timeline scan re-reads posts younger than `scheduler.incremental_overlap` (24h). Older posts are registered in `post_refresh` after each job and ride on the page's next scheduled job as extra post tasks, at most `post_refresh.max_per_job` (50) per job.

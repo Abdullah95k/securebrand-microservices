@@ -46,6 +46,10 @@ type Request struct {
 	// Posts are extra root tasks: comment refreshes of older posts that ride
 	// on the page's job.
 	Posts []PostRoot
+	// Hot marks the job's tasks as a check of a hot page. It isn't stored
+	// with the job: the API shows jobs, and which pages are hot is
+	// confidential (D-088).
+	Hot bool
 	// MaxRunningInLane caps jobs running in Lane fleet-wide (0 = no cap).
 	MaxRunningInLane int
 }
@@ -217,6 +221,7 @@ func (d *Dispatcher) Create(ctx context.Context, r Request, maxRunning int) (*Jo
 		return nil, false, fmt.Errorf("dispatch: insert job: %w", err)
 	}
 	root := task.NewPage(id.String(), r.Lane, cm, r.PageRef, pageID, "", r.Limits)
+	root.Hot = r.Hot
 	if known && r.Kind == KindScheduled {
 		// The page stage skips the page's HTML while its profile is fresh.
 		root.GetPage().ProfileSeenAt = d.profileSeen(ctx, pageID)

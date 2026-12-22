@@ -496,6 +496,27 @@ type Scheduler struct {
 	DormantInterval time.Duration `koanf:"dormant_interval"`
 	PostRefresh     PostRefresh   `koanf:"post_refresh"`
 	Budget          Budget        `koanf:"budget"`
+	HotPages        HotPages      `koanf:"hot_pages"`
+}
+
+// HotPages is the schedule of the pages the platform's account requests ask
+// for with TIER_HOT (D-088: the pages clients watch). Which ones they are is
+// confidential: counts only in logs and metrics.
+type HotPages struct {
+	// Enabled takes in registry.account_request.v1 (group
+	// fbs-account-requests) and checks the hot pages every Interval. Off,
+	// every page keeps its usual schedule, hot or not.
+	Enabled  bool          `koanf:"enabled"`
+	Interval time.Duration `koanf:"interval"`
+	// Max caps the hot pages: a request for one more is counted and
+	// changes nothing. 0 = no cap.
+	Max int `koanf:"max"`
+	// A post's comments are read at every check while it is younger than
+	// CommentsFresh, then at most every CommentsInterval, as are the full
+	// reads that pick up replies to older comments; always only when its
+	// counter grew.
+	CommentsFresh    time.Duration `koanf:"comments_fresh"`
+	CommentsInterval time.Duration `koanf:"comments_interval"`
 }
 
 // Tier is one adaptive scheduling tier.
@@ -697,6 +718,9 @@ func (c *Config) Validate() error {
 		if i > 0 && t.MinPostsPerDay > c.Scheduler.Tiers[i-1].MinPostsPerDay {
 			errs = append(errs, errors.New("scheduler.tiers must be ordered by min_posts_per_day, highest first"))
 		}
+	}
+	if h := c.Scheduler.HotPages; h.Enabled && (h.Interval < time.Minute || h.CommentsInterval < h.Interval || h.CommentsFresh <= 0 || h.Max < 0) {
+		errs = append(errs, errors.New("scheduler.hot_pages: interval must be at least 1m, comments_interval at least interval, comments_fresh > 0 and max >= 0"))
 	}
 	for i, w := range c.Scheduler.PostRefresh.Windows {
 		if w.Interval <= 0 || (i > 0 && w.MaxAge <= c.Scheduler.PostRefresh.Windows[i-1].MaxAge) {

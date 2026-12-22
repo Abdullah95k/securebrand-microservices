@@ -164,6 +164,14 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 		}
 		groupLoops = append(groupLoops, c.Run)
 	}
+	// The platform's account requests: which pages are hot (D-088).
+	if h := cfg.Scheduler.HotPages; h.Enabled {
+		c, err := app.KeywordConsumer(cfg, app.AccountRequestsGroup, scheduler.TopicAccountRequest, (&scheduler.AccountRequests{DB: db, Cfg: h}).Handle)
+		if err != nil {
+			return err
+		}
+		groupLoops = append(groupLoops, c.Run)
+	}
 	// Keyword sources: the shared list (the leader syncs the file) and
 	// analysis's variants and discovered keywords (every replica reads; the
 	// group shares the partitions out).

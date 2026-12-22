@@ -95,6 +95,7 @@ type due struct {
 	maxAge   *int
 	maxPosts *int64
 	lastJob  *uuid.UUID
+	hot      bool
 }
 
 // plannerOrder takes due pages best first (the account score, 0 to 1),
@@ -111,28 +112,37 @@ func (p *Planner) Tick(ctx context.Context) error {
 			stretch, stretchTiers = st.Stretch, st.StretchTiers
 		}
 	}
+	hot := 0.0 // no page is hot
+	if h := p.Cfg.Scheduler.HotPages; h.Enabled {
+		hot = h.Interval.Seconds()
+	}
+	// Hot pages go first and keep their own interval. A failed visit doubles
+	// it only up to the page's usual interval.
 	rows, err := p.DB.Query(ctx, `
 		WITH d AS (
 			SELECT page_ref FROM page_schedule
 			WHERE enabled AND next_run_at <= now() AND (paused_until IS NULL OR paused_until < now())
-			ORDER BY `+plannerOrder+`
+			ORDER BY ($5::float8 > 0 AND hot_since IS NOT NULL) DESC, `+plannerOrder+`
 			LIMIT $1 FOR UPDATE SKIP LOCKED
 		)
 		UPDATE page_schedule s SET
-			next_run_at = now() + make_interval(secs => s.interval_seconds
-				* least(power(2, s.consecutive_failures), 2592000.0 / s.interval_seconds)
-				* CASE WHEN s.tier = ANY($3::text[]) OR s.score_tier = ANY($3::text[]) THEN $4::float8 ELSE 1.0 END
-				* (1 + (random() * 2 - 1) * $2)),
+			next_run_at = now() + make_interval(secs => CASE WHEN $5::float8 > 0 AND s.hot_since IS NOT NULL
+				THEN least($5::float8 * power(2, least(s.consecutive_failures, 30)), greatest($5::float8, s.interval_seconds))
+				ELSE s.interval_seconds
+					* least(power(2, least(s.consecutive_failures, 30)), 2592000.0 / s.interval_seconds)
+					* CASE WHEN s.tier = ANY($3::text[]) OR s.score_tier = ANY($3::text[]) THEN $4::float8 ELSE 1.0 END
+				END * (1 + (random() * 2 - 1) * $2)),
 			last_run_at = now()
 		FROM d WHERE s.page_ref = d.page_ref
-		RETURNING s.page_ref, s.page_id, s.tier, s.options, s.max_age_days, s.max_posts, s.last_job_id`,
-		p.Cfg.Scheduler.PlannerBatch, jitter, stretchTiers, stretch)
+		RETURNING s.page_ref, s.page_id, s.tier, s.options, s.max_age_days, s.max_posts, s.last_job_id,
+			$5::float8 > 0 AND s.hot_since IS NOT NULL`,
+		p.Cfg.Scheduler.PlannerBatch, jitter, stretchTiers, stretch, hot)
 	if err != nil {
 		return err
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (due, error) {
 		var d due
-		return d, r.Scan(&d.ref, &d.pageID, &d.tier, &d.options, &d.maxAge, &d.maxPosts, &d.lastJob)
+		return d, r.Scan(&d.ref, &d.pageID, &d.tier, &d.options, &d.maxAge, &d.maxPosts, &d.lastJob, &d.hot)
 	})
 	if err != nil {
 		return err
@@ -186,7 +196,7 @@ func (p *Planner) Tick(ctx context.Context) error {
 			}
 		}
 		j, _, err := p.Dispatch.Create(ctx, dispatch.Request{Kind: dispatch.KindScheduled, Lane: taskv1.Lane_LANE_P1,
-			Mode: "incremental", PageRef: d.ref, Limits: lim, Posts: posts}, 0)
+			Mode: "incremental", PageRef: d.ref, Limits: lim, Posts: posts, Hot: d.hot}, 0)
 		if err != nil {
 			slog.Warn("planner: dispatch failed", "page", d.ref, "err", err)
 			continue // the refreshes stay due
@@ -253,6 +263,9 @@ func (p *Planner) TierGauges(ctx context.Context) error {
 	for tier, g := range seen {
 		metrics.PageTier.WithLabelValues(tier).Set(g.pages)
 		metrics.ScheduleLag.WithLabelValues(tier).Set(g.lag)
+	}
+	if err := p.hotGauges(ctx); err != nil {
+		return err
 	}
 	return p.scoreGauges(ctx)
 }

@@ -91,3 +91,39 @@ tests:
               summary: "No new comment stored in 30 minutes while the crawlers work"
               description: "Tasks run but nothing new reaches the database: the comments query is failing or rotated, the parser drifted, the persister is stuck, or every page is quiet (rare across a full list)."
               runbook_url: "https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#no-new-comments"
+
+  # Hot pages: quiet at 269 of 300, a warning from 270 (90%). The scheduler
+  # that isn't the leader reads 0. With the hot pages off, both read 0:
+  # nothing to divide, nothing fires.
+  - interval: 5m
+    input_series:
+      - series: 'fbs_hot_pages{instance="scheduler-a"}'
+        values: '269x12 270x12'
+      - series: 'fbs_hot_pages_max{instance="scheduler-a"}'
+        values: '300x24'
+      - series: 'fbs_hot_pages{instance="scheduler-b"}'
+        values: '0x24'
+      - series: 'fbs_hot_pages_max{instance="scheduler-b"}'
+        values: '0x24'
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: FbsHotPagesNearCap
+        exp_alerts: []
+      - eval_time: 1h45m
+        alertname: FbsHotPagesNearCap
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "90% of the places for hot pages are taken"
+              description: "Clients' pages are checked every 45 minutes up to scheduler.hot_pages.max. At the cap the next one keeps its usual schedule (fbs_account_requests_total, outcome full) until there is room. Raise the cap if the exits can carry more."
+              runbook_url: "https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#hot-pages"
+  - interval: 5m
+    input_series:
+      - series: 'fbs_hot_pages{instance="scheduler-a"}'
+        values: '0x24'
+      - series: 'fbs_hot_pages_max{instance="scheduler-a"}'
+        values: '0x24'
+    alert_rule_test:
+      - eval_time: 1h45m
+        alertname: FbsHotPagesNearCap
+        exp_alerts: []
