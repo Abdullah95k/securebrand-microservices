@@ -302,23 +302,6 @@ func TestIdentitiesInFull(t *testing.T) {
 	}
 }
 
-func TestHandleOf(t *testing.T) {
-	for in, want := range map[string]string{
-		"https://www.facebook.com/Some.Page":                   "Some.Page",
-		"https://m.facebook.com/some.page/":                    "some.page",
-		"https://www.facebook.com/profile.php?id=100000000001": "",
-		"https://www.facebook.com/people/Name/100000000001":    "",
-		"https://www.facebook.com/groups/123":                  "",
-		"https://www.facebook.com/some.page/posts/1":           "",
-		"https://example.com/some.page":                        "",
-		"":                                                     "",
-	} {
-		if got := handleOf(in); got != want {
-			t.Errorf("handleOf(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 // An account the mention checker read goes out as not monitored, and a
 // private one as the second list's profile.
 func TestCheckedAccountScopes(t *testing.T) {

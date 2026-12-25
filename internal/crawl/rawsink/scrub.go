@@ -27,9 +27,12 @@ import (
 //     account, which has no structure to rewrite.
 //
 // Accounts are found by keyed hash: each id, username and facebook.com link
-// in a response is hashed (gdpr.AuthorKey, gdpr.RefKey) and looked up in
+// in a response is hashed (gdpr.AuthorKey, gdpr.RefKeys) and looked up in
 // the suppression set. Nothing about an erased account is kept in plain
-// form, here or in the set.
+// form, here or in the set. An erased person's object under an ID that isn't
+// in the set (D-127) is known by its address name, or by its picture and
+// display name together; that ID then counts as erased all through the
+// response.
 type Scrubber struct {
 	Key  []byte
 	Supp *gdpr.Suppression
@@ -50,6 +53,11 @@ func (s *Scrubber) Line(l *Line) Outcome {
 		return Unchanged
 	}
 	p := &pass{s: s, cache: map[string]found{}}
+	var doc any
+	isDoc := len(l.Body) > 0 && decodeOne(l.Body, &doc) == nil
+	if isDoc {
+		p.people(doc)
+	}
 	if len(l.Vars) > 0 {
 		// A copy: at capture the map is the request's own.
 		var vars map[string]any
@@ -63,12 +71,9 @@ func (s *Scrubber) Line(l *Line) Outcome {
 			}
 		}
 	}
-	if len(l.Body) > 0 {
-		var doc any
-		if decodeOne(l.Body, &doc) == nil {
-			if p.sub(func() { doc = p.walk(doc) }) {
-				l.Body = encode(doc)
-			}
+	if isDoc {
+		if p.sub(func() { doc = p.walk(doc) }) {
+			l.Body = encode(doc)
 		}
 	}
 	if l.Text != "" {
@@ -125,7 +130,7 @@ func (p *pass) sub(f func()) bool {
 	return c
 }
 
-// ref resolves an account reference ("id:<n>" or "v:<name>").
+// ref resolves an account reference ("id:<n>", "id:<code>" or "v:<name>").
 func (p *pass) ref(ref string) string {
 	if ref == "" {
 		return ""
@@ -137,7 +142,7 @@ func (p *pass) ref(ref string) string {
 			f.drop = p.s.Supp.PageSuppressed(n)
 		}
 		if !f.drop {
-			f.rep = p.s.Supp.Replacement(gdpr.RefKey(p.s.Key, ref))
+			f.rep = p.s.replacement(gdpr.RefKeys(p.s.Key, ref)...)
 		}
 		p.cache[ref] = f
 	}
@@ -147,12 +152,74 @@ func (p *pass) ref(ref string) string {
 	return f.rep
 }
 
-// id resolves a Facebook id written in digits.
+// replacement is the replacement ID of the first key that is on the list.
+func (s *Scrubber) replacement(keys ...[]byte) string {
+	for _, k := range keys {
+		if rep := s.Supp.Replacement(k); rep != "" {
+			return rep
+		}
+	}
+	return ""
+}
+
+// id resolves an account's id: digits, or a code as commenters have.
 func (p *pass) id(s string) string {
 	if len(s) < 5 {
 		return ""
 	}
+	if code := fbref.Code(s); code != "" {
+		return p.ref(code)
+	}
 	return p.ref(fbref.ID(s))
+}
+
+// people goes through a response for the objects of erased people under an
+// ID that isn't on the list, and takes that ID for theirs.
+func (p *pass) people(v any) {
+	switch t := v.(type) {
+	case map[string]any:
+		if id, ok := t["id"].(string); ok && id != "" && p.idOf(id) == "" {
+			if rep := p.person(t); rep != "" {
+				p.cache["id:"+id] = found{rep: rep}
+			}
+		}
+		for _, e := range t {
+			p.people(e)
+		}
+	case []any:
+		for _, e := range t {
+			p.people(e)
+		}
+	}
+}
+
+// linkKeys hold an account's own link.
+var linkKeys = []string{"url", "profile_url", "uri"}
+
+// person resolves an account's object by what it says besides the id: its
+// address name, or its picture with its display name.
+func (p *pass) person(m map[string]any) string {
+	name, named := m["name"].(string)
+	if !named {
+		return ""
+	}
+	for _, k := range linkKeys {
+		if link, ok := m[k].(string); ok {
+			if rep := p.s.replacement(gdpr.HandleKey(fbref.AddressName(link))); rep != "" {
+				return rep
+			}
+		}
+	}
+	for k, v := range m {
+		if pic, ok := v.(map[string]any); ok && strings.HasPrefix(k, "profile_pic") {
+			if link, ok := pic["uri"].(string); ok {
+				if rep := p.s.replacement(gdpr.PictureKey(p.s.Key, link, name)); rep != "" {
+					return rep
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // link resolves a facebook.com link to an account (its profile or page, or
@@ -165,7 +232,15 @@ func (p *pass) link(s string) string {
 	if !strings.Contains(l, "facebook.com") && !strings.Contains(l, "fb.com") {
 		return ""
 	}
-	return p.ref(fbref.URL(s))
+	if rep := p.ref(fbref.URL(s)); rep != "" {
+		return rep
+	}
+	for _, code := range fbref.CodesIn(s) {
+		if rep := p.ref(code); rep != "" {
+			return rep
+		}
+	}
+	return ""
 }
 
 // walk cleans a decoded JSON value, returning what replaces it.
@@ -227,7 +302,11 @@ func (p *pass) str(s string) any {
 var usernameKeys = map[string]bool{"username": true, "vanity": true}
 
 func (p *pass) object(m map[string]any) any {
-	if rep := p.idOf(m["id"]); rep != "" {
+	rep := p.idOf(m["id"])
+	if rep == "" {
+		rep = p.person(m)
+	}
+	if rep != "" {
 		typ, typed := m["__typename"]
 		if _, named := m["name"]; typed || named {
 			p.changed = true
@@ -289,6 +368,7 @@ func (p *pass) text(s string) string {
 	guarded := strings.HasPrefix(body, forGuard)
 	body = strings.TrimPrefix(body, forGuard)
 	if docs, ok := decodeAll(body); ok {
+		p.people(docs)
 		if !p.sub(func() {
 			for i := range docs {
 				docs[i] = p.walk(docs[i])
@@ -328,7 +408,7 @@ func (p *pass) names(text string) bool {
 			return true
 		}
 	}
-	for _, ref := range fbref.InText(text) {
+	for _, ref := range append(fbref.InText(text), fbref.CodesIn(text)...) {
 		if p.ref(ref) != "" || p.drop {
 			return true
 		}

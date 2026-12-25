@@ -101,6 +101,52 @@ func TestPostMentionsArePseudonymized(t *testing.T) {
 // its comment keeps its text, with the author replaced; mentions of it lose
 // their name and link; its profile and pictures are dropped. Other
 // people's stay.
+// An erased person comes back under a new ID (D-127): known at the source by
+// the address name, or by the picture with the display name, also where
+// people are pseudonymised. A comment that comes with its replacement keeps
+// it, whatever the list says of its key.
+func TestErasedPersonUnderANewID(t *testing.T) {
+	key := []byte("secret")
+	const rep = "fb:account:erased:aa"
+	const pic = "https://scontent-a.xx.example/v/t39.30808-1/one_n.jpg"
+	s := gdpr.NewSuppression(nil)
+	s.AddReplacement(gdpr.HandleKey("Ahmad.Demo"), rep, 0)
+	s.AddReplacement(gdpr.PictureKey(key, pic+"?a=1", "Ahmad Demo"), rep, 0)
+	for name, tc := range map[string]struct {
+		a      *fbv1.Author
+		page   int64
+		erased bool
+	}{
+		"address name":               {&fbv1.Author{Id: "pfbid0New", Name: "N", Url: "https://m.facebook.com/ahmaddemo?x=1", Type: "User"}, 5, true},
+		"picture and name":           {&fbv1.Author{Id: "pfbid0New", Name: "Ahmad  Demo", AvatarUrl: pic + "?b=2"}, 5, true},
+		"picture alone":              {&fbv1.Author{Id: "pfbid0New", Name: "Someone Else", AvatarUrl: pic}, 5, false},
+		"name alone":                 {&fbv1.Author{Id: "pfbid0New", Name: "Ahmad Demo", AvatarUrl: pic[:len(pic)-9] + "two_n.jpg"}, 5, false},
+		"another address name":       {&fbv1.Author{Id: "pfbid0New", Name: "N", Url: "https://www.facebook.com/ahmad.demo.2"}, 5, false},
+		"the page the comment is on": {&fbv1.Author{Id: "5", Name: "N", Url: "https://www.facebook.com/ahmad.demo"}, 5, false},
+		"stored under a replacement": {&fbv1.Author{Id: "fb:account:erased:bb", AuthorKey: []byte{7}}, 5, false},
+	} {
+		for _, pseudonymize := range []bool{false, true} {
+			c := &fbv1.Comment{PageId: tc.page, Text: "words", Author: proto.Clone(tc.a).(*fbv1.Author)}
+			if e := (&Emitter{HMACKey: key, Suppression: s, Pseudonymize: pseudonymize}); !e.Privatize(c) {
+				t.Fatalf("%s: not kept", name)
+			}
+			want := &fbv1.Author{Id: rep, Type: tc.a.Type, AuthorKey: gdpr.AuthorKey(key, rep)}
+			switch {
+			case gdpr.IsReplacement(tc.a.Id):
+				want = tc.a
+			case !tc.erased && pseudonymize:
+				want = &fbv1.Author{Type: tc.a.Type, AuthorKey: gdpr.AuthorKey(key, tc.a.Id)}
+			case !tc.erased:
+				want = proto.Clone(tc.a).(*fbv1.Author)
+				want.AuthorKey = gdpr.AuthorKey(key, tc.a.Id)
+			}
+			if !proto.Equal(c.Author, want) {
+				t.Errorf("%s (pseudonymised: %v): %v, want %v", name, pseudonymize, c.Author, want)
+			}
+		}
+	}
+}
+
 func TestErasedAccountsAreReplaced(t *testing.T) {
 	prod, err := kafka.NewProducer(kafka.ClientConfig{Brokers: []string{"127.0.0.1:1"}})
 	if err != nil {

@@ -302,6 +302,99 @@ func TestRestoreBringsBackRepliesDeletedWithTheComment(t *testing.T) {
 // comments, media and profiles of a page erased before D-098 are dropped,
 // and an erased author's new comments are stored with their text and
 // photos under the author's replacement ID (D-098), without an author row.
+// An erased person comes back under a new ID (D-127): their comments and
+// posts go under the replacement by address name, or by picture and display
+// name. And a later reading never puts an author back: the same comment,
+// read the next day under a new code and nothing else of the person's, stays
+// under the replacement; the code is not taken for theirs elsewhere.
+func TestErasedPersonReadUnderANewID(t *testing.T) {
+	db := testenv.Postgres(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := store.EnsurePartitions(ctx, db, now, store.PartitionWindow{MonthsBack: 2, MonthsAhead: 1, DaysBack: 1, DaysAhead: 1}); err != nil {
+		t.Fatal(err)
+	}
+	key := []byte("secret")
+	const rep = "fb:account:erased:0000000000000000000000000000abcd"
+	const pic = "https://scontent-a.xx.example/v/t39.30808-1/one_n.jpg"
+	for typ, k := range map[string][]byte{"handle": gdpr.HandleKey("Ahmad.Demo"), "picture": gdpr.PictureKey(key, pic, "Ahmad Demo"), "author": gdpr.AuthorKey(key, "pfbid0Known")} {
+		if _, err := db.Exec(ctx, `INSERT INTO suppression (subject_type, subject_key, replacement_id, synthetic_id) VALUES ($1, encode($2, 'hex'), $3, -5)`, typ, k, rep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var sent contract.Batch
+	w := &Writer{DB: db, HMACKey: key, Collect: &sent, Mentions: &mentions.Options{CommentAuthors: true}, MentionsMaxAge: 24 * time.Hour}
+	created := timestamppb.New(now.Add(-time.Hour))
+	comment := func(id int64, at time.Time, a *fbv1.Author) *fbv1.Comment {
+		if a != nil {
+			a.AuthorKey, a.Type = gdpr.AuthorKey(key, a.Id), "User"
+		}
+		return &fbv1.Comment{Obs: obs(at, fmt.Sprint(id, at)), CommentId: id, PostId: 80, PageId: 8, PostCreatedAt: created, CreatedAt: created, Text: "words", Author: a}
+	}
+	post := func(id int64, at time.Time, author, link string) *fbv1.Post {
+		return &fbv1.Post{Obs: obs(at, fmt.Sprint("p", id, at)), PostId: id, PageId: 8, CreatedAt: created, Text: "words", AuthorId: author, AuthorName: "N", AuthorUrl: link,
+			Coauthors: []*fbv1.Actor{{Id: "100000000000044", Type: "User", Name: "N", Url: "https://www.facebook.com/ahmad.demo"}, {Id: "9", Type: "Page", Name: "Kept"}}}
+	}
+	if err := w.Posts(ctx, []*fbv1.Post{post(80, now, "pfbid0ByName", "https://www.facebook.com/AhmadDemo"), post(81, now, "8", "https://www.facebook.com/ahmad.demo")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Comments(ctx, []*fbv1.Comment{
+		comment(1, now, &fbv1.Author{Id: "pfbid0Known", Name: "Ahmad Demo"}),
+		comment(2, now, &fbv1.Author{Id: "100000000000022", Name: "A", Url: "https://m.facebook.com/ahmaddemo"}),
+		comment(3, now, &fbv1.Author{Id: "100000000000033", Name: "Ahmad Demo", Url: "https://www.facebook.com/new.name", AvatarUrl: pic + "?x=1"}),
+		comment(4, now, &fbv1.Author{Id: "100000000000055", Name: "Someone Else", Url: "https://www.facebook.com/someone.else", AvatarUrl: pic}),
+		comment(5, now, &fbv1.Author{Id: "8", Name: "Page", Url: "https://www.facebook.com/ahmad.demo"}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	is := func(when, want string) {
+		t.Helper()
+		var got string
+		if err := db.QueryRow(ctx, `SELECT string_agg(comment_id || ' ' || coalesce(replace(author_id, $1, 'erased'), '-'), ', ' ORDER BY comment_id) FROM comments`, rep).Scan(&got); err != nil || got != want {
+			t.Errorf("%s: comments by %q (%v), want %q", when, got, err, want)
+		}
+	}
+	none := func(when string, sqls ...string) {
+		t.Helper()
+		for _, sql := range sqls {
+			var n int
+			if err := db.QueryRow(ctx, sql).Scan(&n); err != nil || n != 0 {
+				t.Errorf("%s: %s = %d (%v)", when, sql, n, err)
+			}
+		}
+	}
+	const posts = `SELECT count(*) FROM posts WHERE coauthors->0 <> '{"id": "` + rep + `", "type": "User"}' OR coauthors->1->>'name' <> 'Kept'
+		OR author_id <> CASE post_id WHEN 80 THEN '` + rep + `' ELSE '8' END OR (post_id = 80 AND coalesce(author_name, author_url) IS NOT NULL)`
+	is("first reading", "1 erased, 2 erased, 3 erased, 4 100000000000055, 5 8")
+	none("first reading", posts, `SELECT count(*) FROM comment_authors WHERE author_id NOT IN ('100000000000055', '8')`,
+		`SELECT count(*) FROM mention_events WHERE coalesce(account_id, 0) IN (100000000000022, 100000000000033, 100000000000044) OR account_ref IN ('v:new.name', 'v:ahmad.demo', 'v:ahmaddemo')`)
+
+	next := now.Add(24 * time.Hour)
+	sent = contract.Batch{}
+	c1, c2 := comment(1, next, &fbv1.Author{Id: "pfbid0Tomorrow", Name: "Changed", Url: "https://www.facebook.com/changed", AvatarUrl: pic[:40] + "/two_n.jpg"}), comment(2, next, nil)
+	c1.Text = "edited"
+	p80 := post(80, next, "pfbid0Tomorrow", "https://www.facebook.com/changed")
+	if err := w.Posts(ctx, []*fbv1.Post{p80}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Comments(ctx, []*fbv1.Comment{c1, c2, comment(6, next, &fbv1.Author{Id: "pfbid0Tomorrow", Name: "Changed"}),
+		{Obs: obs(next, "gone"), CommentId: 3, PostId: 80, PageId: 8, PostCreatedAt: created, Status: fbv1.CommentStatus_COMMENT_STATUS_DELETED}}); err != nil {
+		t.Fatal(err)
+	}
+	is("the next day", "1 erased, 2 erased, 3 erased, 4 100000000000055, 5 8, 6 pfbid0Tomorrow")
+	none("the next day", posts, `SELECT count(*) FROM comments WHERE comment_id = 1 AND text <> 'edited'`,
+		`SELECT count(*) FROM comments WHERE comment_id = 1 AND author_key <> '\x`+hex.EncodeToString(gdpr.AuthorKey(key, "pfbid0Known"))+`'`,
+		`SELECT count(*) FROM comment_authors WHERE author_id LIKE 'fb:account:erased:%'`)
+	for _, c := range sent.Comments {
+		if a := c.Author; c.CommentId <= 2 && (a.GetId() != rep || a.GetName()+a.GetUrl()+a.GetAvatarUrl() != "") || c.CommentId == 3 && a != nil {
+			t.Errorf("sent to the contract: comment %d by %v", c.CommentId, a)
+		}
+	}
+	if p := sent.Posts[0]; p.AuthorId != rep || p.AuthorName+p.AuthorUrl != "" {
+		t.Errorf("sent to the contract: a post by %q", p.AuthorId)
+	}
+}
+
 func TestSuppressedDataInFlight(t *testing.T) {
 	db := testenv.Postgres(t)
 	ctx := context.Background()

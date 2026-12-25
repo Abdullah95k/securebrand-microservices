@@ -37,9 +37,10 @@ type Querier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
-// Lookup returns the suppressed subset of the given authors and pages, as a
-// Suppression holding only those entries. A negative page id is an erased
-// account's stand-in number (SyntheticID), looked up for its replacement.
+// Lookup returns the suppressed subset of the given authors (by AuthorKey,
+// HandleKey or PictureKey) and pages, as a Suppression holding only those
+// entries. A negative page id is an erased account's stand-in number
+// (SyntheticID), looked up for its replacement.
 // Without the lock it is a hint: an erasure may commit right after it.
 func Lookup(ctx context.Context, q Querier, authorKeys [][]byte, pageIDs []int64) (*Suppression, error) {
 	s := NewSuppression(nil)
@@ -63,8 +64,8 @@ func Lookup(ctx context.Context, q Querier, authorKeys [][]byte, pageIDs []int64
 		return s, nil
 	}
 	rows, err := q.Query(ctx, `SELECT `+suppressionCols+` FROM suppression
-		WHERE (subject_type = 'author' AND (subject_key = ANY($1) OR synthetic_id = ANY($3)))
-			OR (subject_type = 'page' AND subject_key = ANY($2))`, authors, pages, synthetic)
+		WHERE (subject_type IN ('author', 'handle', 'picture') AND subject_key = ANY($1) OR synthetic_id = ANY($3)
+			OR subject_type = 'page' AND subject_key = ANY($2)) AND `+inUse, authors, pages, synthetic)
 	if err != nil {
 		return nil, err
 	}

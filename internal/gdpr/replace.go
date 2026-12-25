@@ -3,6 +3,7 @@ package gdpr
 import (
 	"slices"
 	"strconv"
+	"strings"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/fbref"
@@ -85,11 +86,43 @@ type Erased struct {
 	Pages bool
 }
 
+// RefKeys are the keys of an account reference: RefKey, and for an address
+// name ("v:<name>") also its HandleKey.
+func RefKeys(secret []byte, ref string) [][]byte {
+	keys := [][]byte{RefKey(secret, ref)}
+	if name, ok := strings.CutPrefix(ref, "v:"); ok {
+		keys = append(keys, HandleKey(name))
+	}
+	return keys
+}
+
 // linkKeys are the keys of the accounts a facebook.com link could name.
 func (e Erased) linkKeys(link string) [][]byte {
 	var keys [][]byte
-	for _, ref := range fbref.InLink(link) {
-		keys = append(keys, RefKey(e.Key, ref))
+	for _, ref := range append(fbref.InLink(link), fbref.CodesIn(link)...) {
+		keys = append(keys, RefKeys(e.Key, ref)...)
+	}
+	return keys
+}
+
+// authorKeys are the keys by which an author is known under any ID: their
+// address name's and their picture's. None for the page the item is on: it
+// is collected, so never taken for a person.
+func (e Erased) authorKeys(id, name, link, picture string, page int64) [][]byte {
+	if page > 0 && id == strconv.FormatInt(page, 10) {
+		return nil
+	}
+	return [][]byte{HandleKey(fbref.AddressName(link)), PictureKey(e.Key, picture, name)}
+}
+
+// actorKeys are as's ActorKeys, with a co-author's HandleKey in place of
+// their ID's key when that is what is erased.
+func (e Erased) actorKeys(as []*fbv1.Actor) [][]byte {
+	keys := ActorKeys(e.Key, as)
+	for i, a := range as {
+		if k := HandleKey(fbref.AddressName(a.Url)); !IsReplacement(a.Id) && !e.S.AuthorSuppressed(keys[i]) && e.S.AuthorSuppressed(k) {
+			keys[i] = k
+		}
 	}
 	return keys
 }
@@ -131,11 +164,16 @@ func (e Erased) share(p *fbv1.Post) {
 
 // PostKeys returns the keys Post looks up: the page's, the author's, the
 // shared post's owner's, the co-authors', the mentioned accounts' and those
-// of the accounts its facebook.com links name.
+// of the accounts its facebook.com links name (authors and owners also by
+// their address name).
 func (e Erased) PostKeys(p *fbv1.Post) [][]byte {
 	keys := [][]byte{AccountKey(e.Key, p.PageId)}
 	if p.AuthorId != "" && !IsReplacement(p.AuthorId) {
 		keys = append(keys, AuthorKey(e.Key, p.AuthorId))
+	}
+	keys = append(keys, e.authorKeys(p.AuthorId, "", p.AuthorUrl, "", p.PageId)...)
+	for _, a := range p.Coauthors {
+		keys = append(keys, HandleKey(fbref.AddressName(a.Url)))
 	}
 	keys = append(keys, e.sharedOwnerKeys(p)...)
 	for _, l := range append([]string{p.SharedPostUrl}, p.FacebookLinks...) {
@@ -149,39 +187,52 @@ func (e Erased) PostKeys(p *fbv1.Post) [][]byte {
 // stand-in number), its author, the shared post's owner, its co-authors
 // and the accounts it mentions. Links to an erased account go.
 func (e Erased) Post(p *fbv1.Post) {
+	known := e.authorKeys(p.AuthorId, "", p.AuthorUrl, "", p.PageId)
 	if rep := e.S.Replacement(AccountKey(e.Key, p.PageId)); rep != "" && e.Pages {
 		p.PageId = SyntheticID(rep)
 	}
 	// An entry without a replacement (made before D-098 and not migrated,
 	// or in a test) clears the id instead.
-	if p.AuthorId != "" && !IsReplacement(p.AuthorId) {
-		if k := AuthorKey(e.Key, p.AuthorId); e.S.AuthorSuppressed(k) {
+	if !IsReplacement(p.AuthorId) {
+		if k := e.erased(append([][]byte{AuthorKey(e.Key, p.AuthorId)}, known...)); k != nil {
 			p.AuthorId, p.AuthorName, p.AuthorUrl = e.S.Replacement(k), "", ""
 		}
 	}
 	e.share(p)
-	p.Coauthors = ReplaceActors(e.S, p.Coauthors, ActorKeys(e.Key, p.Coauthors))
+	p.Coauthors = ReplaceActors(e.S, p.Coauthors, e.actorKeys(p.Coauthors))
 	ReplaceMentions(e.S, p.TextRanges, MentionedKeys(e.Key, p.TextRanges))
 }
 
 // CommentKeys returns the keys Comment looks up: the page's, the author's
-// (its author key) and the mentioned people's.
+// (its author key, address name and picture) and the mentioned people's.
 func (e Erased) CommentKeys(c *fbv1.Comment) [][]byte {
-	keys := [][]byte{AccountKey(e.Key, c.PageId), c.GetAuthor().GetAuthorKey()}
+	a := c.GetAuthor()
+	keys := append([][]byte{AccountKey(e.Key, c.PageId), a.GetAuthorKey()},
+		e.authorKeys(a.GetId(), a.GetName(), a.GetUrl(), a.GetAvatarUrl(), c.PageId)...)
 	return append(keys, MentionedKeys(e.Key, c.TextRanges)...)
 }
 
 // Comment replaces erased accounts in a comment: its page, its author and
 // the people it mentions. A comment redacted before D-098 stays as it is.
+//
+// An erased person comes back under an ID nobody has named yet (D-127), so
+// an author is also known by their address name, or by their picture and
+// display name together. Such a comment keeps nothing of that ID: its
+// author key is the replacement's.
 func (e Erased) Comment(c *fbv1.Comment) {
+	a := c.GetAuthor()
+	known := e.authorKeys(a.GetId(), a.GetName(), a.GetUrl(), a.GetAvatarUrl(), c.PageId)
 	if rep := e.S.Replacement(AccountKey(e.Key, c.PageId)); rep != "" && e.Pages {
 		c.PageId = SyntheticID(rep)
 	}
 	if c.Redacted {
 		return
 	}
-	if k := c.GetAuthor().GetAuthorKey(); e.S.AuthorSuppressed(k) {
+	if k := a.GetAuthorKey(); e.S.AuthorSuppressed(k) {
 		ReplaceAuthor(c, e.S.Replacement(k))
+	} else if rep := e.S.Replacement(e.erased(known)); rep != "" && !IsReplacement(a.GetId()) {
+		ReplaceAuthor(c, rep)
+		c.Author.AuthorKey = AuthorKey(e.Key, rep)
 	}
 	ReplaceMentions(e.S, c.TextRanges, MentionedKeys(e.Key, c.TextRanges))
 }

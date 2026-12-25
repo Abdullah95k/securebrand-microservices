@@ -292,9 +292,9 @@ func (r *renderer) comment(w *World, post *Post, c *Comment, withInline bool) ob
 			}
 		}
 	}
-	author := obj{"__typename": "User", "id": strconv.FormatInt(c.Author.ID, 10), "name": c.Author.Name,
-		"url": r.base + "/" + c.Author.Vanity, "is_verified": c.Author.Verified,
-		"profile_picture_depth_0": obj{"uri": r.base + "/media/avatar_" + strconv.FormatInt(c.Author.ID, 10) + ".jpg"}}
+	author := obj{"__typename": "User", "id": c.Author.id(), "name": c.Author.Name,
+		"url": c.Author.link(r.base), "is_verified": c.Author.Verified,
+		"profile_picture_depth_0": obj{"uri": r.base + "/media/" + c.Author.picture()}}
 	if c.IsOP {
 		author["__typename"] = "Page"
 	}

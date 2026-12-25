@@ -9,7 +9,6 @@ package contract
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +19,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/fb/fbref"
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 	"github.com/abdullah95k/securebrand-microservices/internal/relevance"
 )
@@ -248,31 +248,13 @@ func refType(t string) contentv1.AccountType {
 	return contentv1.AccountType_ACCOUNT_TYPE_UNSPECIFIED
 }
 
-// handleOf is the vanity a facebook.com profile link names ("" for a
-// numeric profile link, or a link that isn't a profile's).
-func handleOf(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || !strings.HasSuffix(strings.ToLower(u.Hostname()), "facebook.com") {
-		return ""
-	}
-	seg := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(seg) != 1 || seg[0] == "" || strings.Contains(seg[0], ".php") || notHandles[strings.ToLower(seg[0])] {
-		return ""
-	}
-	return seg[0]
-}
-
-// notHandles are first path segments that aren't an account's vanity.
-var notHandles = map[string]bool{"people": true, "pages": true, "groups": true, "watch": true, "events": true,
-	"photo": true, "photos": true, "story": true, "share": true, "reel": true, "hashtag": true, "search": true}
-
 // ref is an account named on an item, with everything fbs read of it. An
 // erased account (D-098) is its replacement ID alone.
 func ref(id, name, link, typename, picture string, verified *bool) *contentv1.AccountRef {
 	if gdpr.IsReplacement(id) {
 		return &contentv1.AccountRef{Platform: Platform, Id: id, Type: refType(typename)}
 	}
-	r := &contentv1.AccountRef{Platform: Platform, DisplayName: name, Url: link, Handle: handleOf(link),
+	r := &contentv1.AccountRef{Platform: Platform, DisplayName: name, Url: link, Handle: fbref.Handle(link),
 		PictureUrl: picture, Verified: verified, Type: refType(typename)}
 	if id != "" {
 		r.Id, r.NativeId = AccountID(id), id

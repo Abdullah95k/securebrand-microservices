@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,8 +38,34 @@ func DefaultSpec() Spec {
 type Author struct {
 	ID       int64
 	Name     string
-	Vanity   string
+	Vanity   string // or a whole link
 	Verified bool
+	// Code is the ID a visitor sees in place of ID, when set: Facebook gives
+	// commenters a new one ("pfbid...") almost every day.
+	Code string
+	// Picture is the file name of the profile picture (one by ID when empty).
+	Picture string
+}
+
+func (a Author) id() string {
+	if a.Code != "" {
+		return a.Code
+	}
+	return strconv.FormatInt(a.ID, 10)
+}
+
+func (a Author) link(base string) string {
+	if strings.Contains(a.Vanity, "://") {
+		return a.Vanity
+	}
+	return base + "/" + a.Vanity
+}
+
+func (a Author) picture() string {
+	if a.Picture != "" {
+		return a.Picture
+	}
+	return "avatar_" + strconv.FormatInt(a.ID, 10) + ".jpg"
 }
 
 type MediaItem struct {
@@ -562,6 +589,18 @@ func (w *World) HideComment(id int64, hidden bool) error {
 		return fmt.Errorf("fakefb: no top-level comment %d", id)
 	}
 	c.Hidden = hidden
+	return nil
+}
+
+// ChangeAuthor changes how the author of a comment is shown on it.
+func (w *World) ChangeAuthor(commentID int64, f func(*Author)) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	c, ok := w.comments[commentID]
+	if !ok {
+		return fmt.Errorf("fakefb: no comment %d", commentID)
+	}
+	f(&c.Author)
 	return nil
 }
 

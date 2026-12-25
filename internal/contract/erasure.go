@@ -8,6 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/abdullah95k/securebrand-microservices/internal/fb/fbref"
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 )
 
@@ -134,16 +137,18 @@ func dedupeComments(created []time.Time, posts, ids []int64) ([]time.Time, []int
 // and it is sent for every one: a retried pass no longer finds the row the
 // first try deleted, and consumers may hold one fbs's database doesn't (the
 // pilot's).
-func (r *Erasures) Tombstone(ctx context.Context, account int64, refs []string) error {
+func (r *Erasures) Tombstone(ctx context.Context, accounts []int64, refs []string) error {
 	var ids, prefixes []string
-	if account > 0 {
-		ids = append(ids, AccountID(strconv.FormatInt(account, 10)))
-	}
 	for _, ref := range refs {
 		var native string
 		switch {
 		case strings.HasPrefix(ref, "id:"):
 			native = strings.TrimPrefix(ref, "id:")
+			if fbref.ID(native) == "" {
+				// A commenter's code: never a candidate or an account of its
+				// own, and one person may have thousands.
+				continue
+			}
 		case strings.HasPrefix(ref, "v:"):
 			native = strings.TrimPrefix(ref, "v:")
 		default:
@@ -153,11 +158,14 @@ func (r *Erasures) Tombstone(ctx context.Context, account int64, refs []string) 
 			prefixes = append(prefixes, p)
 		}
 	}
-	if len(ids) > 0 {
-		recs := r.Pub.tombstones(ids[0], TopicAccount, TopicAccountSnapshot)
-		post := PostID(account)
+	var recs []*kgo.Record
+	for _, n := range accounts {
+		id, post := AccountID(strconv.FormatInt(n, 10)), PostID(n)
+		recs = append(recs, r.Pub.tombstones(id, TopicAccount, TopicAccountSnapshot)...)
 		recs = append(recs, r.Pub.tombstones(post, TopicPost, TopicMetrics, TopicComment)...)
-		ids = append(ids, post, coverageGate+post)
+		ids = append(ids, id, post, coverageGate+post)
+	}
+	if len(recs) > 0 {
 		if err := r.Pub.Producer.ProduceSync(ctx, recs...); err != nil {
 			return err
 		}

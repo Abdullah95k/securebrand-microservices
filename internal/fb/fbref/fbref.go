@@ -164,3 +164,70 @@ func InLink(link string) []string {
 	}
 	return out
 }
+
+// code is the ID Facebook gives a commenter in place of the number, a new
+// one almost every day. A post's code looks the same.
+var code = regexp.MustCompile(`pfbid[0-9A-Za-z]{4,}`)
+
+// Code is the reference of an account by such a code, "id:pfbid...", with
+// its capitals (two codes may differ in them alone); "" for anything else.
+func Code(s string) string {
+	if s == "" || code.FindString(s) != s {
+		return ""
+	}
+	return "id:" + s
+}
+
+// CodesIn returns the references of the codes written in s, once each.
+func CodesIn(s string) []string {
+	var out []string
+	for _, c := range code.FindAllString(s, -1) {
+		if ref := "id:" + c; !slices.Contains(out, ref) {
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
+// Handle is the address name a facebook.com profile link holds, as written
+// ("" for a link by number, or one that isn't a profile's).
+func Handle(link string) string {
+	u, err := url.Parse(link)
+	if err != nil || u.Host == "" || !strings.HasSuffix(strings.ToLower(u.Hostname()), "facebook.com") {
+		return ""
+	}
+	seg := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(seg) != 1 || seg[0] == "" || strings.Contains(seg[0], ".php") || notHandles[strings.ToLower(seg[0])] {
+		return ""
+	}
+	return seg[0]
+}
+
+// notHandles are first path segments that aren't an account's address name.
+var notHandles = map[string]bool{"people": true, "pages": true, "groups": true, "watch": true, "events": true,
+	"photo": true, "photos": true, "story": true, "share": true, "reel": true, "hashtag": true, "search": true}
+
+// AddressName is Handle for telling people apart: "" too for a number or a
+// code in the name's place, which every account may have.
+func AddressName(link string) string {
+	h := Handle(link)
+	if h == "" || Code(h) != "" || strings.Trim(h, "0123456789") == "" || strings.Trim(h, ".") == "" {
+		return ""
+	}
+	return h
+}
+
+// Picture is the file name of a person's own picture, from its link; "" for
+// a link without one and for the picture Facebook shows for people without
+// their own: one of its site's files, or a file in the folder it keeps
+// those pictures in. (That one goes by the folder's name as seen in links,
+// which Facebook doesn't document. An erasure's look-up doesn't rely on it:
+// it also leaves out a picture that several people have.)
+func Picture(link string) string {
+	u, err := url.Parse(link)
+	if err != nil || strings.HasPrefix(strings.ToLower(u.Hostname()), "static.") ||
+		strings.Contains(u.Path, "/rsrc.php/") || strings.Contains(u.Path, "/t1.30497-") {
+		return ""
+	}
+	return parse.ImageFile(link)
+}

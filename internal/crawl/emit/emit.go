@@ -91,6 +91,9 @@ func (e *Emitter) Post(ctx context.Context, b *kafka.Batch, src Source, p *fbv1.
 	if e.Suppression.PageSuppressed(p.PageId) {
 		return nil
 	}
+	if err := e.Suppression.KeepPosts(ctx, p); err != nil {
+		return err
+	}
 	// Erased accounts first: their ids say which links go with them.
 	e.erased().Post(p)
 	if e.Pseudonymize {
@@ -157,16 +160,20 @@ func (e *Emitter) Privatize(c *fbv1.Comment) bool {
 		gdpr.Redact(c)
 		return false
 	}
+	// A comment already stored under a replacement comes with that as its
+	// author (Suppression.KeepComments).
+	if c.Author != nil && !gdpr.IsReplacement(c.Author.Id) {
+		c.Author.AuthorKey = gdpr.AuthorKey(e.HMACKey, c.Author.Id)
+	}
+	// Erased accounts first: the author's name, link and picture tell an
+	// erased person under a new ID.
+	e.erased().Comment(c)
 	if e.Pseudonymize {
 		gdpr.ScrubMentions(c.TextRanges)
-	}
-	if c.Author != nil {
-		c.Author.AuthorKey = gdpr.AuthorKey(e.HMACKey, c.Author.Id)
-		if e.Pseudonymize {
-			c.Author.Id, c.Author.Name, c.Author.Url, c.Author.AvatarUrl = "", "", "", ""
+		if a := c.Author; a != nil && !gdpr.IsReplacement(a.Id) {
+			a.Id, a.Name, a.Url, a.AvatarUrl = "", "", "", ""
 		}
 	}
-	e.erased().Comment(c)
 	return true
 }
 

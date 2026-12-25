@@ -155,7 +155,7 @@ func TestErasuresRepublishAndTombstone(t *testing.T) {
 	if n, err := r.Republish(ctx, &ch, time.Now()); err != nil || n != 0 {
 		t.Fatalf("republished again: %d %v", n, err)
 	}
-	if err := r.Tombstone(ctx, 1001, []string{"id:1001", "v:examplepage"}); err != nil {
+	if err := r.Tombstone(ctx, []int64{1001}, []string{"id:1001", "v:examplepage"}); err != nil {
 		t.Fatal(err)
 	}
 

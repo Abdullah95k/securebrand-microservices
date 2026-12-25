@@ -135,6 +135,52 @@ func TestScrubVarsAndStreams(t *testing.T) {
 	}
 }
 
+// An erased person under an ID that isn't on the list (D-127): their object
+// is known by its address name or by its picture and display name, and that
+// ID goes from the rest of the response, wherever it stands.
+func TestScrubPersonUnderANewID(t *testing.T) {
+	key := []byte(testKey)
+	sc := testScrubber()
+	const pic = "https://scontent.example/v/t39.30808-1/one_n.jpg"
+	sc.Supp.AddReplacement(gdpr.AuthorKey(key, "pfbid0OnTheList"), rep, 0)
+	sc.Supp.AddReplacement(gdpr.HandleKey("Ahmad.Demo"), rep, 0)
+	sc.Supp.AddReplacement(gdpr.PictureKey(key, pic, "Ahmad Demo"), rep, 0)
+	for _, tc := range []struct{ name, in, want string }{
+		{"a code on the list",
+			`{"author":{"__typename":"User","id":"pfbid0OnTheList","name":"N"},"actor":"pfbid0OnTheList","link":"https://www.facebook.com/people/N/pfbid0OnTheList/","other":"pfbid0onthelist"}`,
+			`{"author":{"__typename":"User","id":"` + rep + `"},"actor":"` + rep + `","link":"` + rep + `","other":"pfbid0onthelist"}`},
+		{"the address name, in a link and as a username",
+			`{"actor":"pfbid0New","author":{"__typename":"User","id":"pfbid0New","name":"N","url":"https://www.facebook.com/ahmaddemo"},"username":"ahmad.demo"}`,
+			`{"actor":"` + rep + `","author":{"__typename":"User","id":"` + rep + `"},"username":"` + rep + `"}`},
+		{"the picture and the display name",
+			`[{"actor":"` + otherID + `"},{"author":{"__typename":"User","id":"` + otherID + `","name":"Ahmad Demo","profile_picture_depth_0":{"uri":"` + pic + `?x=1"}}}]`,
+			`[{"actor":"` + rep + `"},{"author":{"__typename":"User","id":"` + rep + `"}}]`},
+		{"the picture with another name",
+			`{"author":{"__typename":"User","id":"` + otherID + `","name":"Someone Else","profile_picture_depth_0":{"uri":"` + pic + `"}}}`,
+			`{"author":{"__typename":"User","id":"` + otherID + `","name":"Someone Else","profile_picture_depth_0":{"uri":"` + pic + `"}}}`},
+	} {
+		l := Line{Body: json.RawMessage(tc.in)}
+		o := sc.Line(&l)
+		jsonEq(t, l.Body, tc.want)
+		if (o == Rewritten) != (tc.in != tc.want) {
+			t.Errorf("%s: outcome %d", tc.name, o)
+		}
+	}
+	l := Line{Vars: map[string]any{"id": "pfbid0New"}, Text: `{"a":"pfbid0New"}` + "\n" + `{"author":{"id":"pfbid0New","name":"N","url":"https://www.facebook.com/ahmad.demo"}}`}
+	if o := sc.Line(&l); o != Rewritten || l.Text != `{"a":"`+rep+`"}`+"\n"+`{"author":{"id":"`+rep+`"}}` {
+		t.Errorf("a stream: %d, %s", o, l.Text)
+	}
+	for name, text := range map[string]string{
+		"a code":          `<html><a href="https:\/\/www.facebook.com\/people\/N\/pfbid0OnTheList\/">x</a></html>`,
+		"an address name": `<html><script>{"vanity":"ahmaddemo"}</script></html>`,
+	} {
+		l := Line{Text: text}
+		if o := sc.Line(&l); o != Dropped {
+			t.Errorf("a page load with %s: outcome %d", name, o)
+		}
+	}
+}
+
 func TestScrubDrops(t *testing.T) {
 	sc := testScrubber()
 	for name, l := range map[string]Line{

@@ -24,7 +24,7 @@ import (
 const TopicErasureOutcomes = "lifecycle.erasure_outcomes.v1"
 
 // ErasureOutcomes answers the platform's erasure requests (D-098, contracts
-// v1.15.0), so that the portal can tell a person their data is gone. An
+// v1.18.0), so that the portal can tell a person their data is gone. An
 // answer goes out only in apply mode, and only once the request is over:
 //
 //   - done, or nothing held: after its second pass (which ends once all it
@@ -35,7 +35,9 @@ const TopicErasureOutcomes = "lifecycle.erasure_outcomes.v1"
 // A request that failed on errors after every try gets none: no answer
 // means "not yet". An answer that can't be delivered is tried again, and
 // the request counts as unanswered until it is. No answer, and no log, says
-// whom a request names.
+// whom a request names. An answer carries the person's further IDs that fbs
+// found and the request did not name (D-127): the platform sends the request
+// again with them, and that is answered anew.
 type ErasureOutcomes struct {
 	Pub  *Publisher
 	Mode string
@@ -64,6 +66,8 @@ func (o *ErasureOutcomes) answer(ctx context.Context) (int, error) {
 		request         string
 		status, refusal string
 		held            bool
+		found           []string
+		record          []byte
 		finished        time.Time
 	}
 	// Sweeps clean the raw files of every erased account at once: when one
@@ -77,6 +81,7 @@ func (o *ErasureOutcomes) answer(ctx context.Context) (int, error) {
 		SELECT id, request_id, status, coalesce(refusal, ''),
 			held OR $1 AND EXISTS (SELECT FROM raw_erasure_sweeps s WHERE coalesce(s.finished_at >= r.created_at, true)
 				AND s.lines_rewritten + s.lines_dropped > 0),
+			ARRAY(SELECT jsonb_array_elements_text(input->'found')), record_hash,
 			CASE WHEN $1 THEN greatest(completed_at, raw_done_at) ELSE completed_at END AS finished
 		FROM r WHERE over AND outcome_sent_at IS NULL
 			AND NOT EXISTS (SELECT FROM r x WHERE x.request_id = r.request_id AND NOT x.over)
@@ -85,7 +90,7 @@ func (o *ErasureOutcomes) answer(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	due, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (a answer, err error) {
-		return a, row.Scan(&a.id, &a.request, &a.status, &a.refusal, &a.held, &a.finished)
+		return a, row.Scan(&a.id, &a.request, &a.status, &a.refusal, &a.held, &a.found, &a.record, &a.finished)
 	})
 	if err != nil {
 		return 0, err
@@ -93,7 +98,7 @@ func (o *ErasureOutcomes) answer(ctx context.Context) (int, error) {
 	sent := 0
 	var refused error
 	for _, a := range due {
-		m := gdpr.Outcome(a.request, a.refusal, a.held, a.finished)
+		m := gdpr.Outcome(a.request, a.refusal, a.held || len(a.found) > 0, a.found, a.finished)
 		if conformance.ErasureOutcome(m, conformance.Options{Production: o.Pub.Production}) != nil {
 			// Checked when the request came in; what the check says may quote it.
 			refused = errors.New("contract: an answer to an erasure request fails the contract's checks; not sent")
@@ -112,7 +117,8 @@ func (o *ErasureOutcomes) answer(ctx context.Context) (int, error) {
 			return sent, fmt.Errorf("contract: an answer to an erasure request was not delivered: %w", err)
 		}
 		// Not one that was queued again meanwhile.
-		if _, err := o.Pub.DB.Exec(ctx, `UPDATE erasure_requests SET outcome_sent_at = now() WHERE id = $1 AND status = $2`, a.id, a.status); err != nil {
+		if _, err := o.Pub.DB.Exec(ctx, `UPDATE erasure_requests SET outcome_sent_at = now()
+			WHERE id = $1 AND status = $2 AND record_hash IS NOT DISTINCT FROM $3`, a.id, a.status, a.record); err != nil {
 			return sent, err
 		}
 		sent++
