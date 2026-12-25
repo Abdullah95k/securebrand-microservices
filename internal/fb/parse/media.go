@@ -174,9 +174,18 @@ func AuthorPicture(a *fbv1.Author) *fbv1.Media {
 // monitored page's (a commenter's).
 const OwnerAccount = "account"
 
-// imageFileID is the file name of a picture's link, without its query: the
-// part of an fbcdn link that changes only when the picture does.
+// imageFileID is the media ID of a picture by its file (ImageFile).
 func imageFileID(raw string) string {
+	f := ImageFile(raw)
+	if f == "" {
+		return ""
+	}
+	return "image:" + f
+}
+
+// ImageFile is the file name of a picture's link, without its query: the
+// part of an fbcdn link that changes only when the picture does.
+func ImageFile(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return ""
@@ -185,5 +194,5 @@ func imageFileID(raw string) string {
 	if base == "" || base == "." || base == "/" {
 		return ""
 	}
-	return "image:" + base
+	return base
 }

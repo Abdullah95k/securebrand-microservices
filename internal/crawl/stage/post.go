@@ -333,6 +333,15 @@ func cloneScope(sc *taskv1.PostScope) *taskv1.PostScope {
 func emitComments(ctx context.Context, d *Deps, b *kafka.Batch, t *taskv1.Task, src emit.Source, res parse.CommentsResult,
 	watermark, newSince time.Time, st *checkpoint.State, c map[string]int64) (int, int, error) {
 	older := 0
+	// A comment stored under a replacement stays under it, whatever ID its
+	// author has today (D-127).
+	cms := make([]*fbv1.Comment, len(res.Comments))
+	for i, cb := range res.Comments {
+		cms[i] = cb.Comment
+	}
+	if err := d.Emit.Suppression.KeepComments(ctx, cms...); err != nil {
+		return 0, 0, err
+	}
 	for _, cb := range res.Comments {
 		cm := cb.Comment
 		if cm.CreatedAt != nil {

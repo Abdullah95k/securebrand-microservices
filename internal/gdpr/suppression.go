@@ -16,9 +16,11 @@ import (
 	"sync"
 	"time"
 
+	contracts "github.com/abdullah95k/securebrand-contracts"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/fb/fbref"
 )
 
 // AuthorKey is the stable pseudonymous key of a Facebook author id.
@@ -31,18 +33,53 @@ func AuthorKey(secret []byte, authorID string) []byte {
 	return m.Sum(nil)
 }
 
+// HandleKey is the suppression key of an address name (facebook.com/<name>):
+// the hash the platform sends with a request (D-127), so capitals and dots
+// don't count. nil without a name.
+func HandleKey(name string) []byte {
+	k, _ := hex.DecodeString(contracts.FacebookHandleSHA256(name))
+	if len(k) == 0 {
+		return nil
+	}
+	return k
+}
+
+// PictureKey is the suppression key of a person's own profile picture with
+// the display name next to it: a keyed hash of its file name and that name,
+// so neither is kept. nil without one of them, and for the picture Facebook
+// shows for people without their own.
+func PictureKey(secret []byte, link, name string) []byte {
+	return pictureKey(secret, picture{fbref.Picture(link), displayName(name)})
+}
+
+// picture is a profile picture's file name and the display name next to it.
+type picture struct{ File, Name string }
+
+func pictureKey(secret []byte, p picture) []byte {
+	if p.File == "" || p.Name == "" {
+		return nil
+	}
+	return AuthorKey(secret, "picture|"+p.File+"|"+p.Name)
+}
+
+// displayName is a display name for comparing: spaces don't count.
+func displayName(s string) string { return strings.Join(strings.Fields(s), " ") }
+
 // Suppression is the in-memory set of erased accounts and pages.
 //
 // An erased account (D-098; subject type "author", keyed by its AuthorKey)
 // maps to its replacement ID, "fb:account:erased:<random>": its content is
 // kept, with that ID in place of the account's, and nothing describing it
-// (name, handle, picture, profile) is stored or sent. A page erased before
+// (name, handle, picture, profile) is stored or sent. A person comes back
+// under another ID (D-127), so their address name (subject type "handle",
+// HandleKey) and their picture with their display name ("picture",
+// PictureKey) map to it too. A page erased before
 // D-098 (subject type "page", by id) had its content deleted, and nothing
 // of it is stored again.
 type Suppression struct {
 	pool    *pgxpool.Pool
 	mu      sync.RWMutex
-	authors map[string]string // hex AuthorKey -> replacement ID
+	authors map[string]string // hex AuthorKey, HandleKey or PictureKey -> replacement ID
 	pages   map[int64]bool
 	// synthetic maps the stand-in number of an erased account (SyntheticID)
 	// to its replacement ID.
@@ -53,8 +90,8 @@ func NewSuppression(pool *pgxpool.Pool) *Suppression {
 	return &Suppression{pool: pool, authors: map[string]string{}, pages: map[int64]bool{}, synthetic: map[int64]string{}}
 }
 
-// AuthorSuppressed reports whether the account with this AuthorKey is
-// erased.
+// AuthorSuppressed reports whether the account with this AuthorKey (or
+// HandleKey, or PictureKey) is erased.
 func (s *Suppression) AuthorSuppressed(key []byte) bool {
 	if s == nil || len(key) == 0 {
 		return false
@@ -111,7 +148,7 @@ func (s *Suppression) PageSuppressed(id int64) bool {
 // add records one suppression row.
 func (s *Suppression) add(typ, key, replacement string, synthetic *int64) {
 	switch typ {
-	case "author":
+	case "author", "handle", "picture":
 		s.authors[key] = replacement
 		if synthetic != nil && replacement != "" {
 			s.synthetic[*synthetic] = replacement
@@ -125,12 +162,26 @@ func (s *Suppression) add(typ, key, replacement string, synthetic *int64) {
 
 const suppressionCols = `subject_type, subject_key, coalesce(replacement_id, ''), synthetic_id`
 
+// handleSQL is HandleKey in hex, in SQL, of the name in expr.
+func handleSQL(expr string) string {
+	return `encode(sha256(convert_to('fb|handle|' || replace(lower(` + expr + `), '.', ''), 'UTF8')), 'hex')`
+}
+
+// collectedNames selects the HandleKeys, in hex, of the pages fbs collects:
+// a person's address name is never compared with such a page (contracts
+// v1.18.0), so while one has it, it finds nobody.
+var collectedNames = `SELECT ` + handleSQL("vanity") + ` FROM pages WHERE scope = '' AND vanity <> ''
+	UNION ALL SELECT ` + handleSQL("substr(page_ref, 3)") + ` FROM page_schedule WHERE page_ref LIKE 'v:%'`
+
+// inUse leaves out the address names a collected page has.
+var inUse = `(subject_type <> 'handle' OR subject_key NOT IN (` + collectedNames + `))`
+
 // Load refreshes the set from Postgres.
 func (s *Suppression) Load(ctx context.Context) error {
 	if s.pool == nil {
 		return nil
 	}
-	rows, err := s.pool.Query(ctx, "SELECT "+suppressionCols+" FROM suppression")
+	rows, err := s.pool.Query(ctx, "SELECT "+suppressionCols+" FROM suppression WHERE "+inUse)
 	if err != nil {
 		return err
 	}

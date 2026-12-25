@@ -180,18 +180,23 @@ type recorder struct {
 	posts, comments []int64
 	accounts        []int64
 	refs            [][]string
+	during          func() // runs once, while a pass republishes
 }
 
 func (r *recorder) Republish(_ context.Context, ch *Changed, _ time.Time) (int, error) {
 	if r.fail != nil {
 		return 0, r.fail
 	}
+	if f := r.during; f != nil {
+		r.during = nil
+		f()
+	}
 	r.posts, r.comments = append(r.posts, ch.PostIDs...), append(r.comments, ch.CommentIDs...)
 	return len(ch.PostIDs) + len(ch.CommentIDs), nil
 }
 
-func (r *recorder) Tombstone(_ context.Context, account int64, refs []string) error {
-	r.accounts, r.refs = append(r.accounts, account), append(r.refs, refs)
+func (r *recorder) Tombstone(_ context.Context, accounts []int64, refs []string) error {
+	r.accounts, r.refs = append(r.accounts, accounts...), append(r.refs, refs)
 	return nil
 }
 

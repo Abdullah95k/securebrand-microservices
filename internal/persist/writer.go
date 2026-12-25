@@ -294,12 +294,20 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 			if err != nil {
 				return err
 			}
+			if err := gdpr.KeepPosts(ctx, tx, posts...); err != nil {
+				return err
+			}
 			rows := make([][]any, 0, len(posts))
 			var relIDs []int64
 			var relScores []float32
 			for i, p := range posts {
 				if !sup.PageSuppressed(p.PageId) {
 					w.erased(sup).Post(p)
+					if w.Mentions != nil && !sup.Empty() {
+						// Without the accounts just taken out: known by
+						// name, their ID isn't on the list.
+						evs[p.PostId] = w.recentMentions(mentions.PostEvents(p, rels[i]))
+					}
 					rows = append(rows, postRow(p))
 					stored = append(stored, p)
 					relIDs, relScores = append(relIDs, p.PostId), append(relScores, float32(rels[i]))
@@ -538,6 +546,9 @@ func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
 			if err != nil {
 				return err
 			}
+			if err := gdpr.KeepComments(ctx, tx, cs...); err != nil {
+				return err
+			}
 			rows := make([][]any, 0, len(cs))
 			var dels []*fbv1.Comment
 			authors := map[string][]any{}
@@ -546,13 +557,16 @@ func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
 					continue
 				}
 				w.erased(sup).Comment(c)
+				if w.Mentions != nil && !sup.Empty() {
+					evs[c.CommentId] = w.recentMentions(mentions.CommentEvents(c, *w.Mentions))
+				}
 				stored = append(stored, c)
 				if c.Status == fbv1.CommentStatus_COMMENT_STATUS_DELETED {
 					dels = append(dels, c)
 					continue
 				}
 				rows = append(rows, commentRow(c))
-				if a := c.Author; a != nil && len(a.AuthorKey) > 0 && !c.Redacted && !sup.AuthorSuppressed(a.AuthorKey) {
+				if a := c.Author; a != nil && len(a.AuthorKey) > 0 && !c.Redacted && !sup.AuthorSuppressed(a.AuthorKey) && !gdpr.IsReplacement(a.Id) {
 					seen := observed(c.Obs)
 					authors[string(a.AuthorKey)] = []any{a.AuthorKey, nilIfEmpty(a.Id), nilIfEmpty(a.Name), nilIfEmpty(a.Url),
 						nilIfEmpty(a.AvatarUrl), nilIfEmpty(a.Type), a.Verified, seen, seen}

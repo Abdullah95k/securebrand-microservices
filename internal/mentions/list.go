@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,8 +16,8 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/gdpr"
 )
 
-// Suppressed reports an account an erasure covers: a person (by id or by
-// a vanity name recorded at erasure) or a page. Such accounts are never
+// Suppressed reports an account an erasure covers: a person (by id, or by
+// their address name) or a page. Such accounts are never
 // recorded, checked or added again.
 func Suppressed(s *gdpr.Suppression, key []byte, ref string, id int64) bool {
 	if s == nil {
@@ -25,7 +26,7 @@ func Suppressed(s *gdpr.Suppression, key []byte, ref string, id int64) bool {
 	if id == 0 {
 		id = RefID(ref)
 	}
-	if s.AuthorSuppressed(gdpr.RefKey(key, ref)) {
+	if slices.ContainsFunc(gdpr.RefKeys(key, ref), s.AuthorSuppressed) {
 		return true
 	}
 	return id != 0 && (s.PageSuppressed(id) || s.AuthorSuppressed(gdpr.AuthorKey(key, strconv.FormatInt(id, 10))))
@@ -34,7 +35,7 @@ func Suppressed(s *gdpr.Suppression, key []byte, ref string, id int64) bool {
 // SuppressionKeys returns the author keys Suppressed looks up for an
 // account (for gdpr.Lookup and gdpr.Guard).
 func SuppressionKeys(key []byte, ref string, id int64) [][]byte {
-	keys := [][]byte{gdpr.RefKey(key, ref)}
+	keys := gdpr.RefKeys(key, ref)
 	if id == 0 {
 		id = RefID(ref)
 	}

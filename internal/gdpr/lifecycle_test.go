@@ -15,6 +15,11 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/testenv"
 )
 
+// take takes a record sent now.
+func (l *Lifecycle) take(ctx context.Context, value []byte) (string, error) {
+	return l.takeAt(ctx, value, time.Now())
+}
+
 func erasureRecord(platform string, st lifecyclev1.SubjectType, subject, rep string) []byte {
 	return erasureRequest(uuid.NewString(), platform, st, subject, rep)
 }
@@ -210,6 +215,9 @@ func TestLifecycleRequestsForOneAccount(t *testing.T) {
 			t.Fatalf("take = %q (%v), want %q", got, err, want)
 		}
 	}
+	// The person's own entry on the list (a replacement has one, too).
+	const listed = `SELECT count(*) FROM suppression WHERE replacement_id = $1 AND subject_key = $2`
+	person := hexKey(AuthorKey(key, "100001"))
 	is := func(id, want string) {
 		t.Helper()
 		check(t, db, 1, query{`SELECT count(*) FROM erasure_requests WHERE request_id = $1 AND status || ' ' || passes = $2`, []any{id, want}})
@@ -222,11 +230,12 @@ func TestLifecycleRequestsForOneAccount(t *testing.T) {
 	pass(t, db, e)
 	is("er-1", "done 2")
 	is("er-2", "pending 0")
-	check(t, db, 1, query{`SELECT count(*) FROM suppression WHERE replacement_id = $1`, []any{rep1}})
+	check(t, db, 1, query{listed, []any{rep1, person}})
 	pass(t, db, e)
 	pass(t, db, e)
 	is("er-2", "done 2")
-	check(t, db, 1, query{`SELECT count(*) FROM suppression WHERE replacement_id = $1`, []any{rep2}})
+	check(t, db, 1, query{listed, []any{rep2, person}})
+	check(t, db, 0, query{`SELECT count(*) FROM suppression WHERE replacement_id = $1`, []any{rep1}})
 
 	run(t, db, query{`UPDATE erasure_requests SET outcome_sent_at = now()`, nil})
 	take(first, "replay")
@@ -272,7 +281,7 @@ func TestReplacementTaken(t *testing.T) {
 		query{`SELECT count(*) FROM erasure_requests WHERE request_id = 'er-2' AND status = 'failed' AND refusal = 'replacement_taken'
 			AND completed_at IS NOT NULL AND input = '{}'`, nil},
 		query{`SELECT count(*) FROM comment_authors`, nil},
-		query{`SELECT count(*) FROM suppression`, nil})
+		query{`SELECT count(*) FROM suppression WHERE subject_key <> $1`, []any{hexKey(AuthorKey(key, rep))}})
 	check(t, db, 2, query{`SELECT count(*) FROM erasure_requests WHERE status = 'done' AND refusal IS NULL AND NOT held`, nil})
 }
 

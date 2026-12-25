@@ -364,8 +364,11 @@ platform's account or a person known only by face is counted and left.
 is changed or stored about them (the topic is read by group
 `fbs-erasure-record`). The platform switches every service to `apply` in
 one change; group `fbs-erasure` then reads the topic from the start, so no
-request is missed. A request seen again is not carried out twice: it is
-answered again (below), and one that failed is tried again. A second
+request is missed. A record seen again is not carried out twice: it is
+answered again (below), and one that failed is tried again. A request sent
+again (the same `request_id` in a newer record, with more of the person's IDs
+or to have it done once more) is carried out and answered again, also when it
+arrives while a pass runs. An older record never undoes a newer one. A second
 request for the same account waits for the first and is carried out too; its
 replacement is the one that stays.
 
@@ -373,8 +376,8 @@ In `apply`, the scheduler leader runs each request twice,
 `privacy.erasure_second_pass` (10m) apart, to catch what was in flight. A
 pass:
 
-- records the account's keyed hashes (its id's, and those of the handles it
-  is known by) in `suppression`, mapped to the replacement and its stand-in
+- records the account's keyed hashes (those of its ids, handles and
+  pictures) in `suppression`, mapped to the replacement and its stand-in
   number (a negative id, where a column needs a number). From the commit,
   the crawlers (within `crawler.suppression_refresh`) and the persister
   (on every write) store and send its content under the replacement, never
@@ -416,15 +419,49 @@ pass:
   that fails retries the pass; the contract backfill also sends what differs.
 
 After the second pass the request is `done`, keeps only the replacement and
-the keyed hash (the id, links and handles it named are dropped), and an
+the keyed hash (the ids, links and handles it named are dropped), and the
+IDs it found that its record did not name, for the answer. An
 `fb.erasure.v1` event (by keyed hash) goes out. Logs and metrics carry
 counts and the request ID, never whom it erases. Pages and comments
 erased before D-098 stay as they were (deleted, or redacted).
 
-**An account known by a handle only.** Its ID is looked up by the handle
-among the accounts checked and the pages, and else in the profile links
-stored with commenters and with posts' authors. When those show that the
-handle changed hands, the account seen with it last is the one erased.
+**Every ID of a person (D-127, contracts v1.18.0).** Facebook gives a
+commenter a new ID (a code, `pfbid...`) almost every day. Each pass first
+looks for the person's further IDs, among the authors of comments and of
+posts:
+
+- by address name (`facebook.com/<name>`): the hash the record gives
+  (`subject_handle_sha256`), and the names in the links stored with the IDs
+  already known. Capitals and dots don't count;
+- by the same profile picture file together with the same display name.
+  Never by one of them alone, and never by the picture Facebook shows for
+  people without their own: that one is known by its folder, and besides, a
+  file that commenters of three names or more have is nobody's own.
+
+What it finds can lead to more, so it goes on until nothing is new. A page
+fbs collects is never taken for a person: not by its ID, its name or its
+picture. The subject, the record's further IDs (`subject_aliases`) and all
+that was found are erased together under the one replacement. The first pass
+sends what it changed again; the second does the same for comments stored
+between the first look-up and the cleaning.
+
+Later comments of the person are cleaned at the source. `suppression` holds
+two more kinds: `handle` (the hash of an address name; out of use while a
+page fbs collects has that name) and `picture` (a keyed hash of the picture's
+file name with the display name). The crawlers, the persister and the raw
+files' cleaning apply both. No picture's name is sent or logged; the ones a
+request looks for are kept with it until it is done.
+
+A later reading never puts an author back: a comment or a post stored under a
+replacement stays under it, whatever ID, name or picture its author is shown
+with the next day. The crawler and the persister both see to it.
+
+What this can't find: a person under a new ID with another address name (or
+none) and another picture or display name. The platform's next record can name
+that ID. Mentions in a text go by ID only, since the contract compares names
+with authors: a mention read again under a new ID stays until that ID is
+named. The same goes for a raw response that shows the person with nothing
+known.
 
 **The answer (`lifecycle.erasure_outcomes.v1`, the platform, 22 Dec).** In
 `apply`, with `contract.erasures`, the scheduler leader answers each of the
@@ -450,7 +487,12 @@ person. Key `<request_id>:fbs`, where `request_id` is the platform's own.
   to be corrected and sent again.
 - An answer that can't be delivered is tried again, within a minute. The
   request counts as answered (`outcome_sent_at`) only once Kafka took it.
-- Neither the answer nor a log names the subject or its replacement. A
+- The answer lists the IDs fbs found and the record did not name
+  (`subject_aliases`, at most 5,000). The platform sends the request again
+  with them, and the next answer leaves them out. Of a person with more, the
+  next record finds the rest (the scheduler logs a warning, with the
+  request's ID in fbs only).
+- Otherwise neither the answer nor a log names the subject or its replacement. A
   request whose own reference does (or has none) is carried out and not
   answered; the scheduler logs an error without saying which.
 - With `s3.raw_bucket` set and `privacy.raw_erasure` off, no request is
@@ -516,7 +558,10 @@ What cleaning does to a response:
   D-098 (whose content was deleted).
 
 Accounts are found by keyed hash: every id, username and facebook.com link
-is hashed and looked up in `suppression`; no plain id is kept. Ids written
+is hashed and looked up in `suppression`; no plain id is kept. A person's
+object under an id that isn't there is known by its address name, or by its
+picture and display name, and that id then goes from the whole response.
+Ids written
 inside other ids (a post id that starts with its page's id, base64 graph
 ids) are left, as they are in the database. A file that is not zstd JSONL
 is left and counted (`failed`); a line that doesn't parse is kept as it is.

@@ -73,3 +73,63 @@ func TestInLink(t *testing.T) {
 		}
 	}
 }
+
+func TestHandle(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://www.facebook.com/Some.Page":                   "Some.Page",
+		"https://m.facebook.com/some.page/":                    "some.page",
+		"https://www.facebook.com/profile.php?id=100000000001": "",
+		"https://www.facebook.com/people/Name/100000000001":    "",
+		"https://www.facebook.com/groups/123":                  "",
+		"https://www.facebook.com/some.page/posts/1":           "",
+		"https://example.com/some.page":                        "",
+		"":                                                     "",
+	} {
+		if got := Handle(in); got != want {
+			t.Errorf("Handle(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestAddressNameAndPicture(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://www.facebook.com/Ahmad.Demo.7":                    "Ahmad.Demo.7",
+		"https://m.facebook.com/ahmaddemo7/?__tn__=x":              "ahmaddemo7",
+		"https://www.facebook.com/100000000001":                    "",
+		"https://www.facebook.com/pfbid0AbcDef":                    "",
+		"https://www.facebook.com/people/Ahmad-Demo/pfbid0AbcDef/": "",
+		"https://www.facebook.com/profile.php?id=100000000001":     "",
+		"https://www.facebook.com/...":                             "",
+		"https://www.facebook.com/ahmad.demo/posts/1":              "",
+	} {
+		if got := AddressName(in); got != want {
+			t.Errorf("AddressName(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for in, want := range map[string]string{
+		"https://scontent-a.xx.example/v/t39.30808-1/1_2_3_n.jpg?stp=c0&oh=x": "1_2_3_n.jpg",
+		"https://scontent-b.yy.example/v/t39.30808-1/1_2_3_n.jpg?oe=y":        "1_2_3_n.jpg",
+		"https://scontent-a.xx.example/v/t1.30497-1/8_9_n.jpg?stp=c0":         "",
+		"https://static.xx.example/rsrc.php/v3/yo/r/x.gif":                    "",
+		"https://www.facebook.com/images/rsrc.php/v3/x.gif":                   "",
+		"https://scontent-a.xx.example/":                                      "",
+		"":                                                                    "",
+	} {
+		if got := Picture(in); got != want {
+			t.Errorf("Picture(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestCodes(t *testing.T) {
+	for in, want := range map[string]string{"pfbid0AbcDef": "id:pfbid0AbcDef", "pfbid0abcdef": "id:pfbid0abcdef",
+		"pfbid": "", "xpfbid0AbcDef": "", "pfbid0Abc-Def": "", "100000000001": "", "": ""} {
+		if got := Code(in); got != want {
+			t.Errorf("Code(%q) = %q, want %q", in, got, want)
+		}
+	}
+	got := CodesIn("https://www.facebook.com/people/A/pfbid0AbcDef/?x=pfbid0AbcDef&y=pfbid1Zzzz")
+	if want := []string{"id:pfbid0AbcDef", "id:pfbid1Zzzz"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("CodesIn = %q, want %q", got, want)
+	}
+}

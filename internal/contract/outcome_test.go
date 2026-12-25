@@ -195,6 +195,73 @@ func TestErasureOutcomes(t *testing.T) {
 	}
 }
 
+// An answer carries the person's further IDs that fbs found and the request
+// did not name (D-127); sent again with them, the request is answered anew,
+// without. A refusal carries none.
+func TestErasureOutcomeNamesFoundIDs(t *testing.T) {
+	db := testenv.Postgres(t)
+	brokers, prefix := testenv.Kafka(t), testenv.TopicPrefix()
+	ctx := context.Background()
+	prod := newProducer(t, brokers, prefix)
+	key := []byte("secret")
+	for _, id := range []string{"pfbid0DemoA", "pfbid0DemoB", "100000000000003"} {
+		exec(t, db, `INSERT INTO comment_authors (author_key, author_id, name, profile_url, first_seen_at, last_seen_at)
+			VALUES ($1, $2, 'N', 'https://www.facebook.com/ahmad.demo', now(), now())`, gdpr.AuthorKey(key, id), id)
+	}
+	pub := &contract.Publisher{DB: db, Producer: prod, Meta: backfillMeta, Production: true}
+	l := &gdpr.Lifecycle{DB: db, HMACKey: key, Mode: gdpr.ModeApply, Production: true}
+	e := &gdpr.Eraser{DB: db, Producer: prod, HMACKey: key, Mode: gdpr.ModeApply, Republisher: &contract.Erasures{Pub: pub, HMACKey: key}}
+	o := &contract.ErasureOutcomes{Pub: pub, Mode: gdpr.ModeApply}
+	rep := gdpr.NewReplacement()
+	sent := 0
+	answer := func(rep string, aliases ...string) string {
+		t.Helper()
+		b, err := proto.Marshal(&lifecyclev1.Erasure{EventId: uuid.NewString(), RequestId: "er-1", Platform: "fb", SubjectType: lifecyclev1.SubjectType_SUBJECT_TYPE_ACCOUNT,
+			SubjectId: "fb:account:pfbid0DemoA", SubjectAliases: aliases, ReplacementId: rep, OwnerOrderRef: "D-098/r1", RequestedAt: timestamppb.Now(),
+			Scope: lifecyclev1.ErasureScope_ERASURE_SCOPE_PERSONAL_DATA})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Handle(ctx, &kgo.Record{Value: b, Timestamp: time.Now()}); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := e.Tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			exec(t, db, `UPDATE erasure_requests SET next_attempt_at = now() - interval '1 second'`)
+		}
+		if worked, err := o.Work(ctx); err != nil || !worked {
+			t.Fatalf("worked %v, %v", worked, err)
+		}
+		rs := records(t, brokers, prod, prefix)[contract.TopicErasureOutcomes]
+		if sent++; len(rs) != sent {
+			t.Fatalf("%d answers, want %d", len(rs), sent)
+		}
+		_ = answers(t, rs[sent-1:], rep, "pfbid0DemoA", "ahmad.demo")
+		m := &lifecyclev1.ErasureOutcome{}
+		if err := proto.Unmarshal(rs[sent-1].Value, m); err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(m.SubjectAliases)
+		return strings.TrimPrefix(m.Result.String(), "ERASURE_RESULT_") + " " + strings.Join(m.SubjectAliases, " ")
+	}
+	if got := answer(rep); got != "DONE fb:account:100000000000003 fb:account:pfbid0DemoB" {
+		t.Errorf("answer: %s", got)
+	}
+	if got := answer(rep, "fb:account:pfbid0DemoB"); got != "DONE fb:account:100000000000003" {
+		t.Errorf("sent again with one of them: %s", got)
+	}
+	if got := answer(rep, "fb:account:pfbid0DemoB", "fb:account:100000000000003"); got != "DONE " {
+		t.Errorf("sent again with both: %s", got)
+	}
+	taken := gdpr.NewReplacement()
+	exec(t, db, `INSERT INTO suppression (subject_type, subject_key, replacement_id) VALUES ('author', 'ab', $1)`, taken)
+	if got := answer(taken, "fb:account:pfbid0DemoB"); got != "REFUSED " {
+		t.Errorf("sent again with another's replacement: %s", got)
+	}
+}
+
 // What is due, and what it says, from the requests and the sweeps stored.
 func TestErasureOutcomesDue(t *testing.T) {
 	db := testenv.Postgres(t)
