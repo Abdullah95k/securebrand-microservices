@@ -14,6 +14,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/app"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
 	"github.com/abdullah95k/securebrand-microservices/internal/contract"
+	"github.com/abdullah95k/securebrand-microservices/internal/crawl/checkpoint"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/rawsink"
 	"github.com/abdullah95k/securebrand-microservices/internal/discovery"
@@ -76,14 +77,15 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 	disp := &dispatch.Dispatcher{DB: db, Jobs: tracker, Producer: producer, BaseURL: cfg.FB.BaseURL}
 	adaptive := &scheduler.Adaptive{DB: db, Cfg: cfg}
 	fin := &scheduler.Finalizer{DB: db, Jobs: tracker, Producer: producer, Timeout: cfg.Scheduler.FinalizeTimeout, Adaptive: adaptive,
-		Deletions: scheduler.DeletionsFrom(cfg)}
+		Deletions: scheduler.DeletionsFrom(cfg), Marks: checkpoint.New(rdb)}
 	planner := &scheduler.Planner{DB: db, Dispatch: disp, Cfg: cfg, Adaptive: adaptive}
 	admin := kadm.NewClient(producer.Client())
 	reaper := &scheduler.Reaper{DB: db, Jobs: tracker, Producer: producer, After: cfg.Scheduler.ReaperAfter, MaxAge: cfg.Scheduler.ReaperMaxAge,
 		Backlog: func(ctx context.Context) (map[int16]int64, error) {
 			return scheduler.TaskBacklog(ctx, admin, cfg.Kafka.TopicPrefix)
 		}}
-	// One coverage record for each page job that ends.
+	// One coverage record for each page job that ends, and one for each post
+	// it read.
 	if cfg.Contract.PublishesCoverage() {
 		pub, err := app.ContractPublisher(cfg, db, version)
 		if err != nil {

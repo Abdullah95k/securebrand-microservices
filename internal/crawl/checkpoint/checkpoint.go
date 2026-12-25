@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"time"
 
@@ -218,6 +219,12 @@ type PostCache struct {
 	// whole (unix; 0 = not known).
 	ReadAt int64 `json:"read_at,omitempty"`
 	FullAt int64 `json:"full_at,omitempty"`
+	// Left: comments were left unread, or may have been, and no reading has
+	// taken the post whole since.
+	Left bool `json:"left,omitempty"`
+	// Answered is Facebook's count in the comments' own last answer (0 =
+	// not known); Reported is the timeline's.
+	Answered int64 `json:"answered,omitempty"`
 }
 
 const cacheTTL = 45 * 24 * time.Hour
@@ -251,6 +258,27 @@ func (s *Store) MarkIncomplete(ctx context.Context, postID int64) error {
 func (s *Store) Incomplete(ctx context.Context, postID int64) string {
 	v, _ := s.r.Get(ctx, "pi:"+strconv.FormatInt(postID, 10)).Result()
 	return v
+}
+
+// IncompleteAmong returns those of the posts that carry a mark.
+func (s *Store) IncompleteAmong(ctx context.Context, postIDs []int64) (map[int64]bool, error) {
+	out := map[int64]bool{}
+	for ids := range slices.Chunk(postIDs, 1000) {
+		keys := make([]string, len(ids))
+		for i, id := range ids {
+			keys[i] = "pi:" + strconv.FormatInt(id, 10)
+		}
+		vs, err := s.r.MGet(ctx, keys...).Result()
+		if err != nil {
+			return nil, err
+		}
+		for i, v := range vs {
+			if v != nil {
+				out[ids[i]] = true
+			}
+		}
+	}
+	return out, nil
 }
 
 var clearMarkScript = redis.NewScript(`

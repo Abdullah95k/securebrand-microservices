@@ -204,6 +204,7 @@ timeline:
 		if d.Jobs.Cancelled(ctx, t.JobId) {
 			return done(map[string]int64{"cancelled": 1})
 		}
+		asked := d.now()
 		tl, walled, stop := d.timelinePage(ctx, t, id, sc.PageId, &st, c)
 		if walled {
 			truncated = "login_wall"
@@ -231,6 +232,7 @@ timeline:
 		c["captions_none"] += cn.none
 		b := d.Producer.NewBatch()
 		var children []*taskv1.Task
+		var empty []int64     // posts Facebook counts no comment on
 		read := len(tl.Posts) // fewer when the job's cap stops the scan
 		for i, pb := range tl.Posts {
 			p := pb.Post
@@ -270,7 +272,9 @@ timeline:
 					children = append(children, child)
 				}
 			} else {
-				_, _ = d.Jobs.SetPost(ctx, t.JobId, p.PostId, created.Unix(), p.GetCommentCount(), state)
+				if collected, _ := d.Jobs.SetPost(ctx, t.JobId, p.PostId, created.Unix(), p.GetCommentCount(), state); !collected && state == jobs.PostComplete {
+					empty = append(empty, p.PostId)
+				}
 			}
 		}
 		if err := b.Wait(ctx); err != nil {
@@ -279,6 +283,7 @@ timeline:
 		if err := d.spawn(ctx, children...); err != nil {
 			return retry(t, st.Cursor, "30s", err.Error(), c)
 		}
+		d.readBegan(ctx, t, asked, empty...)
 		if d.Cfg.Contract.PublishesCoverage() {
 			d.looked(ctx, t, tl.Posts[:read], !capped && (!tl.PageInfo.HasNext || tl.PageInfo.EndCursor == ""))
 		}

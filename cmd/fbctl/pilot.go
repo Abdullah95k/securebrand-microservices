@@ -39,23 +39,18 @@ func registryImport(ctx context.Context, cfg *config.Config, args []string) erro
 		return err
 	}
 	defer db.Close()
-	for _, q := range seed.Queries {
-		if *keep {
-			var source, doc string
-			err := db.QueryRow(ctx, `SELECT source, doc_id FROM fb_queries WHERE name = $1 AND status = 'active'
-				ORDER BY promoted_at DESC NULLS LAST LIMIT 1`, q.Name).Scan(&source, &doc)
-			if err == nil && source != "seed" {
-				fmt.Printf("%-20s %s kept (active from %s)\n", q.Name, doc, source)
-				continue
-			}
-		}
-		q.Status, q.Source = registry.StatusActive, "import"
-		if err := registry.Upsert(ctx, db, q); err != nil {
-			return fmt.Errorf("%s: %w", q.Name, err)
-		}
-		fmt.Printf("%-20s %s active\n", q.Name, q.DocID)
+	for i := range seed.Queries {
+		seed.Queries[i].Source = "import"
 	}
-	return nil
+	done, err := registry.Import(ctx, db, seed, *keep)
+	for _, im := range done {
+		if im.Kept {
+			fmt.Printf("%-20s %s kept (active from %s)\n", im.Name, im.Was, im.WasSource)
+		} else {
+			fmt.Printf("%-20s %s active\n", im.Name, im.DocID)
+		}
+	}
+	return err
 }
 
 // reportLoad prints what the pipeline's jobs cost per page per day.

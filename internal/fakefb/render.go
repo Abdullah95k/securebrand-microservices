@@ -27,14 +27,15 @@ type renderer struct {
 	base       string // http://host:port
 	mediaKey   []byte
 	mediaTTL   time.Duration
-	topN       int    // top_reactions entries exposed (Facebook shows 3)
-	inlineRepl bool   // include one inline reply preview
-	drift      bool   // schema drift: rename message -> msg_v2
-	driftReq   bool   // schema drift: rename creation_time -> created_v2
-	jsOnly     bool   // tokens are inserted by a script, not in the markup
-	noID       bool   // the page HTML names no page id
-	timeline   string // timeline doc_id the page script requests ("" = no script)
-	bundle     string // relay bundle path; it changes when doc_ids rotate
+	topN       int            // top_reactions entries exposed (Facebook shows 3)
+	inlineRepl bool           // include one inline reply preview
+	drift      bool           // schema drift: rename message -> msg_v2
+	driftReq   bool           // schema drift: rename creation_time -> created_v2
+	jsOnly     bool           // tokens are inserted by a script, not in the markup
+	noID       bool           // the page HTML names no page id
+	timeline   string         // timeline doc_id the page script requests ("" = no script)
+	bundle     string         // relay bundle path; it changes when doc_ids rotate
+	provided   map[string]any // the provided variables of the page's own requests
 	clock      func() time.Time
 }
 
@@ -423,6 +424,16 @@ func (r *renderer) pageHTML(p *Page, lsd, datr string, consent bool) []byte {
 		fmt.Fprintf(&b, `<script type="application/json" data-sjs>%s</script>`, site)
 	}
 	fmt.Fprintf(&b, `<script type="application/json" data-sjs>%s</script>`, hb)
+	if len(r.provided) > 0 {
+		// The requests Facebook sends with the page, for its first load.
+		vars := obj{"count": 1, "userID": strconv.FormatInt(p.ID, 10)}
+		for k, v := range r.provided {
+			vars[k] = v
+		}
+		pre, _ := json.Marshal(obj{"require": []any{[]any{"CometPlatformRootClient", "init", []any{}, []any{obj{"expectedPreloaders": []any{
+			obj{"preloaderID": "adp_ProfileCometTimelineFeedQueryRelayPreloader_1", "queryID": "7431000000000001", "variables": vars}}}}}}})
+		fmt.Fprintf(&b, `<script type="application/json" data-sjs>%s</script>`, pre)
+	}
 	if !r.noID && !p.Profile {
 		fmt.Fprintf(&b, `<script>window.requireLazy&&requireLazy(["pageID"],function(){});var x={"pageID":"%d"};</script>`, p.delegate())
 	}
@@ -433,7 +444,11 @@ func (r *renderer) pageHTML(p *Page, lsd, datr string, consent bool) []byte {
 	if r.timeline != "" {
 		// The page's own first timeline request, as Facebook's client makes
 		// it: what a render-and-intercept captures.
-		vars, _ := json.Marshal(obj{"count": 3, "cursor": nil, "id": strconv.FormatInt(p.ID, 10)})
+		own := obj{"count": 3, "cursor": nil, "id": strconv.FormatInt(p.ID, 10)}
+		for k, v := range r.provided {
+			own[k] = v
+		}
+		vars, _ := json.Marshal(own)
 		fmt.Fprintf(&b, `<script>(function(){var lsd=atob("%s");var f=new URLSearchParams();`+
 			`f.set("lsd",lsd);f.set("fb_api_caller_class","RelayModern");`+
 			`f.set("fb_api_req_friendly_name","ProfileCometTimelineFeedRefetchQuery");f.set("doc_id","%s");`+

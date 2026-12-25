@@ -155,6 +155,9 @@ func refused(e Event, err error) []any {
 }
 
 func kind(e Event) string {
+	if isCoverage(e) {
+		return "post_coverage"
+	}
 	switch e.Msg.(type) {
 	case *contentv1.Account:
 		return "account"
@@ -241,7 +244,7 @@ func (p *Publisher) withdrawRefiled(ctx context.Context, r Refiled) Result {
 	if err := p.Producer.ProduceSync(ctx, p.tombstones(old, topics...)...); err != nil {
 		return fail("withdrawing a refiled post's old ID", err)
 	}
-	if _, err := p.DB.Exec(ctx, `DELETE FROM contract_state WHERE id = $1`, old); err != nil {
+	if _, err := p.DB.Exec(ctx, `DELETE FROM contract_state WHERE id = ANY($1)`, []string{old, coverageGate + old}); err != nil {
 		slog.Warn("contract: recording contract_state failed", "err", err)
 	}
 	metrics.ContractEvents.WithLabelValues("post", "withdrawn").Inc()

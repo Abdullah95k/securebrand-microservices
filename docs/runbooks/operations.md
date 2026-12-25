@@ -152,7 +152,9 @@ Usually `fbs-registry-sync` heals this on its own within `registry_sync.interval
    - When no exit comes free, the run tries again every 5s for up to `registry_sync.canary_wait` (4m). Only then does a canary count as not loaded (`proxy: every exit of the tier is pacing its page loads`).
    - Without Valkey the claim does nothing, and canaries compete with the crawlers as any page load does.
    - The canary identities are retired at the end of each run (`fbs_identity_retired_total{reason="run_done"}`), so the next run starts fresh ones on whichever exit is free.
-2. **Records** each doc_id it finds for a query's friendly name, if the query does not know it yet, as a `candidate` with the same variables and parser. Every run then gives each candidate it recorded the active entry's current request inputs, which an import or a manual change may have replaced since, and clears its failures. These are listed under `refreshed` in the run report. A candidate checked with old inputs would fail on them (1675012, a missing required variable), not on its doc_id. A candidate set by hand keeps its own inputs.
+2. **Records** each doc_id it finds for a query's friendly name, if the query does not know it yet, as a `candidate` with the same variables and parser. Every run then gives each candidate it recorded the active entry's current request inputs, which an import or a manual change may have replaced since, plus the variables Facebook's bundles declare for the new query and the active one lacks. If its inputs changed, its failures are cleared and it is listed under `refreshed` in the run report. A candidate checked with old inputs would fail on them (1675012, `missing_required_variable_value`), not on its doc_id. A candidate set by hand keeps its own inputs.
+   - The report lists each added variable under `inputs`, with its value and where that came from: `page` (the canary page's own first requests carry it), `default` (the query's code declares it) or `guess` (`false`, for one of Facebook's own `__relay_internal__pv__…` switches that no page request showed). Only switches and those variables' values are ever taken from a page, never an id.
+   - A retired candidate that was only ever checked without such a variable is checked again at once.
 3. **Checks** the active entry and the candidates with a real request on a canary page: the timeline first, then comments on a busy post it returned (or on a stored post when the timeline fails), then a reply thread. Verdicts:
    - `ok`: the response parsed and had data;
    - `stale`: Facebook rejects the doc_id;
@@ -166,6 +168,7 @@ When it does not heal:
 
 - `fbs_registry_query_healthy{query} == 0`: the active doc_id is stale or drifted and nothing passed.
   - If the run report lists the query's friendly name under `not_found`, Facebook renamed the operation. Capture a HAR (phase0 runbook), then set the new entry with `PUT /v1/admin/queries/{name}`.
+  - If it lists the query under `inputs_unknown`, the new doc_id didn't pass and no bundle showed which variables it takes: it may only lack one. The check's error names 1675012 when it does. Capture a HAR for the variables, then set the entry the same way.
   - If the checks say `drift`, it is a parser change: see Schema drift below.
 - `fbs_registry_sync_last_success_timestamp_seconds` is old: no recent run gave every query a verdict. Typically no canary page loads (blocked tier, or a page gone), every probe is blocked, or the canary pages have no posts with comments or reply threads. See `GET /v1/admin/registry-sync/runs` (`unchecked`) and the service logs. Replace dead or quiet canary pages.
 - To check without promoting, set `registry_sync.promote: false`. The runs then list what they would promote under `proposed`.
@@ -265,6 +268,26 @@ One record for each page job that ends, keyed by the job ID: whose page (`subjec
 * **Reasons:** `wall`, `limit`, `removed`, `rate_limited`, `parse_error`, `stalled` (the reaper closed a job that had stopped moving); and one the contract doesn't list: `failed` (reads given up after every retry).
 * **An erased account's page** (D-098) gets no record.
 * **Watch** `fbs_contract_events_total{kind="coverage"}`: `published` or `failed`. A record that can't be delivered is logged with its job and not sent again; it never holds a job open. The page's next job sends its own.
+
+### Posts' coverage (`ItemCoverage` on `content.post.v1`)
+
+With the same setting, each page job that ends also sends, for each post whose comments it read, one partial `content.post.v1` event that carries only `coverage`. The portal shows from it to when an answer from the page would have been seen.
+
+* **`synced_at`** is when the last reading of the post's comments **began**: it holds every comment Facebook showed until then. The event's `observed_at` and `version` are that time too.
+* **`comments_state` and `reason`:**
+
+  | State | Reason | When |
+  |---|---|---|
+  | `COMPLETE` | | read whole; or a quick read (newest first, stopping at the comments already stored) after which Facebook's count leaves nothing unread |
+  | `PARTIAL` | `limit` | the job's `max_comments_per_post`; or a quick read that may have missed something, usually a reply to an older comment, until the post is next read whole |
+  | `TRUNCATED` | `wall` | the login wall, on the comments or on a reply thread |
+  | `TRUNCATED` | `error` | reads given up after every retry, a cancelled job, or a reply thread still missing from an earlier read |
+  | `NOT_READ` | `wall`, `error` | the post's comments were never read, and this try failed at the start. No `synced_at` |
+
+* **Quick reads of older posts:** a daily refresh of a post the timeline scan no longer reaches can only go by the count in the comments' own answer. If Facebook sends none, or the post was last read whole before this version, it says `PARTIAL`. Whether that count includes replies on the real site is not checked yet; if it doesn't, a new reply on such a post is missed without the state telling, until the post's next whole read (at 7 and 30 days, busy posts only).
+* **Numbers:** `comments_collected` is top-level comments, `replies_collected` the replies, `comments_reported` Facebook's count of both, which also counts some it doesn't show. So `completeness` below 1 on a `COMPLETE` post is normal.
+* **Nothing is sent** for a post the job didn't read again because its comment count hadn't changed (its last reading stands), one that was gone when read, or an erased account's page. A failed try never replaces an earlier reading. A post without comments is looked at with every check of its page, and goes out when that changes and at most once a day otherwise.
+* **Watch** `fbs_contract_events_total{kind="post_coverage"}`: `published`, `unchanged`, `invalid` or `failed`. It never holds a job open; an event that can't be delivered is made up for by the post's next reading.
 
 ### The backfill (`fbctl contract backfill`)
 

@@ -1,8 +1,9 @@
 // Package registrysync follows Facebook's doc_id rotations without a
 // deploy. Every run it loads the canary pages and scans them and their JS
 // bundles for Relay operation ids, records ids it does not know as
-// candidate entries of the queries sharing that friendly name, checks the
-// active entry and the candidates with a real request on a canary page
+// candidate entries of the queries sharing that friendly name, with the
+// active entry's request inputs and any the bundles declare beyond them,
+// checks the active entry and the candidates with a real request on a canary page
 // (timeline, then comments, then replies, each feeding the next its
 // input), and promotes a candidate whose response parses. The former active
 // entry stays as a fallback the GraphQL client switches to on a stale
@@ -111,11 +112,18 @@ type Report struct {
 	// made, for friendly names the bundles did not declare.
 	Rendered   map[string]string `json:"rendered,omitempty"`
 	Candidates []string          `json:"candidates,omitempty"` // name/doc_id recorded this run
-	// Refreshed are candidates (name/doc_id) given their active entry's
-	// current request inputs this run.
-	Refreshed []string    `json:"refreshed,omitempty"`
-	Checks    []Check     `json:"checks,omitempty"`
-	Promoted  []Promotion `json:"promoted,omitempty"`
+	// Refreshed are candidates (name/doc_id) whose request inputs changed
+	// this run: the active entry's current ones, and Inputs.
+	Refreshed []string `json:"refreshed,omitempty"`
+	// Inputs are the variables candidates send that their active entry
+	// doesn't: Facebook's code names and settings, nothing about a page.
+	Inputs []Input `json:"inputs,omitempty"`
+	// InputsUnknown are queries whose new doc_id didn't pass with the
+	// active entry's inputs, while no bundle read declares its own: it may
+	// only lack one of them.
+	InputsUnknown []string    `json:"inputs_unknown,omitempty"`
+	Checks        []Check     `json:"checks,omitempty"`
+	Promoted      []Promotion `json:"promoted,omitempty"`
 	// Proposed are the promotions a dry run (promote: false) would make.
 	Proposed []Promotion `json:"proposed,omitempty"`
 	Retired  []string    `json:"retired,omitempty"` // name/doc_id
@@ -233,6 +241,7 @@ func (s *Sync) finish(ctx context.Context, rep Report, err error) (Report, error
 	slog.Log(ctx, lvl, "registry-sync: run finished", "status", rep.Status, "err", rep.Error,
 		"operations", rep.Operations, "discovered", len(rep.Discovered), "candidates", rep.Candidates, "promoted", len(rep.Promoted),
 		"failing", rep.Failing, "unchecked", rep.Unchecked, "not_found", rep.NotFound,
+		"inputs_added", inputNames(rep.Inputs), "inputs_unknown", rep.InputsUnknown,
 		"caption_operations", captionNames(rep.CaptionOperations))
 	return rep, err
 }
@@ -258,17 +267,17 @@ func (s *Sync) run(ctx context.Context, rep *Report) error {
 	if s.scanner == nil {
 		s.scanner = &docids.Scanner{}
 	}
-	found := map[string]string{}
+	var found docids.Found
 	for _, c := range pages {
 		s.scanner.MaxBundles = s.Cfg.MaxBundles
 		s.scanner.Fetch = s.fetcher(c.id)
-		s.scanner.Page(ctx, c.html, c.url, found)
+		s.scanner.Page(ctx, c.html, c.url, &found)
 	}
-	rep.Operations = len(found)
-	metrics.RegistryDiscovered.Set(float64(len(found)))
+	rep.Operations = len(found.IDs)
+	metrics.RegistryDiscovered.Set(float64(len(found.IDs)))
 	// The caption probe (D-056): operations the bundles declare for
 	// captions, subtitles or transcripts (Facebook's code names, no data).
-	for name, d := range found {
+	for name, d := range found.IDs {
 		if captionOperation.MatchString(name) {
 			if rep.CaptionOperations == nil {
 				rep.CaptionOperations = map[string]string{}
@@ -281,17 +290,20 @@ func (s *Sync) run(ctx context.Context, rep *Report) error {
 	if err != nil {
 		return err
 	}
-	s.renderMissing(ctx, pages, entries, found, rep)
+	s.renderMissing(ctx, pages, entries, &found, rep)
 	rep.Discovered = map[string]string{}
 	for _, e := range entries {
-		if d, ok := found[e.FriendlyName]; ok {
+		if d, ok := found.IDs[e.FriendlyName]; ok {
 			rep.Discovered[e.FriendlyName] = d
 		}
 	}
 	if err := s.recordCandidates(ctx, entries, found, rep); err != nil {
 		return err
 	}
-	if err := s.refreshCandidates(ctx, rep); err != nil {
+	if entries, err = s.entries(ctx); err != nil {
+		return err
+	}
+	if err := s.refreshCandidates(ctx, entries, found, rep); err != nil {
 		return err
 	}
 	if entries, err = s.entries(ctx); err != nil {
@@ -305,10 +317,11 @@ func (s *Sync) run(ctx context.Context, rep *Report) error {
 			rep.Checks = append(rep.Checks, c)
 		}
 	}
+	rep.InputsUnknown = inputsUnknown(entries, verdicts, found)
 	if err := s.recordChecks(ctx, entries, verdicts, rep); err != nil {
 		return err
 	}
-	if err := s.decide(ctx, entries, verdicts, found, rep); err != nil {
+	if err := s.decide(ctx, entries, verdicts, found.IDs, rep); err != nil {
 		return err
 	}
 	rep.Status = StatusOK
@@ -319,15 +332,16 @@ func (s *Sync) run(ctx context.Context, rep *Report) error {
 }
 
 // renderMissing renders canary pages in a browser, while some registry
-// friendly name is still missing, and takes the doc_ids from the GraphQL
-// requests the page made. A failed render only leaves names missing.
-func (s *Sync) renderMissing(ctx context.Context, pages []*canary, entries []*entry, found map[string]string, rep *Report) {
+// friendly name is still missing, and takes the doc_ids and their inputs
+// from the GraphQL requests the page made. A failed render only leaves
+// names missing.
+func (s *Sync) renderMissing(ctx context.Context, pages []*canary, entries []*entry, found *docids.Found, rep *Report) {
 	if s.Render == nil {
 		return
 	}
 	missing := map[string]bool{}
 	for _, e := range entries {
-		if _, ok := found[e.FriendlyName]; !ok && e.Status != registry.StatusRetired {
+		if _, ok := found.IDs[e.FriendlyName]; !ok && e.Status != registry.StatusRetired {
 			missing[e.FriendlyName] = true
 		}
 	}
@@ -347,7 +361,7 @@ func (s *Sync) renderMissing(ctx context.Context, pages []*canary, entries []*en
 			if rep.Rendered == nil {
 				rep.Rendered = map[string]string{}
 			}
-			found[x.FriendlyName] = x.DocID
+			found.Request(x.FriendlyName, x.DocID, x.Variables)
 			rep.Rendered[x.FriendlyName] = x.DocID
 			delete(missing, x.FriendlyName)
 		}
@@ -516,8 +530,9 @@ func template(list []*entry) *entry {
 // recordCandidates inserts the discovered doc_ids every query of that
 // friendly name does not know yet. A retired candidate discovered again is
 // re-checked once RecheckRetired has passed (a parser fix may have made it
-// usable).
-func (s *Sync) recordCandidates(ctx context.Context, entries []*entry, found map[string]string, rep *Report) error {
+// usable), or at once when it was only ever checked without a variable the
+// bundles declare for it.
+func (s *Sync) recordCandidates(ctx context.Context, entries []*entry, found docids.Found, rep *Report) error {
 	groups := byName(entries)
 	names := make([]string, 0, len(groups))
 	for n := range groups {
@@ -531,9 +546,16 @@ func (s *Sync) recordCandidates(ctx context.Context, entries []*entry, found map
 			continue
 		}
 		friendly[t.FriendlyName] = true
-		doc, ok := found[t.FriendlyName]
+		doc, ok := found.IDs[t.FriendlyName]
 		if !ok {
 			continue
+		}
+		declared := found.Inputs[t.FriendlyName]
+		recheck := s.now().Add(-s.Cfg.RecheckRetired)
+		for _, e := range groups[n] {
+			if e.DocID == doc && lacks(e.Variables, declared) {
+				recheck = s.now()
+			}
 		}
 		var added bool
 		err := s.DB.QueryRow(ctx, `
@@ -544,7 +566,7 @@ func (s *Sync) recordCandidates(ctx context.Context, entries []*entry, found map
 			ON CONFLICT (name, doc_id) DO UPDATE SET status = 'candidate', check_failures = 0, updated_at = now()
 				WHERE fb_queries.status = 'retired' AND fb_queries.source = 'bundle'
 					AND (fb_queries.last_checked_at IS NULL OR fb_queries.last_checked_at < $4)
-			RETURNING true`, n, doc, t.DocID, s.now().Add(-s.Cfg.RecheckRetired)).Scan(&added)
+			RETURNING true`, n, doc, t.DocID, recheck).Scan(&added)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}
@@ -554,39 +576,11 @@ func (s *Sync) recordCandidates(ctx context.Context, entries []*entry, found map
 		rep.Candidates = append(rep.Candidates, key(n, doc))
 	}
 	for f := range friendly {
-		if _, ok := found[f]; !ok {
+		if _, ok := found.IDs[f]; !ok {
 			rep.NotFound = append(rep.NotFound, f)
 		}
 	}
 	sort.Strings(rep.NotFound)
-	return nil
-}
-
-// refreshCandidates gives every candidate it recorded the request inputs of its query's
-// active entry, which an import or a manual change may have replaced since
-// the candidate was recorded: a candidate checked with stale inputs fails on
-// them (1675012, a missing required variable), not on its doc_id. Its
-// failures so far are forgotten with them.
-func (s *Sync) refreshCandidates(ctx context.Context, rep *Report) error {
-	rows, err := s.DB.Query(ctx, `
-		UPDATE fb_queries c SET variables_template = a.variables_template, check_failures = 0, updated_at = now()
-		FROM fb_queries a
-		WHERE a.name = c.name AND a.status = 'active' AND c.status = 'candidate' AND c.source = 'bundle'
-			AND c.variables_template IS DISTINCT FROM a.variables_template
-		RETURNING c.name, c.doc_id`)
-	if err != nil {
-		return fmt.Errorf("registry-sync: refresh candidates: %w", err)
-	}
-	refreshed, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (string, error) {
-		var name, doc string
-		err := row.Scan(&name, &doc)
-		return key(name, doc), err
-	})
-	if err != nil {
-		return fmt.Errorf("registry-sync: refresh candidates: %w", err)
-	}
-	sort.Strings(refreshed)
-	rep.Refreshed = refreshed
 	return nil
 }
 

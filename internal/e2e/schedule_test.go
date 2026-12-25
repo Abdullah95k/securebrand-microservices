@@ -16,6 +16,7 @@ import (
 
 	"github.com/abdullah95k/securebrand-microservices/internal/api"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
+	"github.com/abdullah95k/securebrand-microservices/internal/contract"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/checkpoint"
 	"github.com/abdullah95k/securebrand-microservices/internal/fakefb"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/ratelimit"
@@ -345,7 +346,10 @@ func TestBackfillIsNotStartedTwice(t *testing.T) {
 func TestHotPageReadsNewCommentsOnly(t *testing.T) {
 	s := Start(t, Options{Spec: fakefb.Spec{Seed: 11, Pages: 1, PostsPerPage: 12, PostSpacing: 6 * time.Hour,
 		MaxComments: 200, ReplyProbability: 0.2, MaxReplies: 3},
-		Config: func(c *config.Config) { c.Scheduler.HotPages.Enabled = true }})
+		Config: func(c *config.Config) {
+			c.Scheduler.HotPages.Enabled = true
+			c.Contract.Enabled, c.Contract.Coverage = true, true
+		}})
 	ctx := context.Background()
 	key := s.Key(t, api.ScopePagesWrite, api.ScopeJobsWrite, api.ScopeDataRead)
 	page := s.Fake.World.Pages()[0]
@@ -423,11 +427,44 @@ func TestHotPageReadsNewCommentsOnly(t *testing.T) {
 			t.Errorf("%s: %d and %d new comments stored, want %d and %d", when, f, o, wantFresh, wantOlder)
 		}
 	}
-	// Both posts were read whole a moment ago.
+	// The coverage sent of a post when a check ended: n times in all, the
+	// last one in this state.
+	told := func(when string, p *fakefb.Post, n int, state contentv1.CommentsState) {
+		t.Helper()
+		var got []*contentv1.Post
+		waitFor(t, when+": the post's coverage", 30*time.Second, func() bool {
+			got = postCoverage(t, s)[contract.PostID(p.ID)]
+			return len(got) >= n
+		})
+		if c := got[len(got)-1].Coverage; len(got) != n || c.CommentsState != state {
+			t.Errorf("%s: coverage sent %d times, last %v; want %d, %s", when, len(got), c, n, state)
+		}
+		for i := 1; i < len(got); i++ {
+			if !got[i].Coverage.SyncedAt.At.AsTime().After(got[i-1].Coverage.SyncedAt.At.AsTime()) {
+				t.Errorf("%s: a later reading from an earlier time", when)
+			}
+		}
+	}
+	const complete, partial = contentv1.CommentsState_COMMENTS_STATE_COMPLETE, contentv1.CommentsState_COMMENTS_STATE_PARTIAL
+	// Both posts were read whole a moment ago. Every answer takes at least
+	// 0.4 s here: a reading counts from when it was asked for.
+	s.Fake.SetFaults(fakefb.Faults{Latency: 800 * time.Millisecond})
+	checked := time.Now()
 	if j := check(); j.Counters["recrawls_spawned"] != 0 {
 		t.Errorf("the first check read a post whole: %v", j.Counters)
 	}
 	stored("first check", 3, 0)
+	told("first check", fresh, 2, partial) // the replies are still to find
+	s.Fake.SetFaults(fakefb.Faults{})
+	var first time.Time // when the check saw the first new comment
+	if err := s.DB.QueryRow(ctx, `SELECT min(first_seen_at) FROM comments WHERE post_id = $1 AND first_seen_at > $2`, fresh.ID, checked).Scan(&first); err != nil {
+		t.Fatal(err)
+	}
+	got := postCoverage(t, s)[contract.PostID(fresh.ID)]
+	if at := got[len(got)-1].Coverage.SyncedAt.At.AsTime(); at.Before(checked) || first.Sub(at) < 400*time.Millisecond {
+		t.Errorf("read from %s, want before the first answer (%s) and after the check began (%s)", at, first, checked)
+	}
+	told("first check", older, 1, complete)
 
 	// Its daily refresh doesn't forget the replies still to read.
 	if _, err := s.DB.Exec(ctx, `UPDATE post_refresh SET next_refresh_at = now() - interval '1 second' WHERE post_id = $1`, fresh.ID); err != nil {
@@ -440,6 +477,7 @@ func TestHotPageReadsNewCommentsOnly(t *testing.T) {
 		t.Errorf("the second check read a post whole: %v", j.Counters)
 	}
 	stored("second check", 3, 0)
+	told("second check", fresh, 3, partial)
 
 	// Three hours on.
 	ckpt := checkpoint.New(s.Redis)
@@ -458,10 +496,13 @@ func TestHotPageReadsNewCommentsOnly(t *testing.T) {
 		t.Errorf("the check three hours on: %v, want one post read whole", j.Counters)
 	}
 	stored("three hours on", 5, 4)
+	told("three hours on", fresh, 4, complete)
+	told("three hours on", older, 2, complete)
 	// All read: the next check reads no comments.
 	if j := check(); j.Counters["comment_pages"] != 0 {
 		t.Errorf("a check with nothing new: %v", j.Counters)
 	}
+	told("nothing new", fresh, 4, complete)
 }
 
 // comments counts the post's stored comments and replies.

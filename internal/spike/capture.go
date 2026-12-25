@@ -174,7 +174,7 @@ func (r *Runner) keepPage(id *session.Identity, caseName string, pl *session.Pag
 // CDN or the page's own host, at most maxBundles in all. It fails only when
 // no page could be loaded.
 func (r *Runner) DocIDs(ctx context.Context, pages []string, maxBundles int) (map[string]string, int, error) {
-	out := map[string]string{}
+	var out docids.Found
 	sc := &docids.Scanner{Fetch: docids.HTTPFetcher(r.HTTP)}
 	n, loaded := 0, 0
 	var lastErr error
@@ -186,7 +186,7 @@ func (r *Runner) DocIDs(ctx context.Context, pages []string, maxBundles int) (ma
 		}
 		loaded++
 		sc.MaxBundles = maxBundles - n
-		n += sc.Page(ctx, pl, pageURL, out)
+		n += sc.Page(ctx, pl, pageURL, &out)
 	}
 	if loaded == 0 {
 		if lastErr == nil {
@@ -194,7 +194,7 @@ func (r *Runner) DocIDs(ctx context.Context, pages []string, maxBundles int) (ma
 		}
 		return nil, n, lastErr
 	}
-	return out, n, nil
+	return out.IDs, n, nil
 }
 
 func (r *Runner) load(ctx context.Context, page string) ([]byte, *url.URL, error) {

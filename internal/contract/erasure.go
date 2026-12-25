@@ -157,7 +157,7 @@ func (r *Erasures) Tombstone(ctx context.Context, account int64, refs []string) 
 		recs := r.Pub.tombstones(ids[0], TopicAccount, TopicAccountSnapshot)
 		post := PostID(account)
 		recs = append(recs, r.Pub.tombstones(post, TopicPost, TopicMetrics, TopicComment)...)
-		ids = append(ids, post)
+		ids = append(ids, post, coverageGate+post)
 		if err := r.Pub.Producer.ProduceSync(ctx, recs...); err != nil {
 			return err
 		}
