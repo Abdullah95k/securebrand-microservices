@@ -1,0 +1,56 @@
+# Facebook's real queries: the ids and request inputs that `fbctl migrate up`
+# gives a database whose queries are still the placeholders of
+# queries.seed.yaml, when fb.base_url is Facebook itself. The entries the
+# pilot last used (7 November 2026), as the platform imported them by hand.
+#
+# Facebook changes ids and inputs every few weeks. fbs-registry-sync follows
+# from these: a new id starts with the inputs below, plus the variables
+# Facebook's bundles declare beyond them. So they need no updates while
+# they are close enough for that; entries it promoted are never replaced.
+#
+# Not secret: Facebook's own web client sends them for every visitor. The
+# inputs say nothing about a page.
+client_params:
+  __a: "1"
+  __ccg: "EXCELLENT"
+  __comet_req: "15"
+  dpr: "1"
+  fb_api_caller_class: "RelayModern"
+  server_timestamps: "true"
+  x_asbd_id: "359341"
+queries:
+  - name: timeline
+    friendly_name: "ProfileCometTimelineFeedRefetchQuery"
+    doc_id: "40427275686856611"
+    parser: "timeline"
+    parser_version: 1
+    priority: 10
+    variables: {"__relay_internal__pv__CometFeedShareMedia_shouldPrefetchShareImagerelayprovider": true, "__relay_internal__pv__CometFeedStory_enable_post_permalink_white_space_clickrelayprovider": false, "__relay_internal__pv__CometFeedStory_enable_reactor_facepilerelayprovider": false, "__relay_internal__pv__CometFeedStory_enable_social_bubblesrelayprovider": false, "__relay_internal__pv__CometImmersivePhotoCanUserDisable3DMotionrelayprovider": false, "__relay_internal__pv__CometUFICommentActionLinksRewriteEnabledrelayprovider": false, "__relay_internal__pv__CometUFICommentAutoTranslationTyperelayprovider": "AUTO_TRANSLATE", "__relay_internal__pv__CometUFICommentAvatarStickerAnimatedImagerelayprovider": false, "__relay_internal__pv__CometUFIReactionsEnableShortNamerelayprovider": false, "__relay_internal__pv__CometUFIShareActionMigrationrelayprovider": true, "__relay_internal__pv__CometUFISingleLineUFIrelayprovider": true, "__relay_internal__pv__CometUFI_dedicated_comment_routable_dialog_gkrelayprovider": true, "__relay_internal__pv__FBReelsIFUTileContent_reelsIFUPlayOnHoverrelayprovider": false, "__relay_internal__pv__FBReelsMediaFooter_comet_enable_reels_ads_gkrelayprovider": true, "__relay_internal__pv__FBReels_deprecate_short_form_video_context_gkrelayprovider": false, "__relay_internal__pv__FBReels_enable_view_dubbed_audio_type_gkrelayprovider": false, "__relay_internal__pv__GHLShouldChangeAdIdFieldNamerelayprovider": false, "__relay_internal__pv__GHLShouldChangeSponsoredDataFieldNamerelayprovider": false, "__relay_internal__pv__GroupsCometGYSJFeedItemHeightrelayprovider": 150, "__relay_internal__pv__IsMergQAPollsrelayprovider": false, "__relay_internal__pv__IsWorkUserrelayprovider": false, "__relay_internal__pv__ShouldEnableBakedInTextStoriesrelayprovider": false, "__relay_internal__pv__StoriesShouldEnablePhotosensitiveContentWarningrelayprovider": false, "__relay_internal__pv__StoriesShouldIncludeFbNotesrelayprovider": false, "__relay_internal__pv__TestPilotShouldIncludeDemoAdUseCaserelayprovider": false, "__relay_internal__pv__WorkCometIsEmployeeGKProviderrelayprovider": false, "__relay_internal__pv__relay_provider_comet_ufi_ssr_seo_deferrelayprovider": true, "afterTime": null, "beforeTime": null, "count": "{{count}}", "cursor": "{{cursor}}", "feedLocation": "TIMELINE", "feedbackSource": 0, "focusCommentID": null, "id": "{{page_id}}", "memorializedSplitTimeFilter": null, "omitPinnedPost": true, "postedBy": null, "privacy": null, "privacySelectorRenderLocation": "COMET_STREAM", "referringStoryRenderLocation": null, "renderLocation": "timeline", "run_with_continuation_key": false, "scale": 1, "stream_count": 1, "taggedInOnly": null, "trackingCode": null, "useDefaultActor": false}
+  - name: comments
+    friendly_name: "CommentsListComponentsPaginationQuery"
+    doc_id: "28750463931313120"
+    parser: "comments"
+    parser_version: 1
+    priority: 10
+    variables: {"__relay_internal__pv__CometUFICommentActionLinksRewriteEnabledrelayprovider": false, "__relay_internal__pv__CometUFICommentAutoTranslationTyperelayprovider": "AUTO_TRANSLATE", "__relay_internal__pv__CometUFICommentAvatarStickerAnimatedImagerelayprovider": false, "__relay_internal__pv__IsWorkUserrelayprovider": false, "commentsAfterCount": -1, "commentsAfterCursor": "{{cursor}}", "commentsBeforeCount": null, "commentsBeforeCursor": null, "commentsIntentToken": "RANKED_UNFILTERED_CHRONOLOGICAL_REPLIES_INTENT_V1", "feedLocation": "POST_PERMALINK_DIALOG", "focusCommentID": null, "id": "{{feedback_id}}", "scale": 2, "targetDialect": null, "useDefaultActor": false}
+  - name: comments_newest
+    friendly_name: "CommentsListComponentsPaginationQuery"
+    doc_id: "28750463931313120"
+    parser: "comments"
+    parser_version: 1
+    priority: 10
+    variables: {"__relay_internal__pv__CometUFICommentActionLinksRewriteEnabledrelayprovider": false, "__relay_internal__pv__CometUFICommentAutoTranslationTyperelayprovider": "AUTO_TRANSLATE", "__relay_internal__pv__CometUFICommentAvatarStickerAnimatedImagerelayprovider": false, "__relay_internal__pv__IsWorkUserrelayprovider": false, "commentsAfterCount": -1, "commentsAfterCursor": "{{cursor}}", "commentsBeforeCount": null, "commentsBeforeCursor": null, "commentsIntentToken": "RECENT_ACTIVITY_INTENT_V1", "feedLocation": "DEDICATED_COMMENTING_SURFACE", "focusCommentID": null, "id": "{{feedback_id}}", "scale": 1, "targetDialect": null, "useDefaultActor": false}
+  - name: comments_relevant
+    friendly_name: "CommentsListComponentsPaginationQuery"
+    doc_id: "28750463931313120"
+    parser: "comments"
+    parser_version: 1
+    priority: 10
+    variables: {"__relay_internal__pv__CometUFICommentActionLinksRewriteEnabledrelayprovider": false, "__relay_internal__pv__CometUFICommentAutoTranslationTyperelayprovider": "AUTO_TRANSLATE", "__relay_internal__pv__CometUFICommentAvatarStickerAnimatedImagerelayprovider": false, "__relay_internal__pv__IsWorkUserrelayprovider": false, "commentsAfterCount": -1, "commentsAfterCursor": "{{cursor}}", "commentsBeforeCount": null, "commentsBeforeCursor": null, "commentsIntentToken": "RANKED_FILTERED_INTENT_V1", "feedLocation": "DEDICATED_COMMENTING_SURFACE", "focusCommentID": null, "id": "{{feedback_id}}", "scale": 1, "targetDialect": null, "useDefaultActor": false}
+  - name: replies
+    friendly_name: "Depth1CommentsListPaginationQuery"
+    doc_id: "28855464794112342"
+    parser: "replies"
+    parser_version: 1
+    priority: 10
+    variables: {"__relay_internal__pv__CometUFICommentActionLinksRewriteEnabledrelayprovider": false, "__relay_internal__pv__CometUFICommentAutoTranslationTyperelayprovider": "AUTO_TRANSLATE", "__relay_internal__pv__CometUFICommentAvatarStickerAnimatedImagerelayprovider": false, "__relay_internal__pv__IsWorkUserrelayprovider": false, "clientKey": null, "expansionToken": "{{expansion_token}}", "feedLocation": "POST_PERMALINK_DIALOG", "focusCommentID": null, "id": "{{feedback_id}}", "repliesAfterCount": null, "repliesAfterCursor": "{{cursor}}", "repliesBeforeCount": null, "repliesBeforeCursor": null, "scale": 2, "useDefaultActor": false}

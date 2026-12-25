@@ -104,6 +104,7 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 		if st.Cursor != "" {
 			vars["cursor"] = st.Cursor
 		}
+		asked, first := d.now(), t.Seq == 0 && st.Pages == 0 && st.Cursor == ""
 		resp, err := d.GQL.Do(ctx, id, graphql.Request{Query: query, Vars: vars, PageID: sc.PageId,
 			Fast: t.Lane == taskv1.Lane_LANE_P0, Lane: topics.LaneName(t.Lane), Referer: sc.Permalink})
 		c["requests"]++
@@ -168,6 +169,9 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 			}
 		}
 		c["threads_spawned"] += int64(len(threads))
+		if first {
+			d.readBegan(ctx, t, asked, sc.PostId)
+		}
 		st.Pages++
 		st.Walls, st.WallCursor = 0, ""
 		max := t.Limits.GetMaxCommentsPerPost()
@@ -207,7 +211,7 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 			newest = st.NewestSeenUnix
 		}
 		pc := checkpoint.PostCache{Reported: sc.ReportedCommentCount, NewestComment: newest, ThreadsComplete: !truncated,
-			ReadAt: d.now().Unix(), FullAt: prev.FullAt}
+			ReadAt: d.now().Unix(), FullAt: prev.FullAt, Left: truncated || capped, Answered: reported}
 		if t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
 			pc.FullAt = pc.ReadAt
 		}
@@ -225,6 +229,13 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 		if t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL && !truncated {
 			grew := sc.ReportedCommentCount - sc.CommentsSeen
 			found := sc.NewSeen + st.NewSeen
+			pc.Left = pc.Left || !known || mayHaveMissed(sc, prev, found, reported)
+			if pc.Left && d.Cfg.Contract.PublishesCoverage() {
+				// Forgotten again when the pass below begins.
+				if err := d.Jobs.ReadBehind(ctx, t.JobId, sc.PostId); err != nil {
+					return retry(t, st.Cursor, "30s", "reading: "+err.Error(), c)
+				}
+			}
 			switch {
 			case grew > 0 && found < grew && !d.hotRest(t, prev.FullAt):
 				out.FollowUps = append(out.FollowUps, task.NewPost(t, fbv1.CrawlMode_CRAWL_MODE_RECRAWL, cloneScope(sc)))
@@ -240,6 +251,35 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	next.GetPost().NewSeen = sc.NewSeen + st.NewSeen // after its id is set, which must not depend on it
 	metrics.TaskYields.WithLabelValues("post").Inc()
 	return Outcome{Result: Continue, Next: next, Counters: c}
+}
+
+// mayHaveMissed reports whether an incremental read, which stops at the
+// comments already stored, may have left some unread: replies to older
+// comments (a page's answers often are), or what an earlier reading left.
+// found is how many new comments it brought, answered Facebook's count in its
+// last answer.
+func mayHaveMissed(sc *taskv1.PostScope, prev checkpoint.PostCache, found, answered int64) bool {
+	if prev.Left || sc.ReportedCommentCount > prev.Reported+found {
+		return true
+	}
+	if sc.ReportedCommentCount > sc.CommentsSeen {
+		return false // the timeline's new count is accounted for
+	}
+	// A refresh: the count it was given is the stored one, which tells
+	// nothing new. Only the answers' own count can.
+	return answered == 0 || prev.Answered == 0 || answered > prev.Answered+found
+}
+
+// readBegan records that a reading of the posts' comments, asked for at at,
+// brought its first page, for the posts' coverage. The reading doesn't
+// depend on it: a post without it sends none.
+func (d *Deps) readBegan(ctx context.Context, t *taskv1.Task, at time.Time, posts ...int64) {
+	if !d.Cfg.Contract.PublishesCoverage() {
+		return
+	}
+	if err := d.Jobs.ReadBegan(ctx, t.JobId, at, posts...); err != nil {
+		slog.Warn("post: when a reading began was not recorded", "job", t.JobId, "err", err)
+	}
 }
 
 // saveCkpt saves the segment's resume point with its counters so far.

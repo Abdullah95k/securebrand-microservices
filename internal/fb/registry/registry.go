@@ -399,6 +399,40 @@ func Upsert(ctx context.Context, pool *pgxpool.Pool, q Query) error {
 	})
 }
 
+// Imported is what Import did with one query.
+type Imported struct {
+	Name, DocID string
+	// Was is the doc_id that was active before ("" if none).
+	Was string
+	// Kept: the active entry stays, because something other than the
+	// embedded seed set it (WasSource).
+	Kept      bool
+	WasSource string
+}
+
+// Import makes seed's entries the active ones, under their own Source. With
+// keepPromoted, a query whose active entry is not the embedded seed's
+// (registry-sync promoted it, or someone set or imported it) stays as it is.
+func Import(ctx context.Context, pool *pgxpool.Pool, seed Seed, keepPromoted bool) ([]Imported, error) {
+	var out []Imported
+	for _, q := range seed.Queries {
+		im := Imported{Name: q.Name, DocID: q.DocID}
+		err := pool.QueryRow(ctx, `SELECT doc_id, source FROM fb_queries WHERE name = $1 AND status = 'active'
+			ORDER BY promoted_at DESC NULLS LAST LIMIT 1`, q.Name).Scan(&im.Was, &im.WasSource)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return out, fmt.Errorf("registry: import %s: %w", q.Name, err)
+		}
+		if im.Kept = keepPromoted && err == nil && im.WasSource != "seed"; !im.Kept {
+			q.Status = StatusActive
+			if err := Upsert(ctx, pool, q); err != nil {
+				return out, fmt.Errorf("registry: import %s: %w", q.Name, err)
+			}
+		}
+		out = append(out, im)
+	}
+	return out, nil
+}
+
 var placeholder = regexp.MustCompile(`^\{\{(\w+)\}\}$`)
 
 // Render fills the variables template. Placeholders without a value become

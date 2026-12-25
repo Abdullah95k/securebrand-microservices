@@ -109,7 +109,7 @@ func TestErasuresRepublishAndTombstone(t *testing.T) {
 		t.Fatalf("live: %+v", r)
 	}
 	candidate := "candidate:" + contract.CandidateKey("fb", "ExamplePage") + "|ig:account:1"
-	if _, err := db.Exec(ctx, `INSERT INTO contract_state (id, content_hash) VALUES ($1, '\x01')`, candidate); err != nil {
+	if _, err := db.Exec(ctx, `INSERT INTO contract_state (id, content_hash) VALUES ($1, '\x01'), ('coverage/fb:post:1001', '\x01')`, candidate); err != nil {
 		t.Fatal(err)
 	}
 
@@ -190,7 +190,7 @@ func TestErasuresRepublishAndTombstone(t *testing.T) {
 		}
 	}
 	var left int
-	if err := db.QueryRow(ctx, `SELECT count(*) FROM contract_state WHERE id = 'fb:account:1001' OR id = $1`, candidate).Scan(&left); err != nil || left != 0 {
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM contract_state WHERE id LIKE '%:1001' OR id = $1`, candidate).Scan(&left); err != nil || left != 0 {
 		t.Errorf("%d rows about the account kept (%v)", left, err)
 	}
 }

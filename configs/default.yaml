@@ -526,6 +526,7 @@ contract:
   erasures: false
   # collection.coverage.v1, with enabled: one record for each page job that
   # ends (completed, partial, failed or cancelled), with what it missed and
-  # why, and the oldest and newest post time it looked through. The platform
-  # creates the topic.
+  # why, and the oldest and newest post time it looked through; and, on
+  # content.post.v1, how each post's comments were read, and when. The
+  # platform creates the topics.
   coverage: false

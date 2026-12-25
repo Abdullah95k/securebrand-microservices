@@ -9,7 +9,7 @@ scale:
    what would it cost per month?
 4. How far back do logged-out timelines go?
 
-It also replaces the placeholder doc_ids in `configs/queries.seed.yaml` and
+It also brings the doc_ids in `configs/queries.facebook.yaml` up to date and
 captures real response fixtures so the parsers can be checked against
 Facebook's current shapes.
 
@@ -265,7 +265,7 @@ To get the parsers and doc_ids updated, start a Claude Code session on this
 repository and attach the bundle, or share it with whoever maintains the
 parsers. With it, they can:
 - adjust the parsers to the real shapes;
-- update `configs/queries.seed.yaml` with the discovered doc_ids and variables;
+- update `configs/queries.facebook.yaml` with the discovered doc_ids and variables;
 - set the pacing and proxy defaults (`fb.identity_rps`, `fb.proxy.routing`, `limits.max_age_days`) to the measured values;
 - regenerate the golden files (`make golden`).
 

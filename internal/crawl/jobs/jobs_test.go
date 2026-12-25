@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"maps"
 	"testing"
 	"time"
 
@@ -246,5 +247,46 @@ func TestCappedPostIsNotReadAgain(t *testing.T) {
 	}
 	if ps, err := tr.Posts(ctx, "j"); err != nil || len(ps) != 1 || ps[0].State != PostCapped {
 		t.Fatalf("%+v, %v", ps, err)
+	}
+}
+
+// The job's last reading of each post: a later one replaces it, and the
+// mark that it found too few comments.
+func TestReads(t *testing.T) {
+	mr := miniredis.RunT(t)
+	tr := New(redis.NewClient(&redis.Options{Addr: mr.Addr()}))
+	ctx := context.Background()
+	at := time.Date(2026, 12, 25, 9, 0, 0, 123456000, time.UTC)
+	want := func(when string, w map[int64]Read) {
+		t.Helper()
+		got, err := tr.Reads(ctx, "j")
+		if err != nil || !maps.Equal(got, w) {
+			t.Fatalf("%s: %v %v, want %v", when, got, err, w)
+		}
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	want("none", map[int64]Read{})
+	must(tr.ReadBegan(ctx, "j", at))
+	want("no post", map[int64]Read{})
+	must(tr.ReadBegan(ctx, "j", at, 1, 2))
+	must(tr.ReadBehind(ctx, "j", 1))
+	must(tr.ReadBehind(ctx, "j", 3))
+	must(tr.ReadBegan(ctx, "other", at, 4))
+	want("two", map[int64]Read{1: {Began: at, Behind: true}, 2: {Began: at}})
+	must(tr.ReadBegan(ctx, "j", at.Add(time.Minute), 1))
+	want("read again", map[int64]Read{1: {Began: at.Add(time.Minute)}, 2: {Began: at}})
+	// They go with the job.
+	must(tr.Expire(ctx, "j", time.Minute))
+	mr.FastForward(2 * time.Minute)
+	want("expired", map[int64]Read{})
+	for _, k := range mr.Keys() {
+		if k == key("j", "behind") || k == key("j", "reads") {
+			t.Errorf("%s kept", k)
+		}
 	}
 }

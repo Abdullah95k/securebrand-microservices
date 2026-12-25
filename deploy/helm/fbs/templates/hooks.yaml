@@ -5,8 +5,16 @@
 {{- if .Values.hooks.migrate }}{{ $jobs = append $jobs (merge (dict "name" "migrate" "args" (list "migrate" "up")) $pre) }}{{ end -}}
 {{- if .Values.hooks.topics }}{{ $jobs = append $jobs (merge (dict "name" "topics" "args" (list "kafka" "apply" "--replicas" (toString .Values.hooks.topicReplicas))) $pre) }}{{ end -}}
 {{- if .Values.hooks.schemas }}{{ $jobs = append $jobs (merge (dict "name" "schemas" "args" (list "schemas" "apply")) $pre) }}{{ end -}}
-{{- /* After the release is up: registers config.pages.seed. */ -}}
-{{- if .Values.hooks.seedPages }}{{ $jobs = append $jobs (merge (dict "name" "seed-pages" "args" (list "pages" "seed")) $post) }}{{ end -}}
+{{- /* After the release is up: registers config.pages.seed. It waits up to
+       25 minutes for real query ids if any are missing, but only while a
+       registry-sync pod runs to find them; its deadline, retries included,
+       also leaves room for the 45 minutes it waits for a database slot. */ -}}
+{{- if .Values.hooks.seedPages -}}
+{{- $sync := index .Values.components "registry-sync" -}}
+{{- $args := list "pages" "seed" -}}
+{{- if or (not $sync.enabled) (eq (int $sync.replicas) 0) }}{{ $args = append $args "--registry-sync=false" }}{{ end -}}
+{{- $jobs = append $jobs (merge (dict "name" "seed-pages" "args" $args "deadline" 4500) $post) -}}
+{{- end -}}
 {{- /* And the Iraq keywords with their variants, for discovery. */ -}}
 {{- if .Values.hooks.seedKeywords }}{{ $jobs = append $jobs (merge (dict "name" "seed-keywords" "args" (list "discovery" "keywords" "seed")) $post) }}{{ end -}}
 {{- range $jobs }}
@@ -22,6 +30,9 @@ metadata:
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
   backoffLimit: 3
+  {{- with .deadline }}
+  activeDeadlineSeconds: {{ . }}
+  {{- end }}
   template:
     spec:
       restartPolicy: OnFailure

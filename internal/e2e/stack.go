@@ -28,6 +28,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/app"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
 	"github.com/abdullah95k/securebrand-microservices/internal/contract"
+	"github.com/abdullah95k/securebrand-microservices/internal/crawl/checkpoint"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
 	"github.com/abdullah95k/securebrand-microservices/internal/discovery"
 	"github.com/abdullah95k/securebrand-microservices/internal/dispatch"
@@ -308,7 +309,7 @@ func (s *Stack) RestartFinalizer() {
 	s.stop("finalizer")
 	cfg := s.Cfg
 	fin := &scheduler.Finalizer{DB: s.DB, Jobs: s.tracker, Producer: s.Producer, Timeout: cfg.Scheduler.FinalizeTimeout, Adaptive: s.Adaptive,
-		Deletions: scheduler.DeletionsFrom(cfg)}
+		Deletions: scheduler.DeletionsFrom(cfg), Marks: checkpoint.New(s.Redis)}
 	if cfg.Contract.PublishesCoverage() {
 		fin.Coverage = s.contract()
 	}

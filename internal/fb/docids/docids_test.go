@@ -49,20 +49,20 @@ func TestScannerFetchesEachBundleOnce(t *testing.T) {
 		}
 		return []byte(`__d("AQuery_facebookRelayOperation",[],(function(a,b,c,d,e,f){e.exports="123456789"}),null);`), nil
 	}}
-	out := map[string]string{}
-	if n := s.Page(context.Background(), html, page, out); n != 2 || out["AQuery"] != "123456789" {
+	out := Found{}
+	if n := s.Page(context.Background(), html, page, &out); n != 2 || out.IDs["AQuery"] != "123456789" {
 		t.Fatalf("first: %d %v", n, out)
 	}
 	// a.js is remembered; b.js failed and is fetched again, then c.js.
-	out = map[string]string{}
-	if n := s.Page(context.Background(), html, page, out); n != 2 || out["AQuery"] != "123456789" {
+	out = Found{}
+	if n := s.Page(context.Background(), html, page, &out); n != 2 || out.IDs["AQuery"] != "123456789" {
 		t.Fatalf("second: %d %v", n, out)
 	}
 	if fetched["https://static.xx.fbcdn.net/rsrc.php/v3/a.js"] != 1 || fetched["https://static.xx.fbcdn.net/rsrc.php/v3/b.js"] != 2 ||
 		fetched["https://static.xx.fbcdn.net/rsrc.php/v3/c.js"] != 1 {
 		t.Fatalf("fetches %v", fetched)
 	}
-	if n := s.Page(context.Background(), html, page, map[string]string{}); n != 0 {
+	if n := s.Page(context.Background(), html, page, &Found{}); n != 0 {
 		t.Fatalf("everything is cached: %d", n)
 	}
 }

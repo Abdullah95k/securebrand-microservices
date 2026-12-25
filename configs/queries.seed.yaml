@@ -1,10 +1,10 @@
 # Facebook web GraphQL query registry seed.
 #
-# IMPORTANT: doc_ids rotate frequently and the values below are placeholders.
-# Run `fbs-spike capture` (Phase 0) against real logged-out Facebook to record
-# the current friendly_name -> doc_id pairs and variable shapes, then update
-# this file or the fb_queries table (PUT /v1/admin/queries/{name}). Rows here
-# are upserted with source=seed and never overwrite non-seed rows.
+# IMPORTANT: the doc_ids below are placeholders that only fakefb accepts, and
+# the variables are simplified for it. `fbctl migrate up` upserts them with
+# source=seed, never over non-seed rows. When fb.base_url is Facebook itself
+# it then puts the real entries of queries.facebook.yaml in their place: a
+# query added here needs one there too.
 #
 # Variables are a JSON template. A string value of the form "{{name}}" is
 # replaced by the caller-provided value (JSON null when not provided).

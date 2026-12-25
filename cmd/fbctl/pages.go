@@ -155,13 +155,16 @@ func (im importer) register(ctx context.Context, body map[string]any) (created b
 // adds are backfilled (pages.seed_backfill), so it runs any number of times.
 // Page references that aren't valid fail it, after the valid ones are in.
 //
-// Against real Facebook it first waits (--wait) until every query has a
-// real doc_id: on a new database fbs-registry-sync discovers them on the
-// canary pages within minutes of starting, and until then every request
-// would fail.
+// Against real Facebook every query needs a real doc_id first, or every
+// request would fail. `fbctl migrate up` puts them in; if some are missing
+// all the same, it waits (--wait) for fbs-registry-sync to bring them. When
+// registry-sync doesn't run (--registry-sync=false) nothing will: it says so,
+// registers no page and succeeds, so a paused deployment doesn't hold up
+// the deploys after it. The next run registers the pages.
 func pagesSeed(ctx context.Context, cfg *config.Config, args []string) error {
 	fs := flag.NewFlagSet("pages seed", flag.ContinueOnError)
 	wait := fs.Duration("wait", 25*time.Minute, "how long to wait for real doc_ids (real Facebook only)")
+	syncs := fs.Bool("registry-sync", true, "whether fbs-registry-sync runs; if not, don't wait for it")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -176,7 +179,18 @@ func pagesSeed(ctx context.Context, cfg *config.Config, args []string) error {
 	defer db.Close()
 	if spike.IsFacebook(cfg.FB.BaseURL) {
 		list := func(ctx context.Context) ([]registry.Query, error) { return registry.List(ctx, db) }
-		if err := waitRegistryReady(ctx, list, 15*time.Second, *wait); err != nil {
+		if !*syncs {
+			*wait = 0
+		}
+		err := waitRegistryReady(ctx, list, 15*time.Second, *wait)
+		var notReady *notReadyError
+		if !*syncs && errors.As(err, &notReady) {
+			slog.Error("pages seed: NO PAGE WAS REGISTERED: queries have no real doc_id, and fbs-registry-sync, which would "+
+				"find them, is off. Run `fbctl migrate up`, or turn registry-sync on; the next deploy registers the pages",
+				"queries", notReady.missing, "pages", len(cfg.Pages.Seed))
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -210,6 +224,17 @@ func pagesSeed(ctx context.Context, cfg *config.Config, args []string) error {
 	return nil
 }
 
+// notReadyError: queries without an active, real doc_id.
+type notReadyError struct {
+	missing []string
+	after   time.Duration
+}
+
+func (e *notReadyError) Error() string {
+	return fmt.Sprintf("after %s the registry still has no real doc_id for %v: check fbs-registry-sync's runs "+
+		"(GET /v1/admin/registry-sync/runs) and registry_sync.canary_pages; the pages are seeded on the next deploy", e.after, e.missing)
+}
+
 // waitRegistryReady polls the registry until every query has an active,
 // real doc_id, or gives up after timeout naming the queries still missing.
 func waitRegistryReady(ctx context.Context, list func(context.Context) ([]registry.Query, error), every, timeout time.Duration) error {
@@ -224,8 +249,7 @@ func waitRegistryReady(ctx context.Context, list func(context.Context) ([]regist
 			return nil
 		}
 		if !time.Now().Before(deadline) {
-			return fmt.Errorf("after %s the registry still has no real doc_id for %v: check fbs-registry-sync's runs "+
-				"(GET /v1/admin/registry-sync/runs) and registry_sync.canary_pages; the pages are seeded on the next deploy", timeout, missing)
+			return &notReadyError{missing: missing, after: timeout}
 		}
 		slog.Info("pages seed: waiting for real doc_ids from fbs-registry-sync", "queries", missing)
 		select {

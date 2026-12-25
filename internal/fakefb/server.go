@@ -55,6 +55,13 @@ type Options struct {
 	// BundleOmits are friendly names the relay bundle does not declare
 	// (as if lazily loaded from a bundle the scan does not reach).
 	BundleOmits []string
+	// Requires are the provided variables an operation refuses a request
+	// without, as Facebook's do, by friendly name: its bundle module
+	// declares them, and the page's own first request carries their values.
+	Requires map[string]map[string]any
+	// HiddenInputs are friendly names whose module, the one that declares
+	// their variables, is in no bundle the page names.
+	HiddenInputs []string
 }
 
 // Server is the fake Facebook HTTP handler.
@@ -119,6 +126,29 @@ func (s *Server) OmitFromBundle(friendly ...string) {
 	s.mu.Unlock()
 }
 
+// Require makes friendly refuse requests that leave out the provided
+// variable name, whose value for a visitor is value. A nil value is one the
+// page's own requests don't show.
+func (s *Server) Require(friendly, name string, value any) {
+	s.mu.Lock()
+	if s.opts.Requires == nil {
+		s.opts.Requires = map[string]map[string]any{}
+	}
+	if s.opts.Requires[friendly] == nil {
+		s.opts.Requires[friendly] = map[string]any{}
+	}
+	s.opts.Requires[friendly][name] = value
+	s.mu.Unlock()
+}
+
+// HideInputs stops the relay bundle declaring friendly's variables: its
+// doc_id is still there.
+func (s *Server) HideInputs(friendly ...string) {
+	s.mu.Lock()
+	s.opts.HiddenInputs = append(s.opts.HiddenInputs, friendly...)
+	s.mu.Unlock()
+}
+
 // RotateDoc makes docID the only accepted doc_id for friendly.
 func (s *Server) RotateDoc(friendly, docID string) {
 	s.mu.Lock()
@@ -139,7 +169,21 @@ func (s *Server) renderer(r *http.Request) *renderer {
 	return &renderer{base: scheme + "://" + r.Host, mediaKey: s.mediaKey, mediaTTL: s.opts.Faults.MediaTTL,
 		topN: s.opts.TopReactions, inlineRepl: s.opts.InlineReply, drift: s.opts.Faults.Drift, driftReq: s.opts.Faults.DriftRequired,
 		jsOnly: s.opts.Faults.JSOnlyTokens, noID: s.opts.Faults.NoPageID, timeline: first(s.opts.Docs["ProfileCometTimelineFeedRefetchQuery"]),
-		bundle: s.bundlePath()}
+		bundle: s.bundlePath(), provided: s.provided()}
+}
+
+// provided are the provided variables the page's own requests carry.
+// Callers hold s.mu.
+func (s *Server) provided() map[string]any {
+	out := map[string]any{}
+	for _, vars := range s.opts.Requires {
+		for name, v := range vars {
+			if v != nil {
+				out[name] = v
+			}
+		}
+	}
+	return out
 }
 
 // bundlePath is the relay bundle's URL path. Like Facebook's, it is content
@@ -154,7 +198,7 @@ func (s *Server) bundlePath() string {
 	for _, name := range names {
 		_, _ = fmt.Fprintf(h, "%s=%v;", name, s.opts.Docs[name])
 	}
-	_, _ = fmt.Fprintf(h, "omit=%v", s.opts.BundleOmits)
+	_, _ = fmt.Fprintf(h, "omit=%v;requires=%v;hidden=%v", s.opts.BundleOmits, s.opts.Requires, s.opts.HiddenInputs)
 	return fmt.Sprintf("/rsrc.php/v3/%x/relay.js", h.Sum64())
 }
 
@@ -334,6 +378,19 @@ func (s *Server) graphql(w http.ResponseWriter, r *http.Request) {
 	var vars map[string]any
 	if err := json.Unmarshal([]byte(r.PostForm.Get("variables")), &vars); err != nil {
 		gqlError(w, 1357004, "invalid variables")
+		return
+	}
+	s.mu.Lock()
+	missing := false
+	for name := range s.opts.Requires[friendly] {
+		if v, ok := vars[name]; !ok || v == nil {
+			missing = true
+		}
+	}
+	s.mu.Unlock()
+	if missing {
+		// Facebook doesn't say which.
+		gqlError(w, 1675012, "missing_required_variable_value")
 		return
 	}
 	rd := s.renderer(r)
@@ -739,11 +796,37 @@ func (s *Server) bundle(w http.ResponseWriter) {
 	for _, name := range names {
 		fmt.Fprintf(&b, "__d(\"%s_facebookRelayOperation\",[],(function(a,b,c,d,e,f){e.exports=\"%s\"}),null);\n",
 			name, s.opts.Docs[name][0])
+		if len(s.opts.Requires[name]) > 0 && !contains(s.opts.HiddenInputs, name) {
+			b.WriteString(queryModule(name, s.opts.Requires[name]))
+		}
 	}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "application/javascript")
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	_, _ = io.WriteString(w, b.String())
+}
+
+// queryModule is an operation's Relay module, minified as in Facebook's
+// bundles: its arguments, among them the provided variables, whose values
+// come from modules of their own.
+func queryModule(name string, provided map[string]any) string {
+	names := make([]string, 0, len(provided))
+	for n := range provided {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var deps, args, list strings.Builder
+	for _, n := range names {
+		mod := strings.TrimSuffix(strings.TrimPrefix(n, "__relay_internal__pv__"), "relayprovider") + ".relayprovider"
+		fmt.Fprintf(&deps, `,"%s"`, mod)
+		fmt.Fprintf(&args, `,{defaultValue:null,kind:"LocalArgument",name:"%s"}`, n)
+		fmt.Fprintf(&list, `%s:n("%s"),`, n, mod)
+	}
+	return fmt.Sprintf(`__d("%[1]s.graphql",["%[1]s_facebookRelayOperation"%[2]s],(function(t,n,r,o,a,i){"use strict";`+
+		`var e=(function(){var e=[{defaultValue:null,kind:"LocalArgument",name:"count"},{defaultValue:!1,kind:"LocalArgument",name:"useDefaultActor"}%[3]s];`+
+		`return{fragment:{argumentDefinitions:e,kind:"Fragment",metadata:null,name:"%[1]s"},kind:"Request",`+
+		`params:{id:n("%[1]s_facebookRelayOperation"),metadata:{},name:"%[1]s",operationKind:"query",text:null,providedVariables:{%[4]s}}}})();`+
+		`a.exports=e}),null);`+"\n", name, deps.String(), args.String(), strings.TrimSuffix(list.String(), ","))
 }
 
 // RotatedDocs returns docs with every doc_id replaced by a different,

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	contentv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/content/v1"
 	coveragev1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/coverage/v1"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -21,8 +22,10 @@ import (
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
 	"github.com/abdullah95k/securebrand-microservices/internal/contract"
+	"github.com/abdullah95k/securebrand-microservices/internal/crawl/checkpoint"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/emit"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
+	"github.com/abdullah95k/securebrand-microservices/internal/fb/parse"
 	"github.com/abdullah95k/securebrand-microservices/internal/persist"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
@@ -46,8 +49,10 @@ type Finalizer struct {
 	// full read of their post during the job no longer returned them.
 	Deletions Deletions
 	// Coverage, when set, sends each finished job's collection.coverage.v1
-	// record (contract.coverage).
+	// record, and the coverage of each post it read (contract.coverage).
 	Coverage *contract.Publisher
+	// Marks tells which posts still miss part of a reply thread.
+	Marks *checkpoint.Store
 
 	pending []finalBatch
 	held    map[string]bool // jobs in pending
@@ -171,10 +176,13 @@ func (f *Finalizer) finalize(ctx context.Context, id string) error {
 	if deleted > 0 {
 		st.Counters["comments_deleted"] += deleted
 	}
-	comp, err := f.coverage(ctx, posts, topics.LaneName(taskLane(lane)))
+	comp, stored, err := f.coverage(ctx, posts, topics.LaneName(taskLane(lane)))
 	if err != nil {
 		return err
 	}
+	// Before anything that can fail the job and have it finalised again: by
+	// then a post it never read no longer looks new (f.postReads).
+	f.sendPostCoverage(ctx, id, created, posts, stored)
 	final := "completed"
 	switch {
 	case status == "cancelling":
@@ -402,10 +410,92 @@ func (f *Finalizer) missing(ctx context.Context, job string, p jobs.Pass) ([]*fb
 	return out, rows.Err()
 }
 
+// storedPost is what the database holds of one of the job's posts.
+type storedPost struct {
+	id, page     int64
+	reported     *int64 // Facebook's count of its comments
+	top, replies int64
+	readBefore   bool // an earlier job tried to read its comments
+}
+
+// sendPostCoverage sends the coverage of each post the job read
+// (contract.coverage), without waiting for it. It never fails the job: a
+// post it leaves out sends its own when it is next read.
+func (f *Finalizer) sendPostCoverage(ctx context.Context, job string, created time.Time, posts []jobs.PostState, stored []storedPost) {
+	if f.Coverage == nil || len(stored) == 0 {
+		return
+	}
+	reads, err := f.postReads(ctx, job, created, posts, stored)
+	if err != nil {
+		slog.Warn("finalizer: the posts' coverage was not sent", "job", job, "err", err)
+		metrics.ContractEvents.WithLabelValues("post_coverage", "failed").Add(float64(len(stored)))
+		return
+	}
+	f.Coverage.PublishPostCoverage(ctx, reads)
+}
+
+// postReads tells how the job left each post's comments. A post it has no
+// reading of is left out, so the last one stays, unless none was ever tried.
+func (f *Finalizer) postReads(ctx context.Context, job string, created time.Time, posts []jobs.PostState, stored []storedPost) ([]contract.PostRead, error) {
+	read, err := f.Jobs.Reads(ctx, job)
+	if err != nil {
+		return nil, fmt.Errorf("the job's readings: %w", err)
+	}
+	ids := make([]int64, len(stored))
+	for i, s := range stored {
+		ids[i] = s.id
+	}
+	missing := map[int64]bool{} // posts with a reply thread that was not read to its end
+	if f.Marks != nil {
+		if missing, err = f.Marks.IncompleteAmong(ctx, ids); err != nil {
+			return nil, fmt.Errorf("the posts' marks: %w", err)
+		}
+	}
+	states := make(map[int64]string, len(posts))
+	for _, p := range posts {
+		states[p.PostID] = p.State
+	}
+	var out []contract.PostRead
+	for _, s := range stored {
+		r := contract.PostRead{PostID: s.id, PageID: s.page, JobID: job, Collected: s.top, Replies: s.replies, Reported: s.reported,
+			ParserVersion: parse.CommentsVersion}
+		state := states[s.id]
+		last, ok := read[s.id]
+		switch {
+		case ok:
+			r.Began = last.Began
+			r.State, r.Reason = readState(state, last.Behind, missing[s.id])
+		case state != jobs.PostComplete && state != jobs.PostCapped && !s.readBefore && s.top+s.replies == 0:
+			r.Began, r.State, r.Reason = created, contentv1.CommentsState_COMMENTS_STATE_NOT_READ, "error"
+			if state == jobs.PostTruncated {
+				r.Reason = "wall"
+			}
+		default:
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// readState is the contract's state of a reading, and why it isn't complete.
+func readState(state string, behind, missing bool) (contentv1.CommentsState, string) {
+	switch {
+	case state == jobs.PostTruncated:
+		return contentv1.CommentsState_COMMENTS_STATE_TRUNCATED, "wall"
+	case state != jobs.PostComplete && state != jobs.PostCapped, missing:
+		return contentv1.CommentsState_COMMENTS_STATE_TRUNCATED, "error"
+	case state == jobs.PostCapped, behind:
+		return contentv1.CommentsState_COMMENTS_STATE_PARTIAL, "limit"
+	}
+	return contentv1.CommentsState_COMMENTS_STATE_COMPLETE, ""
+}
+
 // coverage writes per-post collected counts and completeness, and returns
-// the job summary.
-func (f *Finalizer) coverage(ctx context.Context, posts []jobs.PostState, lane string) (Completeness, error) {
+// the job summary and what is stored of each post.
+func (f *Finalizer) coverage(ctx context.Context, posts []jobs.PostState, lane string) (Completeness, []storedPost, error) {
 	var c Completeness
+	var stored []storedPost
 	var ids []int64
 	var created []time.Time
 	var states []string
@@ -436,7 +526,7 @@ func (f *Finalizer) coverage(ctx context.Context, posts []jobs.PostState, lane s
 	c.Posts = int64(len(ids))
 	if len(ids) == 0 {
 		c.MedianRatio, c.MinRatio = 1, 1
-		return c, nil
+		return c, nil, nil
 	}
 	rows, err := f.DB.Query(ctx, `
 		WITH t AS (
@@ -446,7 +536,9 @@ func (f *Finalizer) coverage(ctx context.Context, posts []jobs.PostState, lane s
 				(SELECT count(*) FROM comments c WHERE c.post_created_at = t.created AND c.post_id = t.post_id AND c.depth = 0
 					AND c.status = 'visible') AS top,
 				(SELECT count(*) FROM comments c WHERE c.post_created_at = t.created AND c.post_id = t.post_id AND c.depth > 0
-					AND c.status = 'visible') AS replies
+					AND c.status = 'visible') AS replies,
+				EXISTS (SELECT 1 FROM posts o WHERE o.post_created_at = t.created AND o.post_id = t.post_id
+					AND o.comments_synced_at IS NOT NULL) AS read_before
 			FROM t
 		)
 		UPDATE posts p SET comments_collected = counts.top, replies_collected = counts.replies,
@@ -454,26 +546,31 @@ func (f *Finalizer) coverage(ctx context.Context, posts []jobs.PostState, lane s
 				ELSE least(1.0, (counts.top + counts.replies)::real / p.comment_count_total) END,
 			comments_state = counts.state, comments_synced_at = now()
 		FROM counts WHERE p.post_created_at = counts.created AND p.post_id = counts.post_id
-		RETURNING coalesce(p.comment_count_total, 0), counts.top + counts.replies, p.completeness`, ids, created, states)
+		RETURNING p.post_id, p.page_id, p.comment_count_total, counts.top, counts.replies, counts.read_before, p.completeness`, ids, created, states)
 	if err != nil {
-		return c, fmt.Errorf("coverage: %w", err)
+		return c, nil, fmt.Errorf("coverage: %w", err)
 	}
 	var ratios []float64
 	for rows.Next() {
-		var reported, collected int64
+		var s storedPost
 		var ratio float32
-		if err := rows.Scan(&reported, &collected, &ratio); err != nil {
+		if err := rows.Scan(&s.id, &s.page, &s.reported, &s.top, &s.replies, &s.readBefore, &ratio); err != nil {
 			rows.Close()
-			return c, err
+			return c, nil, err
+		}
+		stored = append(stored, s)
+		var reported int64
+		if s.reported != nil {
+			reported = *s.reported
 		}
 		c.CommentsReported += reported
-		c.CommentsCollected += collected
+		c.CommentsCollected += s.top + s.replies
 		ratios = append(ratios, float64(ratio))
 		metrics.CommentCompleteness.WithLabelValues(lane).Observe(float64(ratio))
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return c, err
+		return c, nil, err
 	}
 	if len(ratios) > 0 {
 		sort.Float64s(ratios)
@@ -482,7 +579,7 @@ func (f *Finalizer) coverage(ctx context.Context, posts []jobs.PostState, lane s
 		c.MedianRatio = math.Round(c.MedianRatio*1000) / 1000
 		c.MinRatio = math.Round(c.MinRatio*1000) / 1000
 	}
-	return c, nil
+	return c, stored, nil
 }
 
 // blockedEmpty says whether a job was blocked (a wall, a rate limit, a

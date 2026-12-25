@@ -110,10 +110,11 @@ config:
   privacy:
     raw_erasure:
       enabled: true
-  # fbs-registry-sync finds the real query ids on these public pages, which
-  # post daily and get reply threads, and follows them when they rotate. A
-  # new database starts with placeholder ids: without canary pages nothing
-  # is collected. The pilot's canaries, the first three pages below.
+  # fbs-registry-sync follows Facebook's query ids on these public pages,
+  # which post daily and get reply threads. A new database starts with the
+  # ids of configs/queries.facebook.yaml (hooks.migrate), which Facebook
+  # retires one day: without canary pages collection then stops. The
+  # pilot's canaries, the first three pages below.
   registry_sync:
     canary_pages:
       - "https://www.facebook.com/Baghdadtodayiq"

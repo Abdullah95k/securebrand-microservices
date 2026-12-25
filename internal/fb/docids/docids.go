@@ -1,5 +1,6 @@
 // Package docids finds Facebook's current Relay operation ids
-// (friendly_name -> doc_id) in page HTML and the JS bundles it references.
+// (friendly_name -> doc_id), and the variables the operations take, in page
+// HTML and the JS bundles it references.
 // Facebook rotates doc_ids with its deploys; the fbs-spike and the
 // registry-sync service use this to follow them.
 package docids
@@ -88,8 +89,8 @@ func HTTPFetcher(hc *http.Client) Fetcher {
 }
 
 // Scanner scans pages and their bundles. Bundle URLs are content-addressed
-// and immutable, so each bundle's ids are remembered and it is fetched
-// once per Scanner.
+// and immutable, so what each bundle declares is remembered and it is
+// fetched once per Scanner.
 type Scanner struct {
 	Fetch Fetcher
 	// MaxBundles caps the bundles fetched per Page call.
@@ -97,23 +98,38 @@ type Scanner struct {
 	// MaxCached caps the remembered bundles; 0 means 4096.
 	MaxCached int
 
-	cache map[string]map[string]string
+	cache map[string]declared
+}
+
+// declared is what one bundle declares.
+type declared struct {
+	ids    map[string]string
+	inputs map[string]Inputs
+}
+
+func (d declared) addTo(out *Found) {
+	for k, v := range d.ids {
+		out.IDs[k] = v
+	}
+	for k, v := range d.inputs {
+		out.Inputs[k] = v
+	}
 }
 
 // Page scans html and up to MaxBundles of the bundles it references into
 // out. It returns the number of bundles fetched; bundles that fail to
 // download are skipped and fetched again on the next call.
-func (s *Scanner) Page(ctx context.Context, html []byte, pageURL *url.URL, out map[string]string) int {
-	Scan(html, out)
+func (s *Scanner) Page(ctx context.Context, html []byte, pageURL *url.URL, out *Found) int {
+	out.init()
+	Scan(html, out.IDs)
+	ScanValues(html, out.Values)
 	if s.cache == nil {
-		s.cache = map[string]map[string]string{}
+		s.cache = map[string]declared{}
 	}
 	fetched := 0
 	for _, src := range Bundles(html, pageURL) {
-		if ids, ok := s.cache[src]; ok {
-			for k, v := range ids {
-				out[k] = v
-			}
+		if d, ok := s.cache[src]; ok {
+			d.addTo(out)
 			continue
 		}
 		if fetched >= s.MaxBundles {
@@ -124,11 +140,10 @@ func (s *Scanner) Page(ctx context.Context, html []byte, pageURL *url.URL, out m
 		if err != nil {
 			continue
 		}
-		ids := map[string]string{}
-		Scan(b, ids)
-		for k, v := range ids {
-			out[k] = v
-		}
+		d := declared{ids: map[string]string{}, inputs: map[string]Inputs{}}
+		Scan(b, d.ids)
+		ScanInputs(b, d.inputs)
+		d.addTo(out)
 		limit := s.MaxCached
 		if limit <= 0 {
 			limit = 4096
@@ -136,7 +151,7 @@ func (s *Scanner) Page(ctx context.Context, html []byte, pageURL *url.URL, out m
 		if len(s.cache) >= limit {
 			clear(s.cache)
 		}
-		s.cache[src] = ids
+		s.cache[src] = d
 	}
 	return fetched
 }

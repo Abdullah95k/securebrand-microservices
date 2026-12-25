@@ -146,7 +146,9 @@ hooks:
   schemas: false
   # After each install and upgrade, `fbctl pages seed` registers
   # config.pages.seed: pages already scheduled are left as they are; each
-  # new one is backfilled (config.pages.seed_backfill).
+  # new one is backfilled (config.pages.seed_backfill). While queries lack
+  # real ids and registry-sync is off (0 replicas), it registers nothing,
+  # says so and succeeds.
   seedPages: false
   # After each install and upgrade, `fbctl discovery keywords seed` loads the
   # Iraq keywords and their variants (configs/discovery/iraq.yaml and

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"gopkg.in/yaml.v3"
@@ -23,6 +24,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/fixtures"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/pg"
+	"github.com/abdullah95k/securebrand-microservices/internal/spike"
 	"github.com/abdullah95k/securebrand-microservices/internal/store"
 	"github.com/abdullah95k/securebrand-microservices/internal/topics"
 )
@@ -63,12 +65,60 @@ func migrate(ctx context.Context, cfg *config.Config, sub string) error {
 	if err := registry.ApplySeed(ctx, db, seed); err != nil {
 		return err
 	}
+	if spike.IsFacebook(cfg.FB.BaseURL) {
+		if err := seedFacebook(ctx, db); err != nil {
+			return err
+		}
+	}
 	n, err := store.EnsurePartitions(ctx, db, time.Now(), store.PartitionWindow{
 		MonthsBack: cfg.Limits.MaxAgeCapDays/30 + 1, MonthsAhead: cfg.Scheduler.PartitionMonthsAhead, DaysBack: 1, DaysAhead: 14})
 	if err != nil {
 		return err
 	}
 	fmt.Printf("migrated; registry seeded (%d queries); %d partitions created\n", len(seed.Queries), n)
+	return nil
+}
+
+// facebookSeed holds Facebook's real query ids and request inputs.
+const facebookSeed = "queries.facebook.yaml"
+
+// seedFacebook gives the queries still on the seed's placeholders, which only
+// fakefb accepts, Facebook's real ids and inputs, also with source seed: an
+// import, a promotion or a manual entry replaces them for good. It fails
+// when a query is left with a placeholder: nothing would be collected, and
+// fbs-registry-sync finds ids but not all their inputs.
+func seedFacebook(ctx context.Context, db *pgxpool.Pool) error {
+	b, err := configs.FS.ReadFile(facebookSeed)
+	if err != nil {
+		return err
+	}
+	seed, err := registry.ParseSeed(b)
+	if err != nil {
+		return err
+	}
+	done, err := registry.Import(ctx, db, seed, true)
+	if err != nil {
+		return err
+	}
+	for _, im := range done {
+		if !im.Kept && im.Was != im.DocID {
+			fmt.Printf("registry: %s now has the real id and inputs built in for Facebook (%s, was %s)\n", im.Name, im.DocID, im.Was)
+		}
+	}
+	qs, err := registry.List(ctx, db)
+	if err != nil {
+		return err
+	}
+	var left []string
+	for _, q := range qs {
+		if q.Status == registry.StatusActive && registry.IsPlaceholderDocID(q.DocID) {
+			left = append(left, q.Name)
+		}
+	}
+	if len(left) > 0 {
+		return fmt.Errorf("registry: %v still have placeholder ids, which Facebook refuses: add their real entries to configs/%s, "+
+			"or load them with `fbctl registry import`", left, facebookSeed)
+	}
 	return nil
 }
 

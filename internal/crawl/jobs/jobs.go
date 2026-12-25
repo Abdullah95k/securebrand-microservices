@@ -201,6 +201,64 @@ func (t *Tracker) Posts(ctx context.Context, job string) ([]PostState, error) {
 	return out, nil
 }
 
+// Read is the job's last reading of a post's comments.
+type Read struct {
+	// Began is when its first page was asked for: a comment made later may
+	// be missing from it.
+	Began time.Time
+	// Behind: it stopped at the comments already stored, some of the others
+	// may be unread, and the post was not read whole in this job.
+	Behind bool
+}
+
+// ReadBegan records that a reading of the posts' comments that began at at
+// brought its first page. It replaces an earlier reading in the job.
+func (t *Tracker) ReadBegan(ctx context.Context, job string, at time.Time, posts ...int64) error {
+	if len(posts) == 0 {
+		return nil
+	}
+	reads := make([]any, 0, 2*len(posts))
+	fields := make([]string, 0, len(posts))
+	for _, p := range posts {
+		f := strconv.FormatInt(p, 10)
+		reads, fields = append(reads, f, at.UnixMicro()), append(fields, f)
+	}
+	pipe := t.r.TxPipeline()
+	pipe.HSet(ctx, key(job, "reads"), reads...)
+	pipe.HDel(ctx, key(job, "behind"), fields...)
+	pipe.PExpire(ctx, key(job, "reads"), ttl)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// ReadBehind marks the job's last reading of the post as Behind.
+func (t *Tracker) ReadBehind(ctx context.Context, job string, post int64) error {
+	pipe := t.r.TxPipeline()
+	pipe.HSet(ctx, key(job, "behind"), strconv.FormatInt(post, 10), 1)
+	pipe.PExpire(ctx, key(job, "behind"), ttl)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// Reads returns the job's last reading of each post it read.
+func (t *Tracker) Reads(ctx context.Context, job string) (map[int64]Read, error) {
+	pipe := t.r.Pipeline()
+	reads, behind := pipe.HGetAll(ctx, key(job, "reads")), pipe.HGetAll(ctx, key(job, "behind"))
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	out := make(map[int64]Read, len(reads.Val()))
+	for f, v := range reads.Val() {
+		id, err1 := strconv.ParseInt(f, 10, 64)
+		us, err2 := strconv.ParseInt(v, 10, 64)
+		if err1 == nil && err2 == nil {
+			_, b := behind.Val()[f]
+			out[id] = Read{Began: time.UnixMicro(us).UTC(), Behind: b}
+		}
+	}
+	return out, nil
+}
+
 // tailPosts is how many posts at the end of a timeline scan decide how far
 // back it looked: one or two of them may be out of order (an old post shared
 // or moved up), as crawler.consecutive_old_stop also takes them to be.
@@ -461,7 +519,7 @@ func (t *Tracker) Finalized(ctx context.Context, job string) error {
 // Expire shortens the retention of a finished job's keys.
 func (t *Tracker) Expire(ctx context.Context, job string, d time.Duration) error {
 	pipe := t.r.Pipeline()
-	for _, n := range []string{"spawned", "done", "pending", "counters", "last", "posts", "cancel", "passes", "passed", "looked"} {
+	for _, n := range []string{"spawned", "done", "pending", "counters", "last", "posts", "cancel", "passes", "passed", "looked", "reads", "behind"} {
 		pipe.PExpire(ctx, key(job, n), d)
 	}
 	_, err := pipe.Exec(ctx)
