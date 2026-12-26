@@ -40,6 +40,10 @@ const (
 	PostFailed  = "failed"
 )
 
+// TimelinesFinished counts a job's timeline scans that ended: a page job
+// with one has found the page's posts, and only their comments may be left.
+const TimelinesFinished = "timelines_finished"
+
 func key(job, name string) string { return "{job:" + job + "}:" + name }
 
 var spawnScript = redis.NewScript(`

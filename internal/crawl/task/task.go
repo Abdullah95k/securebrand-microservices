@@ -15,6 +15,7 @@ import (
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	taskv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fbs/task/v1"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
+	"github.com/abdullah95k/securebrand-microservices/internal/topics"
 )
 
 var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -53,6 +54,31 @@ func ScopeKey(t *taskv1.Task) string {
 	return "unknown"
 }
 
+// OfNewPost reports whether t collects the comments or replies of a new post
+// on the scheduled lane (crawler.new_posts).
+func OfNewPost(t *taskv1.Task, c config.NewPosts, now time.Time) bool {
+	if !c.Enabled || c.MaxAge <= 0 || t.Lane != taskv1.Lane_LANE_P1 {
+		return false
+	}
+	var created *timestamppb.Timestamp
+	switch s := t.Scope.(type) {
+	case *taskv1.Task_Post:
+		created = s.Post.PostCreatedAt
+	case *taskv1.Task_Thread:
+		created = s.Thread.PostCreatedAt
+	}
+	return created != nil && now.Sub(created.AsTime()) < c.MaxAge
+}
+
+// Topic returns the topic t waits in: its lane's, or the one for new posts.
+// A post that is no longer new goes on in its lane's.
+func Topic(t *taskv1.Task, c config.NewPosts, now time.Time) string {
+	if OfNewPost(t, c, now) {
+		return topics.NewPosts(t.Kind)
+	}
+	return topics.Task(t.Kind, t.Lane)
+}
+
 // Finalize sets the deterministic task id (and lineage for a new stream).
 func Finalize(t *taskv1.Task) *taskv1.Task {
 	if t.LineageId == "" {
@@ -79,6 +105,7 @@ func Continuation(t *taskv1.Task, cursor string) *taskv1.Task {
 // sets Stalls, which only it can tell from the task's checkpoint.
 func Retry(t *taskv1.Task, cursor string) *taskv1.Task {
 	c := cloneShallow(t)
+	c.EnqueuedAt = t.EnqueuedAt // when it was first queued
 	c.Attempt = t.Attempt + 1
 	if cursor != "" {
 		c.Cursor = cursor

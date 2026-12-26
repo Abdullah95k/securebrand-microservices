@@ -37,6 +37,7 @@ func TestTopicLane(t *testing.T) {
 	for topic, want := range map[string]int16{
 		"fbs.task.page.p0": 1, "fbs.task.post.p1": 2, "fbs.task.thread.p2": 3,
 		"fbs.task.media": 0, "fbs.task.retry.30s": 0, "fbs.task.dlq": 0, "fbs.task.page.p9": 0, "fb.post.v1": 0,
+		"fbs.task.post.new": 2, "fbs.task.thread.new": 2,
 	} {
 		l, ok := topicLane(topic)
 		if ok != (want != 0) || (ok && int16(l) != want) {

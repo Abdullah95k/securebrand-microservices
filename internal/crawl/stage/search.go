@@ -51,7 +51,7 @@ func (s *SearchStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	} else if !ok {
 		return done(c)
 	}
-	id, err := d.identity(ctx, "search", t.Stalls)
+	id, err := d.identity(ctx, "search", t)
 	if err != nil {
 		return noIdentity(t, err, c)
 	}

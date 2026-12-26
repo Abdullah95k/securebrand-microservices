@@ -160,9 +160,22 @@ type Stage interface {
 }
 
 // identity acquires an identity for a query class, on the tier tierFor
-// picks.
-func (d *Deps) identity(ctx context.Context, class string, stalls uint32) (*session.Identity, error) {
-	return d.Pool.Acquire(ctx, d.tierFor(class, stalls))
+// picks. With crawler.new_posts, on-demand work and new posts' comments and
+// replies are the first in line for one.
+func (d *Deps) identity(ctx context.Context, class string, t *taskv1.Task) (*session.Identity, error) {
+	tier := d.tierFor(class, t.Stalls)
+	if np := d.Cfg.Crawler.NewPosts; np.Enabled && (t.Lane == taskv1.Lane_LANE_P0 || task.OfNewPost(t, np, d.now())) {
+		return d.Pool.AcquireFirst(ctx, tier)
+	}
+	return d.Pool.Acquire(ctx, tier)
+}
+
+// topic is the topic t waits in (task.Topic).
+func (d *Deps) topic(t *taskv1.Task) string {
+	if d.Cfg == nil {
+		return topics.Task(t.Kind, t.Lane)
+	}
+	return task.Topic(t, d.Cfg.Crawler.NewPosts, d.now())
 }
 
 // tierFor picks the tier for a task's next attempt: cheapest first,
@@ -264,7 +277,7 @@ func (d *Deps) spawn(ctx context.Context, children ...*taskv1.Task) error {
 	recs := make([]*kgo.Record, 0, len(children))
 	for i, c := range children {
 		ids[i] = c.TaskId
-		rec, err := d.Producer.Record(topics.Task(c.Kind, c.Lane), task.ScopeKey(c), c)
+		rec, err := d.Producer.Record(d.topic(c), task.ScopeKey(c), c)
 		if err != nil {
 			return err
 		}

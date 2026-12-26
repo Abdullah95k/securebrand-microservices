@@ -13,6 +13,10 @@ topics:
   - {name: fbs.task.post.p0,   partitions: 48, retention: 24h}
   - {name: fbs.task.post.p1,   partitions: 48, retention: 24h}
   - {name: fbs.task.post.p2,   partitions: 48, retention: 24h}
+  # Comments and replies of new posts on the scheduled lane, read before the
+  # rest of p1 (crawler.new_posts; used only while it is enabled).
+  - {name: fbs.task.post.new,   partitions: 48, retention: 24h}
+  - {name: fbs.task.thread.new, partitions: 48, retention: 24h}
   - {name: fbs.task.thread.p0, partitions: 48, retention: 24h}
   - {name: fbs.task.thread.p1, partitions: 48, retention: 24h}
   - {name: fbs.task.thread.p2, partitions: 48, retention: 24h}

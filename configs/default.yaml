@@ -245,6 +245,25 @@ crawler:
   # pages (the pilot: 48% of ISP page loads walled, ~0% of GraphQL). 0 reads
   # the HTML on every run.
   profile_refresh: 24h
+  # New posts first. Kafka hands tasks out in the order they were queued, so
+  # with a backlog on p1 a new post's comments wait behind all of it. With
+  # enabled, the comments and replies of posts younger than max_age that a
+  # scheduled run queues wait in topics of their own (fbs.task.post.new,
+  # fbs.task.thread.new), served after p0 and before p1; their tasks and
+  # p0's are also the first to get a session (three of four while others
+  # wait too). For jobs, budget and metrics they stay p1.
+  # The topics must exist before this is switched on. To switch it off
+  # without leaving tasks behind: max_age 0, wait until both are empty, then
+  # enabled false.
+  new_posts:
+    enabled: false
+    max_age: 24h
+  # A page's every run queues a post's comments again while they still wait
+  # to be read. With this, a task ends without a session or a request when
+  # its post was read after it was queued and the read left nothing out
+  # (fbs_posts_already_read_total). Never for on-demand work, a post marked
+  # incomplete, or one whose new count the read doesn't account for.
+  skip_read_posts: true
 
 limits:            # defaults applied to jobs that do not override them
   max_age_days: 365
@@ -278,6 +297,13 @@ scheduler:
   # on p2, behind every page's fresh posts and comments (D-068). Nothing is
   # dropped. 0: the first run reads the history itself, on p1.
   first_run_window: 168h
+  # A page's next run normally skips its slot while the last one is still
+  # going, and a run goes on until its last comment is read: with a backlog,
+  # a page can go a day without being looked at for new posts. With
+  # overlap_runs the next run starts once the last one has read the
+  # timeline, whatever comments still wait. Those posts are queued again,
+  # and the second task ends without a request (crawler.skip_read_posts).
+  overlap_runs: false
   # Adaptive tiers for pages registered without schedule.interval_hours:
   # after each job the page's posting rate over rate_window picks the first
   # tier whose min_posts_per_day it reaches. No post for dormant_after puts

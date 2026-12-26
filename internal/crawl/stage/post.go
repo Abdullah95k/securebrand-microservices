@@ -45,7 +45,13 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	if sc == nil {
 		return Outcome{Result: Fail, Reason: "post task without post scope"}
 	}
-	id, err := d.identity(ctx, "comments", t.Stalls)
+	if d.readSince(ctx, t, sc) {
+		c["posts_already_read"]++
+		metrics.PostsAlreadyRead.WithLabelValues(topics.LaneName(t.Lane)).Inc()
+		_ = d.Jobs.UpdatePostState(ctx, t.JobId, sc.PostId, jobs.PostSkipped)
+		return done(c)
+	}
+	id, err := d.identity(ctx, "comments", t)
 	if err != nil {
 		return noIdentity(t, err, c)
 	}
@@ -105,6 +111,9 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 			vars["cursor"] = st.Cursor
 		}
 		asked, first := d.now(), t.Seq == 0 && st.Pages == 0 && st.Cursor == ""
+		if first {
+			st.Began = asked.UnixMilli()
+		}
 		resp, err := d.GQL.Do(ctx, id, graphql.Request{Query: query, Vars: vars, PageID: sc.PageId,
 			Fast: t.Lane == taskv1.Lane_LANE_P0, Lane: topics.LaneName(t.Lane), Referer: sc.Permalink})
 		c["requests"]++
@@ -244,13 +253,87 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 				pc.Reported = min(pc.Reported, prev.Reported+found)
 			}
 		}
+		noteRead(&pc, prev, t, began(sc, st), sc.CommentsSeen+sc.NewSeen+st.NewSeen)
 		_ = d.Ckpt.SetPost(ctx, sc.PostId, pc)
 		return out
 	}
 	next := task.Continuation(t, st.Cursor)
 	next.GetPost().NewSeen = sc.NewSeen + st.NewSeen // after its id is set, which must not depend on it
+	if b := began(sc, st); b > 0 {
+		next.GetPost().ReadBegan = timestamppb.New(time.UnixMilli(b))
+	}
 	metrics.TaskYields.WithLabelValues("post").Inc()
 	return Outcome{Result: Continue, Next: next, Counters: c}
+}
+
+// began is when the pass a segment belongs to sent its first request (unix
+// ms; 0 = not known).
+func began(sc *taskv1.PostScope, st checkpoint.State) int64 {
+	if sc.ReadBegan != nil {
+		return sc.ReadBegan.AsTime().UnixMilli()
+	}
+	return st.Began
+}
+
+// readMargin allows for the clocks of two pods: a read counts as begun after
+// a task was queued only when it is this much later.
+const readMargin = 2 * time.Second
+
+// readSince reports whether t has nothing left to bring: a read of the
+// post's comments began after t was queued, ended, and left nothing out. A
+// page's every run queues a post again while its comments wait to be read,
+// so the first of those tasks reads the post and the others end here,
+// without a session or a request (crawler.skip_read_posts).
+//
+// Only a task that has not begun itself is asked, and never an on-demand
+// one. A task that reads the post whole needs a whole read since; one that
+// reads what is new needs a read that accounts for the count it was queued
+// for. A post with an incomplete mark is always read.
+func (d *Deps) readSince(ctx context.Context, t *taskv1.Task, sc *taskv1.PostScope) bool {
+	if !d.Cfg.Crawler.SkipReadPosts || t.Lane == taskv1.Lane_LANE_P0 || t.EnqueuedAt == nil ||
+		t.Seq != 0 || t.Cursor != "" || sc.IncompleteMark != "" {
+		return false
+	}
+	pc, ok := d.Ckpt.GetPost(ctx, sc.PostId)
+	if !ok || !pc.ThreadsComplete || pc.Left {
+		return false
+	}
+	queued := t.EnqueuedAt.AsTime().Add(readMargin).UnixMilli()
+	switch {
+	case pc.FullBegan > queued:
+	case t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL && pc.Began > queued && sc.ReportedCommentCount <= pc.Covers:
+	default:
+		return false
+	}
+	if d.Ckpt.Incomplete(ctx, sc.PostId) != "" {
+		return false
+	}
+	if st, _, err := d.Ckpt.Load(ctx, t.LineageId, t.Seq); err != nil || st.Pages != 0 || st.Cursor != "" {
+		return false
+	}
+	if sc.ReportedCommentCount > pc.Reported {
+		// Accounted for too: the page's next run must not take it for growth.
+		pc.Reported = sc.ReportedCommentCount
+		_ = d.Ckpt.SetPost(ctx, sc.PostId, pc)
+	}
+	return true
+}
+
+// noteRead records in pc, for readSince, when the read that ends began and
+// the comment count it accounts for. seen is the count stored before it plus
+// the new comments it found. An on-demand read, whose limits are the
+// client's, changes nothing.
+func noteRead(pc *checkpoint.PostCache, prev checkpoint.PostCache, t *taskv1.Task, began, seen int64) {
+	pc.Began, pc.FullBegan, pc.Covers = prev.Began, prev.FullBegan, prev.Covers
+	if t.Lane == taskv1.Lane_LANE_P0 || began == 0 {
+		return
+	}
+	pc.Began, pc.Covers = began, pc.Reported
+	if t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
+		pc.Covers = max(pc.Covers, seen)
+	} else {
+		pc.FullBegan = began
+	}
 }
 
 // mayHaveMissed reports whether an incremental read, which stops at the
@@ -457,7 +540,7 @@ func (s *ThreadStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	if sc == nil {
 		return Outcome{Result: Fail, Reason: "thread task without thread scope"}
 	}
-	id, err := d.identity(ctx, "replies", t.Stalls)
+	id, err := d.identity(ctx, "replies", t)
 	if err != nil {
 		return noIdentity(t, err, c)
 	}

@@ -56,6 +56,20 @@ func Task(kind taskv1.Kind, lane taskv1.Lane) string {
 	return fmt.Sprintf("fbs.task.%s.%s", stage, LaneName(lane))
 }
 
+// NewPosts returns the topic of a stage's scheduled (p1) tasks for the
+// comments or replies of new posts (crawler.new_posts), read before the rest
+// of p1. Only KIND_POST and KIND_THREAD have one.
+func NewPosts(kind taskv1.Kind) string {
+	switch kind {
+	case taskv1.Kind_KIND_POST:
+		return "fbs.task.post.new"
+	case taskv1.Kind_KIND_THREAD:
+		return "fbs.task.thread.new"
+	default:
+		panic(fmt.Sprintf("topics: no topic for new posts of kind %v", kind))
+	}
+}
+
 // LaneName returns p0/p1/p2.
 func LaneName(l taskv1.Lane) string {
 	switch l {

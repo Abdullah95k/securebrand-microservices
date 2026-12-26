@@ -35,7 +35,7 @@ func (d *Deps) lateCounts(ctx context.Context, t *taskv1.Task, sc *taskv1.PageSc
 	if d.pageErased(sc.PageId) {
 		return done(c)
 	}
-	id, err := d.identity(ctx, "timeline", t.Stalls)
+	id, err := d.identity(ctx, "timeline", t)
 	if err != nil {
 		return noIdentity(t, err, c)
 	}

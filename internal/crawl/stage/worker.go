@@ -340,7 +340,7 @@ func (w *Worker) toRetry(ctx context.Context, t *taskv1.Task, delay string) erro
 	}
 	notBefore := time.Now().Add(wait).UnixMilli()
 	rec, err := w.D.Producer.Record(topic, task.ScopeKey(t), t,
-		kgo.RecordHeader{Key: kafka.HeaderOrigTopic, Value: []byte(topics.Task(t.Kind, t.Lane))},
+		kgo.RecordHeader{Key: kafka.HeaderOrigTopic, Value: []byte(w.D.topic(t))},
 		kgo.RecordHeader{Key: kafka.HeaderNotBefore, Value: []byte(strconv.FormatInt(notBefore, 10))})
 	if err != nil {
 		return err
@@ -351,7 +351,7 @@ func (w *Worker) toRetry(ctx context.Context, t *taskv1.Task, delay string) erro
 func (w *Worker) deadLetter(ctx context.Context, t *taskv1.Task, reason, detail string, c map[string]int64) error {
 	metrics.DLQ.WithLabelValues(stageNames[t.Kind], reason).Inc()
 	rec, err := w.D.Producer.Record(topics.DLQ, task.ScopeKey(t), t,
-		kgo.RecordHeader{Key: kafka.HeaderOrigTopic, Value: []byte(topics.Task(t.Kind, t.Lane))},
+		kgo.RecordHeader{Key: kafka.HeaderOrigTopic, Value: []byte(w.D.topic(t))},
 		kgo.RecordHeader{Key: kafka.HeaderReason, Value: []byte(reason)},
 		kgo.RecordHeader{Key: kafka.HeaderError, Value: []byte(truncate(detail, 1000))})
 	if err != nil {

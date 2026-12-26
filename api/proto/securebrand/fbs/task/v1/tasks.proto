@@ -89,6 +89,9 @@ message PostScope {
   // The post's incomplete mark (a lost reply thread) this pass found when
   // it began; the pass clears it if it reads the post whole.
   string incomplete_mark = 10;
+  // When the pass sent its first request, for its later segments (unset:
+  // not known).
+  google.protobuf.Timestamp read_began = 11;
 }
 
 message ThreadScope {

@@ -190,8 +190,12 @@ var (
 	DeletionChecks = counterVec("deletion_checks_total", "Full comment reads of a post checked for deleted comments, by outcome (checked, skipped_partial).", "outcome")
 	PersistBatch   = histVec("persist_batch_seconds", "Persister batch flush duration.", prometheus.ExponentialBuckets(0.005, 2, 12), "entity")
 	Jobs           = counterVec("jobs_total", "Jobs reaching a terminal state.", "status", "lane")
-	ScheduleLag    = gaugeVec("schedule_lag_seconds", "Age of the oldest due page in the schedule.", "tier")
-	PageTier       = gaugeVec("scheduled_pages", "Scheduled pages per adaptive tier.", "tier")
+	// ScheduleSlots counts what became of a due page: its run "started",
+	// started while its last one's comments still wait ("overlapped"), or was
+	// left out because its last one hadn't ended ("skipped").
+	ScheduleSlots = counterVec("schedule_slots_total", "Due pages by what became of them (started, overlapped, skipped).", "outcome")
+	ScheduleLag   = gaugeVec("schedule_lag_seconds", "Age of the oldest due page in the schedule.", "tier")
+	PageTier      = gaugeVec("scheduled_pages", "Scheduled pages per adaptive tier.", "tier")
 	// PageScoreTier and ScoreScheduleLag are the same by account-score tier
 	// (hot, warm, long_tail, dormant): the long tail waits longest when the
 	// crawl can't keep up.
@@ -205,6 +209,7 @@ var (
 	AccountRequests      = counterVec("account_requests_total", "registry.account_request.v1 records by outcome (hot, normal, unchanged, unknown_page, full, other_action, other_platform, invalid).", "outcome")
 	LateCounts           = counterVec("late_counts_total", "Counts of hot pages' posts at 7 and 30 days (scheduler.hot_pages.late_counts), by outcome: due (put on a check), read, missed (the scan ended without them; two tries for each age).", "outcome")
 	PostRefreshes        = counterVec("post_refreshes_total", "Post comment refreshes dispatched, by kind (refresh, recrawl).", "kind")
+	PostsAlreadyRead     = counterVec("posts_already_read_total", "Comments tasks ended without a request because the post was read after they were queued (crawler.skip_read_posts), by lane.", "lane")
 	BreakerState         = gaugeVec("breaker_state", "Circuit breaker state (0 closed, 1 half-open, 2 open).", "name")
 	QueryShortCircuit    = counterVec("fb_query_short_circuit_total", "Requests not sent because the query's breaker is open.", "query")
 	SchedulerLeader      = gauge("scheduler_leader", "1 on the scheduler pod that holds the leader lock.")

@@ -156,12 +156,16 @@ func (p *Planner) Tick(ctx context.Context) error {
 		// The page's last job: a scheduled run still going skips this slot;
 		// a backfill doesn't (its history must not hold back fresh posts,
 		// D-068), and the run after it is the page's first scheduled one.
-		lastKind := ""
+		lastKind, slot := "", "started"
 		if d.lastJob != nil {
 			var st string
 			if err := p.DB.QueryRow(ctx, `SELECT status, kind FROM jobs WHERE job_id = $1`, *d.lastJob).Scan(&st, &lastKind); err == nil &&
 				lastKind != dispatch.KindBackfill && (st == "running" || st == "finalizing" || st == "cancelling") {
-				continue // previous run still going; skip this slot
+				if !p.overlaps(ctx, *d.lastJob) {
+					metrics.ScheduleSlots.WithLabelValues("skipped").Inc()
+					continue // previous run still going; skip this slot
+				}
+				slot = "overlapped"
 			}
 		}
 		lim := task.DefaultLimits(p.Cfg.Limits, false)
@@ -208,6 +212,7 @@ func (p *Planner) Tick(ctx context.Context) error {
 			slog.Warn("planner: dispatch failed", "page", d.ref, "err", err)
 			continue // the refreshes stay due
 		}
+		metrics.ScheduleSlots.WithLabelValues(slot).Inc()
 		if err := commit(ctx); err != nil {
 			slog.Warn("planner: post refreshes not recorded", "page", d.ref, "err", err)
 		}
@@ -233,6 +238,18 @@ func (p *Planner) Tick(ctx context.Context) error {
 		WHERE enabled AND next_run_at <= now()`).Scan(&lag)
 	metrics.ScheduleLag.WithLabelValues("all").Set(math.Max(lag, 0))
 	return nil
+}
+
+// overlaps reports whether a page's next run may start though its last one,
+// job, hasn't ended (scheduler.overlap_runs): the timeline is read, and only
+// comments are left. A post those are still waiting for is queued once more;
+// whichever task comes second finds it read (crawler.skip_read_posts).
+func (p *Planner) overlaps(ctx context.Context, job uuid.UUID) bool {
+	if !p.Cfg.Scheduler.OverlapRuns {
+		return false
+	}
+	st, err := p.Dispatch.Jobs.Status(ctx, job.String())
+	return err == nil && st.Counters[jobs.TimelinesFinished] > 0
 }
 
 // TierGauges publishes the number of scheduled pages and the schedule lag
