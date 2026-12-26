@@ -31,8 +31,8 @@ const sharedBy = 3
 //
 // What it finds may lead to more, so it goes on until nothing is new. A page
 // fbs collects is never taken for a person: neither its ID, nor the name
-// while the page has it. The API's requests for a page have no person to
-// look for.
+// while the page has it (dropCollected). The API's requests for a page have
+// no person to look for.
 //
 // It reads whole tables, so it runs before the erasure lock is taken.
 // Comments stored between the two are found by the second pass.
@@ -94,7 +94,55 @@ func (e *Eraser) known(ctx context.Context, q Querier, a *account) error {
 		return err
 	}
 	a.refs = addRef(a.refs, refs...)
+	return e.dropCollected(ctx, q, a)
+}
+
+// dropCollected takes the pages fbs collects out of the account's
+// references, but for the subject itself: whatever the record's further IDs
+// say, and whoever had the person's address name before, such a page is
+// erased only by a record of its own. What goes by a reference is the page's
+// row, its schedule and its posts.
+func (e *Eraser) dropCollected(ctx context.Context, q Querier, a *account) error {
+	pages, err := collectedPages(ctx, q, a.refs, a.own)
+	if err != nil || len(pages) == 0 {
+		return err
+	}
+	a.refs = slices.DeleteFunc(a.refs, func(ref string) bool {
+		page, ok := pages[ref]
+		if ok {
+			a.kept = addRef(a.kept, page)
+		}
+		return ok
+	})
 	return nil
+}
+
+// collectedPages are those of refs that name a page fbs collects, by its ID,
+// its name now, or the reference it is scheduled by, each with the page. A
+// page that own names in one of these ways is left out.
+func collectedPages(ctx context.Context, q Querier, refs, own []string) (map[string]string, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	rows, err := q.Query(ctx, `WITH held AS (
+			SELECT 'id:' || page_id AS id, 'v:' || lower(vanity) AS name FROM pages WHERE scope = ''
+			UNION SELECT 'id:' || page_id, page_ref FROM page_schedule
+		), own AS (SELECT id, name FROM held WHERE id = ANY($2) OR name = ANY($2))
+		SELECT r.ref, coalesce(h.id, h.name) FROM unnest($1::text[]) r(ref) JOIN held h ON r.ref IN (h.id, h.name)
+		WHERE NOT coalesce(h.name = ANY($2), false)
+			AND NOT EXISTS (SELECT FROM own WHERE own.id = h.id OR h.id IS NULL AND own.name = h.name)`, refs, append([]string{}, own...))
+	if err != nil {
+		return nil, err
+	}
+	pages := map[string]string{}
+	var ref, page string
+	_, err = pgx.ForEachRow(rows, []any{&ref, &page}, func() error {
+		if !strings.HasPrefix(pages[ref], "id:") { // by its ID where one of its rows has it: a page counts once
+			pages[ref] = page
+		}
+		return nil
+	})
+	return pages, err
 }
 
 // usable are the hashes of the account's address names to compare authors
@@ -252,24 +300,24 @@ func (e *Eraser) find(ctx context.Context, a *account) (full bool, err error) {
 	}); err != nil || len(ids) == 0 {
 		return false, err
 	}
-	rows, err = e.DB.Query(ctx, `SELECT page_id::text FROM pages WHERE scope = '' AND page_id::text = ANY($1)
-		UNION SELECT page_id::text FROM page_schedule WHERE page_id::text = ANY($1)`, ids)
-	if err != nil {
-		return false, err
+	refs := make([]string, len(ids))
+	for i, id := range ids {
+		refs[i] = "id:" + id
 	}
-	collected, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	collected, err := collectedPages(ctx, e.DB, refs, a.own)
 	if err != nil {
 		return false, err
 	}
 	room := maxFound - len(a.found())
-	for _, id := range ids {
-		if slices.Contains(collected, id) {
+	for _, ref := range refs {
+		if page, ok := collected[ref]; ok {
+			a.kept = addRef(a.kept, page)
 			continue
 		}
 		if room <= 0 {
 			return true, nil
 		}
-		a.refs = addRef(a.refs, "id:"+id)
+		a.refs = addRef(a.refs, ref)
 		room--
 	}
 	return false, nil

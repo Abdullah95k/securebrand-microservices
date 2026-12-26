@@ -442,8 +442,13 @@ posts:
   file that commenters of three names or more have is nobody's own.
 
 What it finds can lead to more, so it goes on until nothing is new. A page
-fbs collects is never taken for a person: not by its ID, its name or its
-picture. The subject, the record's further IDs (`subject_aliases`) and all
+fbs collects (one in `pages` or in `page_schedule`) is never taken for a
+person: not by its ID, its name or its picture, not by a name it had when it
+was checked, and not when the record names it in `subject_aliases`. Only a
+record whose subject is the page itself, by its ID or its name, erases it.
+The pages left out are counted per pass (`collected_pages_kept` in
+`erasure_requests.stats`, `fbs_erasure_rows_total{op="kept"}`), never named.
+The subject, the record's further IDs (`subject_aliases`) and all
 that was found are erased together under the one replacement. The first pass
 sends what it changed again; the second does the same for comments stored
 between the first look-up and the cleaning.
