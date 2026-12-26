@@ -140,6 +140,10 @@ hooks:
   migrate: true
   topics: true
   topicReplicas: 3
+  # The most partitions a topic gets (0: as many as configs/topics.yaml says,
+  # over 800 in all). For a small rehearsal broker, which refuses more
+  # partitions than its memory allows.
+  topicPartitionsCap: 0
   # `fbctl schemas apply`: registers the fb.v1 schemas with
   # config.kafka.schema_registry.url (BACKWARD_TRANSITIVE). An incompatible
   # contract change fails the hook, and with it the upgrade.
