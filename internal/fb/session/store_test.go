@@ -109,7 +109,7 @@ func TestSessionsResumeAfterARestart(t *testing.T) {
 	}
 
 	after, proxies := storePool(t, store, storeExits...)
-	if n, err := after.Resume(ctx); err != nil || n != 2 {
+	if n, err := after.Resume(ctx, 100); err != nil || n != 2 {
 		t.Fatalf("resumed %d: %v", n, err)
 	}
 	if mr.Exists(store.snapKey(before.owner)) {
@@ -146,7 +146,7 @@ func TestSessionsResumeAfterARestart(t *testing.T) {
 	// Each snapshot is taken once, its pacing too: a later start never
 	// re-applies it over what page loads showed since.
 	again, againProxies := storePool(t, store, storeExits...)
-	if n, _ := again.Resume(ctx); n != 0 {
+	if n, _ := again.Resume(ctx, 100); n != 0 {
 		t.Fatalf("a saved session resumed twice: %d", n)
 	}
 	if ok, _ := againProxies.PageLoad(walled.Endpoint); !ok {
@@ -157,7 +157,7 @@ func TestSessionsResumeAfterARestart(t *testing.T) {
 	leave(t, store, "old", Snapshot{SavedAt: time.Now(), Sessions: []Saved{{ID: good.ID, Tier: "isp", Exit: good.Endpoint.Exit,
 		Profile: "chrome_146", Tokens: tokens, SavedAt: time.Now()}}})
 	other, _ := storePool(t, store, "http://u:secret@192.0.2.99:8000")
-	if n, err := other.Resume(ctx); err != nil || n != 0 || other.live["isp"] != 0 {
+	if n, err := other.Resume(ctx, 100); err != nil || n != 0 || other.live["isp"] != 0 {
 		t.Fatalf("resumed %d on another exit: %v", n, err)
 	}
 }
@@ -180,14 +180,14 @@ func TestCheckpointsOutliveACrawlerThatDies(t *testing.T) {
 		t.Fatalf("checkpointed %d: %v", n, err)
 	}
 	next, _ := storePool(t, store, storeExits...)
-	if n, _ := next.Resume(ctx); n != 0 {
+	if n, _ := next.Resume(ctx, 100); n != 0 {
 		t.Fatal("a running crawler's sessions are taken")
 	}
 	mr.FastForward(checkpointLease + time.Second)
-	if n, _ := dies.Resume(ctx); n != 0 {
+	if n, _ := dies.Resume(ctx, 100); n != 0 {
 		t.Fatal("a crawler takes its own checkpoint")
 	}
-	if n, err := next.Resume(ctx); err != nil || n != 1 || idleByID(next, "isp", inUse.ID) == nil {
+	if n, err := next.Resume(ctx, 100); err != nil || n != 1 || idleByID(next, "isp", inUse.ID) == nil {
 		t.Fatalf("resumed %d from a crawler that died: %v", n, err)
 	}
 
@@ -221,7 +221,7 @@ func TestResumeKeepsToTheCapAndTheProfile(t *testing.T) {
 	leave(t, store, "old", Snapshot{SavedAt: time.Now(), Sessions: saved})
 	pool, _ := storePool(t, store, storeExits...)
 	pool.cfg.MaxPerTier = 1
-	if n, err := pool.Resume(ctx); err != nil || n != 1 || pool.live["isp"] != 1 || pool.idle["isp"][0].ID != "id-1" {
+	if n, err := pool.Resume(ctx, 100); err != nil || n != 1 || pool.live["isp"] != 1 || pool.idle["isp"][0].ID != "id-1" {
 		t.Fatalf("resumed %d (live %d): %v", n, pool.live["isp"], err)
 	}
 }
@@ -269,7 +269,7 @@ func TestSessionsSavedLaterResume(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	pool, _ := storePool(t, store, storeExits...)
-	if n, err := pool.Resume(ctx); err != nil || n != 0 {
+	if n, err := pool.Resume(ctx, 100); err != nil || n != 0 {
 		t.Fatalf("%d %v", n, err)
 	}
 	go func() { _ = pool.RunResume(ctx, 10*time.Millisecond) }()
@@ -296,5 +296,103 @@ func TestSessionsSavedLaterResume(t *testing.T) {
 	}
 	if id.ID != "id-1" {
 		t.Fatal("a session saved after the start is not resumed")
+	}
+}
+
+// spare stores n sessions a stopped crawler left, on storeExits in turn.
+func spare(t *testing.T, store *RedisStore, n int, at time.Time) {
+	t.Helper()
+	var saved []Saved
+	for i := range n {
+		e := i % len(storeExits)
+		saved = append(saved, Saved{ID: fmt.Sprint("id-", i), Tier: "isp", Exit: fmt.Sprint("isp#", e+1), ExitTag: proxy.EndpointTag(storeExits[e]),
+			Profile: "chrome_146", Tokens: htmlx.Tokens{LSD: "x"}, SavedAt: at})
+	}
+	leave(t, store, "old", Snapshot{SavedAt: at, Final: true, Sessions: saved})
+}
+
+// A crawler takes only the sessions its tasks can use. The rest stay in the
+// store for the others, as old as they were.
+func TestResumeLeavesWhatItCannotUse(t *testing.T) {
+	mr := miniredis.RunT(t)
+	store := &RedisStore{R: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
+	ctx := context.Background()
+	at := time.Now().Add(-11 * time.Hour).Round(0)
+	spare(t, store, 6, at)
+	resume := func(p *Pool, n, want int) {
+		t.Helper()
+		if got, err := p.Resume(ctx, n); err != nil || got != want {
+			t.Fatalf("resumed %d, want %d: %v", got, want, err)
+		}
+	}
+	small, _ := storePool(t, store, storeExits...)
+	small.cfg.Uses = 2
+	resume(small, 0, 0)
+	resume(small, 100, 2)
+	resume(small, 100, 0) // full
+	large, _ := storePool(t, store, storeExits...)
+	resume(large, 1, 1)
+	left, err := store.TakeOrphans(ctx, "me")
+	if err != nil || len(left) != 1 || len(left[0].Sessions) != 3 || !left[0].SavedAt.Equal(at) || !left[0].Final {
+		t.Fatalf("left %+v: %v", left, err)
+	}
+	leave(t, store, "old", left[0])
+	resume(large, 100, 3)
+	resume(large, 100, 0)
+	seen := map[string]bool{}
+	for _, p := range []*Pool{small, large} {
+		for _, id := range p.idle["isp"] {
+			seen[id.ID] = true
+		}
+	}
+	if len(seen) != 6 {
+		t.Fatalf("sessions in use: %v", seen)
+	}
+}
+
+// With ResumeByNeed a running crawler takes a saved session only for a task
+// that waits for one.
+func TestResumeByNeed(t *testing.T) {
+	mr := miniredis.RunT(t)
+	store := &RedisStore{R: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool, _ := storePool(t, store, storeExits...)
+	pool.cfg.ResumeByNeed, pool.cfg.Uses = true, 5
+	for range storeExits { // every exit has loaded its page
+		if _, err := pool.Acquire(ctx, "isp"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spare(t, store, 6, time.Now())
+	go func() { _ = pool.RunResume(ctx, 10*time.Millisecond) }()
+	live := func() int {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		return pool.live["isp"]
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := live(); n != 3 {
+		t.Fatalf("%d live although nothing waits", n)
+	}
+	id, err := pool.Acquire(ctx, "isp")
+	if err != nil || !strings.HasPrefix(id.ID, "id-") || live() > 4 {
+		t.Fatalf("a waiting task: %+v (%d live): %v", id, live(), err)
+	}
+	// Two more wait, and there is room for one.
+	short, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	res := make(chan error, 2)
+	for range 2 {
+		go func() { _, err := pool.AcquireForPageLoad(short, "isp"); res <- err }()
+	}
+	<-res
+	<-res
+	if n := live(); n != 5 {
+		t.Fatalf("%d live, want as many as the tasks can use", n)
+	}
+	left, err := store.TakeOrphans(ctx, "me")
+	if err != nil || len(left) != 1 || len(left[0].Sessions) != 4 {
+		t.Fatalf("left %+v: %v", left, err)
 	}
 }

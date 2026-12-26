@@ -264,6 +264,11 @@ crawler:
   # (fbs_posts_already_read_total). Never for on-demand work, a post marked
   # incomplete, or one whose new count the read doesn't account for.
   skip_read_posts: true
+  # The sessions a stopped crawler left are shared: each crawler takes 16 as
+  # it starts and then one for each task that waits for a session; one whose
+  # stages use none (retry, and search without a source) takes none. false:
+  # the first crawler to look takes all it may hold, used or not.
+  resume_by_need: true
 
 limits:            # defaults applied to jobs that do not override them
   max_age_days: 365
@@ -289,6 +294,10 @@ scheduler:
   # burst of backfills); then only once it is older than reaper_max_age.
   reaper_after: 30m
   reaper_max_age: 24h
+  # The same for backfill jobs (p2), at most 168h; 0 = reaper_max_age. Raise
+  # it together with the retention of the p2 task topics (24h): Kafka drops
+  # what waits there longer.
+  reaper_max_age_backfill: 0s
   partition_months_ahead: 3
   incremental_overlap: 24h
   # A page's first planned run (a page just added: by mentions, discovery
@@ -518,8 +527,9 @@ registry_sync:
   recheck_retired: 24h
   timeout: 10m
   # Keep trying canary page loads the exits put off for this long: each
-  # exit loads one page per fb.proxy.page_loads.interval, and the crawlers
-  # keep them busy. Leaves the rest of the timeout for the checks.
+  # exit loads one page per fb.proxy.page_loads.interval, the crawlers keep
+  # them busy, and all may be resting after walled loads at once. Leaves the
+  # rest of the timeout for the checks.
   canary_wait: 4m
 
 # The unified contract (REQ-018, contract v1.2.0): the persister publishes

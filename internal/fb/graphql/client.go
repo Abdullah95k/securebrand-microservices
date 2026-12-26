@@ -47,6 +47,17 @@ func (c *Client) paceExit(ctx context.Context, exit string) error {
 	return rl.WaitRate(ctx, "exit:"+exit, c.ExitRPS)
 }
 
+// exitOutcome is fbs_exit_answers_total's outcome for a response class.
+func exitOutcome(c detect.Class) string {
+	switch {
+	case c == detect.OK:
+		return "ok"
+	case c.Blocking():
+		return "limited"
+	}
+	return "other"
+}
+
 func (c *Client) rand() float64 {
 	if c.Rand != nil {
 		return c.Rand()
@@ -238,6 +249,9 @@ func (c *Client) do(ctx context.Context, id *session.Identity, q registry.Query,
 		c.Outcomes.Observe(cls, req.Lane, tr.BytesIn+tr.BytesOut)
 	}
 	metrics.FBRequests.WithLabelValues(q.Name, cls.String(), tier).Inc()
+	if exit := id.Endpoint.Exit; exit != "" && c.ExitRPS > 0 { // the crawlers' requests, not registry-sync's checks
+		metrics.ExitAnswers.WithLabelValues(exit, q.Name, exitOutcome(cls)).Inc()
+	}
 	if c.Raw != nil {
 		sample := cls == detect.OK && !c.CaptureAll && c.RawSample > 0 && c.rand() < c.RawSample
 		if c.CaptureAll || cls != detect.OK || sample {

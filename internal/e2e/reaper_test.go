@@ -22,10 +22,11 @@ import (
 func TestReaperWaitsForTheLaneBacklog(t *testing.T) {
 	s := Start(t, Options{Spec: fakefb.Spec{Seed: 5, Pages: 1, PostsPerPage: 1, MaxComments: 1}})
 	ctx := context.Background()
-	job := func(age time.Duration, spawn bool) uuid.UUID {
+	job := func(age time.Duration, spawn bool, lane ...taskv1.Lane) uuid.UUID {
+		lane = append(lane, taskv1.Lane_LANE_P2)
 		id := uuid.Must(uuid.NewV7())
 		if _, err := s.DB.Exec(ctx, `INSERT INTO jobs (job_id, kind, lane, mode, page_ref, params, status, created_at)
-			VALUES ($1, 'backfill', 3, 'full', 'v:reaper', '{}', 'running', now() - $2::interval)`, id, age.String()); err != nil {
+			VALUES ($1, 'backfill', $3, 'full', 'v:reaper', '{}', 'running', now() - $2::interval)`, id, age.String(), int16(lane[0])); err != nil {
 			t.Fatal(err)
 		}
 		if spawn {
@@ -47,9 +48,19 @@ func TestReaperWaitsForTheLaneBacklog(t *testing.T) {
 		return st
 	}
 	queued, old, lost := job(3*time.Hour, true), job(30*time.Hour, true), job(time.Hour, false)
+	oldP1 := job(30*time.Hour, true, taskv1.Lane_LANE_P1)
 
 	r := &scheduler.Reaper{DB: s.DB, Jobs: s.tracker, Producer: s.Producer, After: 30 * time.Minute, MaxAge: 24 * time.Hour,
-		Backlog: func(context.Context) (map[int16]int64, error) { return map[int16]int64{3: 40}, nil }}
+		Backlog: func(context.Context) (map[int16]int64, error) { return map[int16]int64{2: 40, 3: 40}, nil }}
+	// Backfill jobs may have an age cap of their own.
+	r.BackfillMaxAge = 48 * time.Hour
+	if err := r.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st, st2 := status(old), status(oldP1); st != "running" || st2 != "partial" {
+		t.Fatalf("under the backfill cap: %s; a scheduled job past its own: %s", st, st2)
+	}
+	r.BackfillMaxAge = 0
 	if err := r.Tick(ctx); err != nil {
 		t.Fatal(err)
 	}

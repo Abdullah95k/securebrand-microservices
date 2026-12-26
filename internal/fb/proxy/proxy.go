@@ -69,7 +69,8 @@ type Tier interface {
 	Buckets() []string
 }
 
-// ErrTierOpen means every bucket of the tier has an open breaker.
+// ErrTierOpen means every exit of the tier has an open breaker or rests after
+// a walled page load.
 var ErrTierOpen = errors.New("proxy: every exit of the tier is cooling down")
 
 // Pool routes query classes to tiers and keeps a circuit breaker per exit

@@ -56,11 +56,16 @@ func NewRegistrySync(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, 
 	if rc.Tier == "" {
 		rc.Tier = proxies.TiersFor("registry_sync")[0]
 	}
+	var sessions session.Store
+	if rdb != nil && cfg.Crawler.ResumeByNeed {
+		sessions = &session.RedisStore{R: rdb, NS: cfg.Kafka.TopicPrefix} // for HandOver; it takes none
+	}
 	pool, err := session.NewPool(session.PoolConfig{
 		BaseURL: cfg.FB.BaseURL, Profile: cfg.FB.FingerprintProfile, Timeout: cfg.FB.RequestTimeout,
 		IdentityRPS: cfg.FB.IdentityRPS, IdentityBurst: cfg.FB.IdentityBurst,
 		MaxRequestsMin: cfg.FB.IdentityMaxRequestsMin, MaxRequestsMax: cfg.FB.IdentityMaxRequestsMax,
 		MaxPerTier: len(rc.CanaryPages) + 2,
+		Store:      sessions,
 	}, proxies, fps, doers)
 	if err != nil {
 		return nil, nil, err

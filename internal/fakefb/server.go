@@ -59,6 +59,9 @@ type Options struct {
 	// without, as Facebook's do, by friendly name: its bundle module
 	// declares them, and the page's own first request carries their values.
 	Requires map[string]map[string]any
+	// DocRequires are variables one doc_id refuses a request without, that
+	// no bundle declares: an operation's older or newer version.
+	DocRequires map[string]string
 	// HiddenInputs are friendly names whose module, the one that declares
 	// their variables, is in no bundle the page names.
 	HiddenInputs []string
@@ -138,6 +141,16 @@ func (s *Server) Require(friendly, name string, value any) {
 		s.opts.Requires[friendly] = map[string]any{}
 	}
 	s.opts.Requires[friendly][name] = value
+	s.mu.Unlock()
+}
+
+// RequireOfDoc makes docID refuse requests without the variable name.
+func (s *Server) RequireOfDoc(docID, name string) {
+	s.mu.Lock()
+	if s.opts.DocRequires == nil {
+		s.opts.DocRequires = map[string]string{}
+	}
+	s.opts.DocRequires[docID] = name
 	s.mu.Unlock()
 }
 
@@ -386,6 +399,9 @@ func (s *Server) graphql(w http.ResponseWriter, r *http.Request) {
 		if v, ok := vars[name]; !ok || v == nil {
 			missing = true
 		}
+	}
+	if name := s.opts.DocRequires[docID]; name != "" && vars[name] == nil {
+		missing = true
 	}
 	s.mu.Unlock()
 	if missing {

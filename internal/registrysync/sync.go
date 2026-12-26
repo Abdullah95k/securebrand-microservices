@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -132,6 +133,9 @@ type Report struct {
 	Failing []string `json:"failing,omitempty"`
 	// Unchecked are queries no canary page gave a verdict on.
 	Unchecked []string `json:"unchecked,omitempty"`
+	// HandedOver is how many of the run's sessions the crawlers can go on
+	// with.
+	HandedOver int `json:"handed_over,omitempty"`
 }
 
 // Checked reports whether the run gave every query a verdict. Failing
@@ -252,12 +256,15 @@ func (s *Sync) run(ctx context.Context, rep *Report) error {
 	}
 	pages := s.loadCanaries(ctx, rep)
 	defer func() {
-		// Retired, not kept: every run loads its canary pages afresh, and an
-		// identity kept on an exit that is paused would hold one of the
-		// pool's few places while another exit is free.
-		for _, c := range pages {
-			s.Pool.Retire(c.id, "run_done")
+		// Not kept: every run loads its canary pages afresh, and an identity
+		// kept on an exit that is paused would hold one of the pool's few
+		// places while another exit is free. The crawlers go on with it, for
+		// a page load is what they lack most.
+		ids := make([]*session.Identity, len(pages))
+		for i, c := range pages {
+			ids[i] = c.id
 		}
+		rep.HandedOver = s.Pool.HandOver(ctx, ids, "run_done")
 	}()
 	if len(pages) == 0 {
 		return errors.New("no canary page could be loaded")
@@ -318,7 +325,7 @@ func (s *Sync) run(ctx context.Context, rep *Report) error {
 		}
 	}
 	rep.InputsUnknown = inputsUnknown(entries, verdicts, found)
-	if err := s.recordChecks(ctx, entries, verdicts, rep); err != nil {
+	if err := s.recordChecks(ctx, entries, verdicts, superseded(entries, verdicts, found.IDs), rep); err != nil {
 		return err
 	}
 	if err := s.decide(ctx, entries, verdicts, found.IDs, rep); err != nil {
@@ -584,14 +591,16 @@ func (s *Sync) recordCandidates(ctx context.Context, entries []*entry, found doc
 	return nil
 }
 
-// paced reports whether a canary page load failed only because the exits
-// were pacing their page loads: nothing was sent.
+// paced reports whether a canary page load failed only because no exit could
+// load a page: they pace their page loads, or all rest after walled ones or
+// behind their breakers (ErrTierOpen). Nothing was sent, and with every exit
+// resting one of them ends its rest every minute or two.
 func paced(err error) bool {
-	return errors.Is(err, session.ErrPaced) || errors.Is(err, proxy.ErrExitsPaced)
+	return errors.Is(err, session.ErrPaced) || errors.Is(err, proxy.ErrExitsPaced) || errors.Is(err, proxy.ErrTierOpen)
 }
 
 // retryPaced calls try, and again every 'every' while it fails only because
-// the exits pace their page loads and another try can start before until.
+// no exit can load a page yet (paced) and another try can start before until.
 // Any other result, or ctx ending, is returned as it is.
 func retryPaced[T any](ctx context.Context, until time.Time, every time.Duration, try func() (T, error)) (T, error) {
 	v, err := try()
@@ -693,7 +702,15 @@ func (s *Sync) check(ctx context.Context, pages []*canary, entries []*entry) map
 		}
 		var posts []post
 		var threads []parse.ThreadRef
+		var stored []post
 		storedTried := false
+		storedPosts := func() []post {
+			if !storedTried {
+				storedTried = true
+				stored = s.storedPosts(ctx, c.pageID)
+			}
+			return stored
+		}
 		for _, kind := range kinds {
 			for _, name := range byKind[kind] {
 				for _, e := range groups[name] {
@@ -718,26 +735,24 @@ func (s *Sync) check(ctx context.Context, pages []*canary, entries []*entry) map
 							posts = ps
 						}
 					case "comments":
-						if len(posts) == 0 && !storedTried {
-							// No timeline check passed here: read posts already stored.
-							storedTried = true
-							posts = s.storedPosts(ctx, c.pageID)
+						// Posts already stored when no timeline check passed here,
+						// or when none of the timeline's has a reply thread.
+						if len(posts) == 0 {
+							posts = storedPosts()
 						}
 						if len(posts) == 0 {
 							chk = Check{Verdict: Inconclusive, Reason: "no post with comments to read"}
 							break
 						}
+						wantThread := len(threads) == 0 && pending("replies")
 						var ths []parse.ThreadRef
-						for i, p := range posts {
-							if i >= 2 {
-								break
-							}
-							chk, ths = s.probeComments(ctx, c, e, p)
-							if chk.Verdict.conclusive() {
-								break
+						chk, ths = s.probePosts(ctx, c, e, posts, wantThread)
+						if chk.Verdict == OK && wantThread && len(ths) == 0 {
+							if more := without(storedPosts(), posts); len(more) > 0 {
+								_, ths = s.probePosts(ctx, c, e, more, true)
 							}
 						}
-						if chk.Verdict == OK && threads == nil {
+						if chk.Verdict == OK && len(threads) == 0 {
 							threads = ths
 						}
 					case "replies":
@@ -833,12 +848,16 @@ func (s *Sync) probeTimeline(ctx context.Context, c *canary, e *entry) (Check, [
 	return Check{Verdict: OK}, posts
 }
 
-// storedPosts returns recent stored posts of pageID with comments, so the
-// comment queries can be checked when the timeline cannot.
+// storedPosts returns recent stored posts of pageID with comments, those
+// with replies first, so the comment queries can be checked when the timeline
+// cannot, or shows no post with a reply thread. It looks for replies in the
+// 20 busiest only.
 func (s *Sync) storedPosts(ctx context.Context, pageID int64) []post {
-	rows, err := s.DB.Query(ctx, `SELECT post_id, coalesce(feedback_id, '') FROM posts
-		WHERE page_id = $1 AND comment_count_total > 0 AND post_created_at > now() - interval '30 days'
-		ORDER BY comment_count_total DESC LIMIT 2`, pageID)
+	rows, err := s.DB.Query(ctx, `SELECT post_id, feedback FROM (
+			SELECT post_created_at, post_id, coalesce(feedback_id, '') AS feedback, comment_count_total AS n FROM posts
+			WHERE page_id = $1 AND comment_count_total > 0 AND post_created_at > now() - interval '30 days'
+			ORDER BY comment_count_total DESC LIMIT 20) p
+		ORDER BY EXISTS (SELECT FROM comments c WHERE c.post_created_at = p.post_created_at AND c.post_id = p.post_id AND c.reply_count > 0) DESC, n DESC LIMIT $2`, pageID, postsToRead)
 	if err != nil {
 		slog.Warn("registry-sync: stored posts", "page_id", pageID, "err", err)
 		return nil
@@ -857,6 +876,47 @@ func (s *Sync) storedPosts(ctx context.Context, pageID int64) []post {
 		out = append(out, p)
 	}
 	return out
+}
+
+// postsToRead is how many of a canary page's posts a check of a comments
+// query reads at most while it looks for a reply thread.
+const postsToRead = 4
+
+// probePosts checks e, a comments query, on posts in turn until one gives a
+// verdict and, with wantThread, a reply thread to check the replies query
+// on: the busiest post often has none that isn't already open. It gives up
+// after two posts without a verdict.
+func (s *Sync) probePosts(ctx context.Context, c *canary, e *entry, posts []post, wantThread bool) (Check, []parse.ThreadRef) {
+	var out Check
+	silent := 0
+	for i, p := range posts {
+		if i >= postsToRead || silent >= 2 {
+			break
+		}
+		chk, ths := s.probeComments(ctx, c, e, p)
+		switch {
+		case chk.Verdict == OK:
+			out = chk
+			if len(ths) > 0 || !wantThread {
+				return out, ths
+			}
+		case out.Verdict == OK:
+			silent++ // the query works; only a thread is still wanted
+		case chk.Verdict.conclusive():
+			return chk, nil
+		default:
+			out = chk
+			silent++
+		}
+	}
+	return out, nil
+}
+
+// without returns the posts of list that are not in seen.
+func without(list, seen []post) []post {
+	return slices.DeleteFunc(slices.Clone(list), func(p post) bool {
+		return slices.ContainsFunc(seen, func(q post) bool { return q.id == p.id })
+	})
 }
 
 func (s *Sync) probeComments(ctx context.Context, c *canary, e *entry, p post) (Check, []parse.ThreadRef) {
@@ -902,10 +962,32 @@ func (s *Sync) probeReplies(ctx context.Context, c *canary, e *entry, t parse.Th
 	return Check{Verdict: OK}
 }
 
+// superseded are the candidates (name/doc_id) from Facebook's bundles that
+// today's bundles no longer declare, while they declare the active entry,
+// which works. Such a candidate's variables can't be learned any more: a
+// check without one of them proves nothing about its doc_id, so it would
+// stay a candidate, and be asked on every canary page, for ever.
+func superseded(entries []*entry, verdicts map[string]Check, found map[string]string) map[string]bool {
+	out := map[string]bool{}
+	for _, list := range byName(entries) {
+		a := list[0] // byName puts the active entry first
+		if a.Status != registry.StatusActive || found[a.FriendlyName] != a.DocID || verdicts[key(a.Name, a.DocID)].Verdict != OK {
+			continue
+		}
+		for _, e := range list[1:] {
+			if e.Status == registry.StatusCandidate && e.Source == "bundle" {
+				out[key(e.Name, e.DocID)] = true
+			}
+		}
+	}
+	return out
+}
+
 // recordChecks stores each verdict. A candidate or fallback that failed
-// RetireAfter checks in a row is retired; the active entry never is (it is
-// only demoted by a promotion).
-func (s *Sync) recordChecks(ctx context.Context, entries []*entry, verdicts map[string]Check, rep *Report) error {
+// RetireAfter checks in a row is retired, a superseded candidate also when
+// they were inconclusive; the active entry never is (it is only demoted by a
+// promotion).
+func (s *Sync) recordChecks(ctx context.Context, entries []*entry, verdicts map[string]Check, superseded map[string]bool, rep *Report) error {
 	batch := &pgx.Batch{}
 	for _, e := range entries {
 		c, ok := verdicts[key(e.Name, e.DocID)]
@@ -916,7 +998,11 @@ func (s *Sync) recordChecks(ctx context.Context, entries []*entry, verdicts map[
 		if c.Reason != "" {
 			note += ": " + truncate(c.Reason, 200)
 		}
-		switch c.Verdict {
+		verdict := c.Verdict
+		if verdict == Inconclusive && superseded[key(e.Name, e.DocID)] {
+			verdict = Stale
+		}
+		switch verdict {
 		case OK:
 			e.failures = 0
 			batch.Queue(`UPDATE fb_queries SET last_checked_at = now(), last_check = $3, check_failures = 0,
