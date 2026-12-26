@@ -291,6 +291,105 @@ func TestErasureNameOfACollectedPage(t *testing.T) {
 	same(t, "found, sent again", p.found("er-3"), []string{})
 }
 
+// A page fbs collects is erased only by a record of its own. Whatever else
+// leads to it, its row, its schedule and its posts stay, and are counted: a
+// record's further ID or name, the name it had when it was checked, and what
+// an earlier pass kept. The person is erased all the same, by their address
+// name too.
+func TestErasureLeavesCollectedPages(t *testing.T) {
+	p := newPeople(t)
+	ctx := context.Background()
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(old)
+	const renamed, scheduled, named, itself, byName = 100000000000500, 100000000000600, 100000000000700, 100000000000800, 100000000000900
+	run(t, p.db,
+		// renamed was checked under a name a person has now, and named under
+		// one that is its own; scheduled was never read yet.
+		query{`INSERT INTO pages (page_id, name, vanity) VALUES ($1, 'Renamed', 'new.name'), ($2, 'Named', 'Named.Page'), ($3, 'Itself', 'its.own'), ($4, 'By name', 'by.name')`,
+			[]any{renamed, named, itself, byName}},
+		query{`INSERT INTO page_schedule (page_ref, page_id, interval_seconds, next_run_at) VALUES ('v:new.name', $1, 3600, now()), ('id:100000000000600', $2, 3600, now()),
+			('v:named.page', NULL, 3600, now()), ('v:its.own', $3, 3600, now()), ('v:by.name', $4, 3600, now())`, []any{renamed, scheduled, itself, byName}},
+		query{`INSERT INTO checked_accounts (account_ref, account_id, source, status, first_seen_at, last_seen_at) VALUES
+			('v:old.name', $1, 'mention', 'listed', now(), now()), ('v:person.checked', 100000000000001, 'mention', 'private', now(), now())`, []any{renamed}},
+		query{`INSERT INTO posts (post_created_at, post_id, page_id, post_type, author_id, text, content_hash, first_seen_at, last_seen_at)
+			SELECT $1, id + 1, id, 'status', id::text, 'words', '\x01', now(), now() FROM unnest($2::bigint[]) id`,
+			[]any{p.created, []int64{renamed, scheduled, named, itself, byName}}})
+	pages := func(what string, want ...int64) {
+		t.Helper()
+		for table, sql := range map[string]string{
+			// (One was never read, and one is scheduled by its name only.)
+			"pages":    `SELECT array_agg(id ORDER BY id) FROM (SELECT page_id AS id FROM pages UNION SELECT 100000000000600) x`,
+			"schedule": `SELECT array_agg(id ORDER BY id) FROM (SELECT coalesce(s.page_id, p.page_id) AS id FROM page_schedule s LEFT JOIN pages p ON 'v:' || lower(p.vanity) = s.page_ref) x`,
+			"posts":    `SELECT coalesce(array_agg(page_id ORDER BY page_id), '{}') FROM posts WHERE author_id = page_id::text AND text = 'words' AND post_id = page_id + 1`,
+		} {
+			var got []int64
+			if err := p.db.QueryRow(ctx, sql).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			same(t, what+": "+table, got, want)
+		}
+	}
+	kept := func(request string, first, second int64) {
+		t.Helper()
+		check(t, p.db, 1, query{`SELECT count(*) FROM erasure_requests WHERE request_id = $1 AND status = 'done' AND held
+			AND (stats->'first'->>'collected_pages_kept')::int = $2 AND (stats->'second'->>'collected_pages_kept')::int = $3`, []any{request, first, second}})
+	}
+	finish := func() {
+		t.Helper()
+		pass(t, p.db, p.e)
+		pass(t, p.db, p.e)
+	}
+
+	// The page's old name is the person's now.
+	one := []int64{p.author("pfbid0DemoA", "A", fbLink+"old.name", ""), p.author("pfbid0DemoB", "A B", fbLink+"Old.Name", "")}
+	rep := NewReplacement()
+	p.take(aliasRecord(t, "er-1", "pfbid0DemoA", rep, "old.name"), "queued")
+	finish()
+	pages("by its old name", renamed, scheduled, named, itself, byName)
+	same(t, "comments", p.under(rep), one)
+	same(t, "found", p.found("er-1"), []string{"pfbid0DemoB"})
+	kept("er-1", 1, 0) // the check under the old name went with the first
+
+	// The record names pages among the person's IDs, by ID and by name.
+	two := []int64{p.author("pfbid0DemoC", "C", fbLink+"person.two", ""), p.author("pfbid0DemoD", "D", "", ""), p.author("pfbid0DemoE", "E", fbLink+"persontwo", "")}
+	rep = NewReplacement()
+	p.take(aliasRecord(t, "er-2", "pfbid0DemoC", rep, "", "pfbid0DemoD", fmt.Sprint(renamed), fmt.Sprint(scheduled), fmt.Sprint(named), "named.page"), "queued") // one of them twice
+	finish()
+	pages("among the IDs", renamed, scheduled, named, itself, byName)
+	same(t, "comments", p.under(rep), two)
+	same(t, "found", p.found("er-2"), []string{"pfbid0DemoE"})
+	kept("er-2", 3, 3)
+
+	// The record knows the person by the address name only, and an earlier
+	// pass, or answer, took the page for them.
+	run(t, p.db, query{`INSERT INTO checked_accounts (account_ref, account_id, source, status, first_seen_at, last_seen_at)
+		VALUES ('v:old.name', $1, 'mention', 'listed', now(), now())`, []any{renamed}})
+	three := p.author("pfbid0DemoF", "F", fbLink+"old.name", "")
+	rep = NewReplacement()
+	p.take(aliasRecord(t, "er-3", "old.name", rep, ""), "queued")
+	run(t, p.db, query{`UPDATE erasure_requests SET input = input || '{"refs": ["id:100000000000500", "v:new.name"], "found": ["100000000000600"]}' WHERE request_id = 'er-3'`, nil})
+	finish()
+	pages("known by a name", renamed, scheduled, named, itself, byName)
+	same(t, "comments", p.under(rep), append(one, three)) // the same name, so the same person
+	kept("er-3", 2, 1)
+
+	// The subject itself goes, also when the record names it twice.
+	p.take(aliasRecord(t, "er-4", fmt.Sprint(itself), NewReplacement(), "", "its.own"), "queued")
+	p.take(aliasRecord(t, "er-5", "by.name", NewReplacement(), "", fmt.Sprint(byName)), "queued")
+	finish()
+	pages("the page's own record", renamed, scheduled, named)
+	kept("er-4", 0, 0)
+	kept("er-5", 0, 0)
+
+	for _, s := range []string{"old.name", "new.name", "Named", "100000000000500", "100000000000600", "pfbid0Demo"} {
+		if strings.Contains(logs.String(), s) {
+			t.Errorf("a log names %q", s)
+		}
+	}
+}
+
 // The same request comes again with a new event ID and more IDs: it is
 // carried out and answered again, also when the newer record arrives while
 // a pass runs. The same record again, or an older one, is only answered.

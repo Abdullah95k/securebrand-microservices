@@ -165,7 +165,11 @@ type account struct {
 	// refs are the references it is known by: every ID ("id:<number>", or
 	// "id:<code>" as Facebook gives commenters) and address name ("v:<name>").
 	refs  []string
+	own   []string // the subject's, without what the record adds to it
 	named []string // the ones the request named
+	// kept are the pages fbs collects that were among its references, and
+	// left out (dropCollected).
+	kept []string
 	// hash is the record's hash of its address name, names the hashes of
 	// those found (HandleKey, hex), pictures its own pictures.
 	hash      string
@@ -443,7 +447,9 @@ func (e *Eraser) subject(r request) (account, error) {
 	default:
 		return a, fmt.Errorf("%w: unknown subject type %q", errInvalid, r.subject)
 	}
-	a.refs = addRef(addRef(a.refs, r.in.AccountRef), r.in.Aliases...)
+	a.refs = addRef(a.refs, r.in.AccountRef)
+	a.own = slices.Clone(a.refs)
+	a.refs = addRef(a.refs, r.in.Aliases...)
 	a.named = slices.Clone(a.refs)
 	a.refs = addRef(a.refs, r.in.Refs...)
 	for _, id := range r.in.Found {
@@ -484,6 +490,9 @@ func (e *Eraser) process(ctx context.Context, r request) (map[string]int64, []st
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := e.dropCollected(ctx, e.DB, &a); err != nil {
+		return nil, nil, fmt.Errorf("collected pages: %w", err)
+	}
 	if err := e.identify(ctx, &a); err != nil {
 		return nil, nil, err
 	}
@@ -522,6 +531,7 @@ func (e *Eraser) process(ctx context.Context, r request) (map[string]int64, []st
 	if err != nil {
 		return nil, nil, err
 	}
+	stats[keptPages] = int64(len(a.kept))
 	keys := a.keys(e.HMACKey)
 	n, err := e.deleteMedia(ctx, fmt.Sprintf(profileMedia, "$1", "$2"), a.nums(), keys)
 	if err != nil {
@@ -545,7 +555,10 @@ func (e *Eraser) process(ctx context.Context, r request) (map[string]int64, []st
 	}
 	for k, v := range stats {
 		op := "replaced"
-		if strings.HasSuffix(k, "_deleted") {
+		switch {
+		case k == keptPages:
+			op = "kept"
+		case strings.HasSuffix(k, "_deleted"):
 			op = "deleted"
 		}
 		metrics.ErasureRows.WithLabelValues(op).Add(float64(v))
@@ -566,6 +579,10 @@ func (e *Eraser) process(ctx context.Context, r request) (map[string]int64, []st
 	}
 	return stats, a.found(), nil
 }
+
+// keptPages counts, in a pass's counts, the pages fbs collects that the
+// request or the look-up took for the person, and that were left alone.
+const keptPages = "collected_pages_kept"
 
 // profileMedia finds an account's profile pictures and banners, by its
 // numbers and its keys.
@@ -589,13 +606,26 @@ func (e *Eraser) identify(ctx context.Context, a *account) error {
 	if len(a.refs) == 0 || len(a.ids()) > 0 {
 		return nil
 	}
-	var id int64
-	if err := e.DB.QueryRow(ctx, `SELECT coalesce((SELECT account_id FROM checked_accounts WHERE account_ref = ANY($1) AND account_id > 0 LIMIT 1),
-		(SELECT page_id FROM pages WHERE 'v:' || lower(vanity) = ANY($1) LIMIT 1), 0)`, a.refs).Scan(&id); err != nil {
+	// The name may have been another's when the account was checked: a page
+	// fbs collects that has another one now is not the subject.
+	rows, err := e.DB.Query(ctx, `SELECT 'id:' || id FROM (SELECT 1 AS n, account_id AS id FROM checked_accounts WHERE account_ref = ANY($1) AND account_id > 0
+		UNION ALL SELECT 2, page_id FROM pages WHERE 'v:' || lower(vanity) = ANY($1) AND page_id > 0) x ORDER BY n, id`, a.refs)
+	if err != nil {
 		return err
 	}
-	if id > 0 {
-		a.refs = addRef(a.refs, "id:"+strconv.FormatInt(id, 10))
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	others, err := collectedPages(ctx, e.DB, ids, a.own)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, other := others[id]; !other {
+			a.refs = addRef(a.refs, id)
+			break
+		}
 	}
 	return nil
 }

@@ -161,7 +161,7 @@ var (
 	ErasureUnanswered = gauge("erasure_unanswered", "The platform's erasure requests not answered yet: waiting for a pass or the raw-file sweep, failed, or the answer not delivered.")
 	ErasurePending    = gauge("erasure_pending", "Erasure requests waiting for a pass (in record mode, all of them).")
 	ErasurePasses     = counterVec("erasure_passes_total", "Erasure passes by pass (first, second) and outcome (done, retry, failed).", "pass", "outcome")
-	ErasureRows       = counterVec("erasure_rows_total", "Rows an erasure changed, by what was done (deleted, replaced, republished).", "op")
+	ErasureRows       = counterVec("erasure_rows_total", "Rows an erasure changed, by what was done (deleted, replaced, republished), and the collected pages it left out (kept).", "op")
 	// Raw files (D-098 item e): counts only, never who or which file.
 	RawErasureLines   = counterVec("raw_erasure_lines_total", "Raw responses cleaned of erased accounts, by where (capture, sweep) and what was done (rewritten, dropped).", "where", "op")
 	RawErasureObjects = counterVec("raw_erasure_objects_total", "Raw files the sweep read, by outcome (scanned, rewritten, removed, failed).", "outcome")
