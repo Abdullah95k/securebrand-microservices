@@ -28,6 +28,13 @@ type PoolConfig struct {
 	MaxPerTier int
 	// Store, when set, keeps sessions across a restart (Save, Resume).
 	Store Store
+	// Uses is how many identities of a tier this process's tasks can use at
+	// once: Resume stops there and leaves the rest to the other crawlers.
+	// 0 = as many as MaxPerTier.
+	Uses int
+	// ResumeByNeed makes RunResume take a session only for a task that waits
+	// for one, instead of everything a stopped crawler left.
+	ResumeByNeed bool
 	// PacedWait is how long Acquire waits for an identity of the tier to be
 	// released when no exit can start a new one (they pace or back off
 	// their page loads) before it gives up (default 30s).
@@ -111,7 +118,8 @@ const restShare = 4
 
 // line is who waits for a tier's identities: AcquireFirst (first) and
 // Acquire (rest). given counts the identities handed out while both wait.
-type line struct{ first, rest, given int }
+// waiting counts everyone waiting, AcquireForPageLoad's callers too.
+type line struct{ first, rest, given, waiting int }
 
 func (l *line) join(first bool, n int) {
 	if first {
@@ -153,6 +161,8 @@ func (p *Pool) acquire(ctx context.Context, tier string, first bool, usable func
 		l = &line{}
 		p.line[tier] = l
 	}
+	l.waiting++
+	defer func() { l.waiting-- }()
 	if usable == nil { // the others take only some identities: they don't hold up the line
 		l.join(first, 1)
 		defer func() {
@@ -177,6 +187,7 @@ func (p *Pool) acquire(ctx context.Context, tier string, first bool, usable func
 				delete(p.all, id)
 				metrics.IdentityActive.WithLabelValues(tier).Set(float64(p.live[tier]))
 				metrics.IdentityRetired.WithLabelValues(tier, "breaker").Inc()
+				metrics.IdentityRequests.WithLabelValues("breaker").Observe(float64(id.served()))
 				go id.Doer.Close()
 				continue
 			}
@@ -251,6 +262,7 @@ func (p *Pool) Release(id *Identity) {
 		delete(p.all, id)
 		metrics.IdentityActive.WithLabelValues(tier).Set(float64(p.live[tier]))
 		metrics.IdentityRetired.WithLabelValues(tier, reason).Inc()
+		metrics.IdentityRequests.WithLabelValues(reason).Observe(float64(id.served()))
 		slog.Debug("session: identity retired", "identity", id.ID, "tier", tier, "reason", reason)
 		go id.Doer.Close()
 		return
@@ -382,43 +394,97 @@ func (p *Pool) Save(ctx context.Context) (int, error) {
 }
 
 // Resume takes what crawlers that stopped left behind (Save, or the last
-// Checkpoint of one that died): their exits' page-load pauses, and their
-// sessions, which become idle identities with their tokens and cookies, so
-// the tasks they serve need no page load. Each snapshot is taken once.
-// Sessions it can't rebuild are dropped: an exit no longer configured or
-// cooling down, another fingerprint profile, or a tier at its cap. It
+// Checkpoint of one that died): their exits' page-load pauses, and at most n
+// of their sessions, which become idle identities with their tokens and
+// cookies, so the tasks they serve need no page load. Sessions there is no
+// room for (n, Uses, MaxPerTier) go back to the store, for this crawler
+// later or another now. Those it can't rebuild are dropped: an exit no
+// longer configured or cooling down, or another fingerprint profile. It
 // returns how many sessions resumed.
-func (p *Pool) Resume(ctx context.Context) (int, error) {
-	if p.cfg.Store == nil {
+func (p *Pool) Resume(ctx context.Context, n int) (int, error) {
+	if p.cfg.Store == nil || n <= 0 {
 		return 0, nil
 	}
 	snaps, err := p.cfg.Store.TakeOrphans(ctx, p.owner)
-	n := 0
+	total := 0
 	for _, snap := range snaps {
 		p.proxies.RestorePageGate(snap.Exits)
-		added := p.resumeSessions(snap.Sessions)
-		n += added
+		added, left := p.resumeSessions(snap.Sessions, n-total)
+		total += added
+		if len(left) > 0 {
+			err = errors.Join(err, p.putBack(ctx, snap, left))
+		}
+		if added == 0 && len(left) == len(snap.Sessions) && len(left) > 0 {
+			continue // nothing taken: another crawler will
+		}
 		// Final=false: the crawler stopped without saving (it crashed or was
 		// killed), and these are from its last checkpoint.
-		slog.Info("session: resumed a stopped crawler's sessions", "sessions", added, "saved", len(snap.Sessions),
+		slog.Info("session: resumed a stopped crawler's sessions", "sessions", added, "saved", len(snap.Sessions), "left", len(left),
 			"exits", len(snap.Exits), "saved_on_stop", snap.Final, "age", time.Since(snap.SavedAt).Round(time.Second).String())
 	}
-	return n, err
+	return total, err
 }
 
-func (p *Pool) resumeSessions(saved []Saved) int {
-	n := 0
+// putBack stores the sessions of snap that this crawler had no room for
+// under their old owner again, free to take. It is done even when ctx ends:
+// nobody else has them.
+func (p *Pool) putBack(ctx context.Context, snap Snapshot, left []Saved) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	snap.Sessions = left
+	if err := p.cfg.Store.Checkpoint(ctx, snap.Owner, snap, time.Minute); err != nil {
+		return fmt.Errorf("session: %d sessions not put back: %w", len(left), err)
+	}
+	return p.cfg.Store.Release(ctx, snap.Owner)
+}
+
+// HandOver gives identities this process has leased and needs no more to the
+// crawlers, which take their sessions from the store like a stopped
+// crawler's (Resume), and retires them here with reason. It returns how many
+// had a session to give. Without a store they are only retired.
+func (p *Pool) HandOver(ctx context.Context, ids []*Identity, reason string) int {
+	snap := Snapshot{Owner: p.owner + "-" + randAlnum(6), SavedAt: time.Now(), Final: true}
+	for _, id := range ids {
+		if s, ok := id.saved(); ok && p.cfg.Store != nil {
+			snap.Sessions = append(snap.Sessions, s)
+		}
+		p.Retire(id, reason)
+	}
+	if len(snap.Sessions) == 0 {
+		return 0
+	}
+	if err := p.putBack(ctx, snap, snap.Sessions); err != nil {
+		slog.Warn("session: sessions not handed over", "err", err)
+		return 0
+	}
+	return len(snap.Sessions)
+}
+
+// room is how many more identities of tier Resume may add; p.mu is held.
+func (p *Pool) room(tier string) int {
+	most := p.cfg.MaxPerTier
+	if p.cfg.Uses > 0 {
+		most = min(most, p.cfg.Uses)
+	}
+	return max(0, most-p.live[tier])
+}
+
+// resumeSessions adds at most n of the saved sessions to the pool and
+// returns how many, and those left for want of room.
+func (p *Pool) resumeSessions(saved []Saved, n int) (added int, left []Saved) {
 	for _, s := range saved {
+		p.mu.Lock()
+		full := added >= n || p.room(s.Tier) == 0
+		p.mu.Unlock()
+		if full {
+			left = append(left, s)
+			continue
+		}
 		id := p.rebuild(s)
 		if id == nil {
 			continue
 		}
 		p.mu.Lock()
-		if p.live[s.Tier] >= p.cfg.MaxPerTier {
-			p.mu.Unlock()
-			id.Doer.Close()
-			continue
-		}
 		p.live[s.Tier]++
 		p.idle[s.Tier] = append(p.idle[s.Tier], id)
 		p.all[id] = struct{}{}
@@ -426,10 +492,25 @@ func (p *Pool) resumeSessions(saved []Saved) int {
 		p.cond.Broadcast()
 		p.mu.Unlock()
 		metrics.Bootstraps.WithLabelValues("resumed", "ok").Inc()
-		n++
+		added++
 	}
-	if len(saved) > n {
-		metrics.Bootstraps.WithLabelValues("resumed", "dropped").Add(float64(len(saved) - n))
+	if dropped := len(saved) - added - len(left); dropped > 0 {
+		metrics.Bootstraps.WithLabelValues("resumed", "dropped").Add(float64(dropped))
+	}
+	return added, left
+}
+
+// wanted is how many sessions RunResume asks for: with ResumeByNeed one for
+// each task waiting for an identity, as far as there is room.
+func (p *Pool) wanted() int {
+	if !p.cfg.ResumeByNeed {
+		return p.cfg.MaxPerTier
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for tier, l := range p.line {
+		n += min(l.waiting, p.room(tier))
 	}
 	return n
 }
@@ -448,7 +529,7 @@ func (p *Pool) RunResume(ctx context.Context, interval time.Duration) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.C:
-			if n, err := p.Resume(ctx); err != nil && ctx.Err() == nil {
+			if n, err := p.Resume(ctx, p.wanted()); err != nil && ctx.Err() == nil {
 				slog.Warn("session: saved sessions not resumed", "resumed", n, "err", err)
 			}
 		}

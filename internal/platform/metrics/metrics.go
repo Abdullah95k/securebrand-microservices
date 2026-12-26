@@ -79,6 +79,13 @@ var (
 	// Identities.
 	IdentityActive  = gaugeVec("identity_active", "Live identities in this pod.", "tier")
 	IdentityRetired = counterVec("identity_retired_total", "Retired identities by reason.", "tier", "reason")
+	// IdentityRequests and IdentityAfterRest tell whether a rate limit falls
+	// on the session or on its exit, and whether waiting it out helps.
+	IdentityRequests  = histVec("identity_requests", "Requests an identity had made when it was retired, by reason.", []float64{1, 3, 10, 30, 100, 200, 400, 800, 1600, 3200}, "reason")
+	IdentityAfterRest = counterVec("identity_after_rest_total", "Answers to an identity's first request after a rest, by the rate limits in a row before it.", "limits", "class")
+	// ExitAnswers has one series per static exit, query and outcome: whether
+	// more addresses would answer more, or be refused as often.
+	ExitAnswers = counterVec("exit_answers_total", "Facebook's answers to GraphQL requests by static exit and query (ok, limited, other).", "exit", "query", "outcome")
 	// PageLoadsDeferred counts page loads an exit put off: "paced" (the
 	// minimum interval) or "backoff" (after a walled or failed page load).
 	PageLoadsDeferred = counterVec("proxy_page_loads_deferred_total", "Page loads put off by an exit's page-load gate, by reason.", "tier", "reason")

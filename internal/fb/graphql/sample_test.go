@@ -4,10 +4,14 @@ import (
 	"context"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/rawsink"
+	"github.com/abdullah95k/securebrand-microservices/internal/fakefb"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/detect"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/fbtest"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/graphql"
+	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
 )
 
 type recorder struct{ got []rawsink.Response }
@@ -85,9 +89,21 @@ func TestRequestsWaitForTheirExit(t *testing.T) {
 		t.Fatalf("direct egress waited for an exit: %v", l.keys)
 	}
 	id.Endpoint.Exit = "isp#3" // as if on the third ISP exit
+	answers := metrics.ExitAnswers.WithLabelValues("isp#3", "timeline", "ok")
+	before := testutil.ToFloat64(answers)
 	do()
 	do()
+	if n := testutil.ToFloat64(answers) - before; n != 2 {
+		t.Fatalf("%v answers counted for the exit, want 2", n)
+	}
 	if len(l.keys) != 2 || l.keys[0] != "exit:isp#3" {
 		t.Fatalf("waits: %v, want two for exit:isp#3", l.keys)
+	}
+	env.Fake.SetFaults(fakefb.Faults{RateLimitEvery: 1})
+	limited := metrics.ExitAnswers.WithLabelValues("isp#3", "timeline", "limited")
+	before = testutil.ToFloat64(limited)
+	_, _ = env.GQL.Do(ctx, id, graphql.Request{Query: "timeline", Vars: map[string]any{"page_id": p.ID, "count": 3}})
+	if n := testutil.ToFloat64(limited) - before; n != 1 {
+		t.Fatalf("%v refusals counted for the exit, want 1", n)
 	}
 }

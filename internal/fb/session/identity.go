@@ -20,6 +20,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/htmlx"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/proxy"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/transport"
+	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
 )
 
 // Identity is used by one task at a time (see Pool.Acquire).
@@ -201,6 +202,9 @@ func (id *Identity) record(c detect.Class, pageLoad bool) (retire bool, reason s
 	id.mu.Lock()
 	defer id.mu.Unlock()
 	id.requests++
+	if n := id.consecBlocks; n > 0 && !pageLoad && (c == detect.OK || c == detect.RateLimited) {
+		metrics.IdentityAfterRest.WithLabelValues(strconv.Itoa(n), c.String()).Inc()
+	}
 	score := 1.0
 	switch {
 	case c.Blocking():
@@ -263,6 +267,13 @@ func (id *Identity) RetireReason() string {
 	id.mu.Lock()
 	defer id.mu.Unlock()
 	return id.retired
+}
+
+// served is how many requests id has made.
+func (id *Identity) served() int {
+	id.mu.Lock()
+	defer id.mu.Unlock()
+	return id.requests
 }
 
 func (id *Identity) coolingDown() bool {

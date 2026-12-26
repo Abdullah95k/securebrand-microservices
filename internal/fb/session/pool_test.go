@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/abdullah95k/securebrand-microservices/configs"
@@ -682,5 +684,42 @@ func TestAcquireFirstGoesBeforeTheOthers(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("a mention check held up a free session")
 		}
+	}
+}
+
+// The figures that tell a limit on the session from one on its exit: the
+// answers after a rest, by how many limits came before it, and the requests
+// an identity had made when it was retired.
+func TestRestsAndRequestsAreCounted(t *testing.T) {
+	pool, _ := storePool(t, nil, storeExits...)
+	id, err := pool.Acquire(context.Background(), "isp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := func(limits, class string) float64 {
+		return testutil.ToFloat64(metrics.IdentityAfterRest.WithLabelValues(limits, class))
+	}
+	ok2, limited1, ok0 := after("2", "ok"), after("1", "rate_limited"), after("0", "ok")
+	PageOutcome(id, detect.OK)
+	for _, c := range []detect.Class{detect.OK, detect.RateLimited, detect.RateLimited, detect.OK, detect.OK} {
+		Outcome(id, c)
+	}
+	if after("2", "ok") != ok2+1 || after("1", "rate_limited") != limited1+1 || after("0", "ok") != ok0 {
+		t.Fatalf("after two limits %v, after one %v, without %v", after("2", "ok")-ok2, after("1", "rate_limited")-limited1, after("0", "ok")-ok0)
+	}
+	if id.served() != 6 {
+		t.Fatalf("served %d", id.served())
+	}
+	sum := func() float64 {
+		var m dto.Metric
+		if err := metrics.IdentityRequests.WithLabelValues("test").(prometheus.Histogram).Write(&m); err != nil {
+			t.Fatal(err)
+		}
+		return m.GetHistogram().GetSampleSum()
+	}
+	before := sum()
+	pool.Retire(id, "test")
+	if n := sum() - before; n != 6 {
+		t.Fatalf("%v requests at retirement", n)
 	}
 }

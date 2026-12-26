@@ -26,9 +26,9 @@ func TestRetryPaced(t *testing.T) {
 	}
 
 	var n int
-	v, err := retryPaced(ctx, soon(), time.Millisecond, tries(&n, session.ErrPaced, fmt.Errorf("pool: %w", proxy.ErrExitsPaced), session.ErrExitPaused))
-	if err != nil || v != 7 || n != 4 {
-		t.Fatalf("paced three times, then loaded: %v %v after %d tries", v, err, n)
+	v, err := retryPaced(ctx, soon(), time.Millisecond, tries(&n, session.ErrPaced, fmt.Errorf("pool: %w", proxy.ErrExitsPaced), session.ErrExitPaused, proxy.ErrTierOpen))
+	if err != nil || v != 7 || n != 5 {
+		t.Fatalf("paced three times and every exit resting once, then loaded: %v %v after %d tries", v, err, n)
 	}
 
 	n = 0

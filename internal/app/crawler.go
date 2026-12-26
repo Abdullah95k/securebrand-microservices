@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -100,11 +101,16 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 	if cfg.FB.Proxy.PageLoads.Shared {
 		proxies.SharePageGate(rdb, cfg.Kafka.TopicPrefix)
 	}
-	slots := cfg.Crawler.Slots
-	if slots <= 0 {
-		for _, v := range cfg.Crawler.Lanes {
-			slots += v
-		}
+	stages := o.Stages
+	if len(stages) == 0 {
+		stages = cfg.Crawler.Stages
+	}
+	slots := stageSlots(cfg.Crawler)
+	uses, resume, atStart, resumeEvery := sessionUses(cfg, stages, o.SearchSource != nil), true, resumeAtStart, resumeByNeedEvery
+	if !cfg.Crawler.ResumeByNeed {
+		uses, atStart, resumeEvery = 0, math.MaxInt, time.Minute
+	} else if uses == 0 {
+		resume = false
 	}
 	pool, err := session.NewPool(session.PoolConfig{
 		BaseURL: cfg.FB.BaseURL, Profile: cfg.FB.FingerprintProfile, Timeout: cfg.FB.RequestTimeout,
@@ -112,14 +118,19 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 		MaxRequestsMin: cfg.FB.IdentityMaxRequestsMin, MaxRequestsMax: cfg.FB.IdentityMaxRequestsMax,
 		MaxPerTier: max(16, slots*len(cfg.Crawler.Stages)*13/10),
 		Store:      &session.RedisStore{R: rdb, NS: cfg.Kafka.TopicPrefix},
+		Uses:       uses, ResumeByNeed: cfg.Crawler.ResumeByNeed,
 	}, proxies, fps, o.DoerFactory)
 	if err != nil {
 		return nil, err
 	}
 	// The sessions the last crawler left (SaveSessions as it stopped, or its
 	// last checkpoint if it died): resuming them spares a page load on every
-	// exit at once.
-	if n, err := pool.Resume(ctx); err != nil {
+	// exit at once. A few to start with, the rest as tasks wait for them: a
+	// process that took all would leave the others none. One whose stages use
+	// no sessions (retry) takes none.
+	if !resume {
+		slog.Info("saved sessions left to the crawlers that use them", "stages", stages)
+	} else if n, err := pool.Resume(ctx, atStart); err != nil {
 		slog.Warn("saved sessions not resumed", "resumed", n, "err", err)
 	} else {
 		slog.Info("saved sessions resumed", "sessions", n)
@@ -172,11 +183,14 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 	c.Components = []run.Func{
 		func(ctx context.Context) error { return reg.Run(ctx, cfg.FB.RegistryRefresh) },
 		func(ctx context.Context) error { return supp.Run(ctx, cfg.Crawler.SuppressionRefresh) },
-		// Sessions of crawlers that stop after this one started.
-		func(ctx context.Context) error { return pool.RunResume(ctx, time.Minute) },
 		// This crawler's sessions, for the next one even if this one dies
 		// without saving them.
 		func(ctx context.Context) error { return pool.RunCheckpoint(ctx, session.CheckpointEvery) },
+	}
+	if resume {
+		// Sessions left in the store, and those of crawlers that stop after
+		// this one started.
+		c.Components = append(c.Components, func(ctx context.Context) error { return pool.RunResume(ctx, resumeEvery) })
 	}
 	// The reporter feeds both AIMD (block rate) and the traffic budget.
 	if cfg.FB.AIMD.Enabled || cfg.Scheduler.Budget.Enabled {
@@ -206,10 +220,6 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 	kcfg, err := KafkaClient(cfg, "-crawler")
 	if err != nil {
 		return nil, err
-	}
-	stages := o.Stages
-	if len(stages) == 0 {
-		stages = cfg.Crawler.Stages
 	}
 	drain := o.DrainTimeout
 	if drain <= 0 {
@@ -325,6 +335,45 @@ func (c *Crawler) SaveSessions(ctx context.Context) {
 	} else {
 		slog.Info("sessions saved for the next start", "sessions", n)
 	}
+}
+
+// A crawler takes resumeAtStart saved sessions as it starts and, with
+// crawler.resume_by_need, looks every resumeByNeedEvery whether tasks wait
+// for more.
+const (
+	resumeAtStart     = 16
+	resumeByNeedEvery = 5 * time.Second
+)
+
+// stageSlots is how many tasks a page, post or thread stage runs at once.
+func stageSlots(c config.Crawler) int {
+	n := c.Slots
+	if n <= 0 {
+		for _, v := range c.Lanes {
+			n += v
+		}
+	}
+	return n
+}
+
+// sessionUses is how many sessions a crawler running stages can use at
+// once: one for each task, none for the retry relay or for searches without
+// a source.
+func sessionUses(cfg *config.Config, stages []string, search bool) int {
+	n := 0
+	for _, s := range stages {
+		switch strings.TrimSpace(s) {
+		case "page", "post", "thread":
+			n += stageSlots(cfg.Crawler)
+		case "check":
+			n += max(1, cfg.Mentions.Concurrency)
+		case "search":
+			if search {
+				n += max(1, cfg.Discovery.Concurrency)
+			}
+		}
+	}
+	return n
 }
 
 // newPosts names, among a stage's lanes, the part of p1 that new posts'

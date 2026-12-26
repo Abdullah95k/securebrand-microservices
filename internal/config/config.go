@@ -467,6 +467,11 @@ type Crawler struct {
 	// SkipReadPosts ends a comments task without a request when the post was
 	// read after the task was queued: the read has what the task would bring.
 	SkipReadPosts bool `koanf:"skip_read_posts"`
+	// ResumeByNeed shares the sessions a stopped crawler left: each crawler
+	// takes a few as it starts and then one for each task that waits for a
+	// session, and one that uses none takes none. Off: the first crawler to
+	// look takes all it may hold.
+	ResumeByNeed bool `koanf:"resume_by_need"`
 }
 
 // NewPosts puts the comments and replies of new posts before the rest of
@@ -495,14 +500,17 @@ type Limits struct {
 }
 
 type Scheduler struct {
-	PlannerInterval      time.Duration `koanf:"planner_interval"`
-	PlannerBatch         int           `koanf:"planner_batch"`
-	DefaultInterval      time.Duration `koanf:"default_interval"`
-	Jitter               float64       `koanf:"jitter"`
-	FinalizerInterval    time.Duration `koanf:"finalizer_interval"`
-	FinalizeTimeout      time.Duration `koanf:"finalize_timeout"`
-	ReaperAfter          time.Duration `koanf:"reaper_after"`
-	ReaperMaxAge         time.Duration `koanf:"reaper_max_age"`
+	PlannerInterval   time.Duration `koanf:"planner_interval"`
+	PlannerBatch      int           `koanf:"planner_batch"`
+	DefaultInterval   time.Duration `koanf:"default_interval"`
+	Jitter            float64       `koanf:"jitter"`
+	FinalizerInterval time.Duration `koanf:"finalizer_interval"`
+	FinalizeTimeout   time.Duration `koanf:"finalize_timeout"`
+	ReaperAfter       time.Duration `koanf:"reaper_after"`
+	ReaperMaxAge      time.Duration `koanf:"reaper_max_age"`
+	// ReaperMaxAgeBackfill is ReaperMaxAge for backfill jobs (p2); 0 = the
+	// same. The p2 task topics must keep their tasks as long.
+	ReaperMaxAgeBackfill time.Duration `koanf:"reaper_max_age_backfill"`
 	PartitionMonthsAhead int           `koanf:"partition_months_ahead"`
 	IncrementalOverlap   time.Duration `koanf:"incremental_overlap"`
 	// FirstRunWindow: a page's first planned run reads only this far back
@@ -702,6 +710,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Crawler.NewPosts.MaxAge < 0 {
 		errs = append(errs, errors.New("crawler.new_posts.max_age must be >= 0 (0 = queue nothing there)"))
+	}
+	if d := c.Scheduler.ReaperMaxAgeBackfill; d < 0 || d > 7*24*time.Hour {
+		errs = append(errs, errors.New("scheduler.reaper_max_age_backfill must be 0 to 168h (a job's state is kept that long)"))
 	}
 	if c.Limits.MaxAgeDays > c.Limits.MaxAgeCapDays {
 		errs = append(errs, errors.New("limits.max_age_days exceeds limits.max_age_cap_days"))

@@ -3,7 +3,9 @@ package registrysync_test
 import (
 	"context"
 	"net/http/httptest"
+	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/fakefb"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/browser"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/registry"
+	"github.com/abdullah95k/securebrand-microservices/internal/fb/session"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
 	"github.com/abdullah95k/securebrand-microservices/internal/registrysync"
 	"github.com/abdullah95k/securebrand-microservices/internal/store"
@@ -371,6 +374,151 @@ func TestSyncKeepsWorkingSpare(t *testing.T) {
 	if rows["replies/2222222222222222"] != registry.StatusFallback || rows["replies/3333333333333333"] != registry.StatusRetired ||
 		rows["replies/"+active] != registry.StatusActive || len(rep.Promoted) != 0 {
 		t.Fatalf("want the working spare kept and the old fallback retired: %v %+v", rows, rep)
+	}
+}
+
+// A candidate the bundles no longer declare lacks a variable nobody can
+// learn any more, so its checks prove nothing. While the entry they do
+// declare works, it is retired like one that fails. A candidate they still
+// declare stays.
+func TestSyncRetiresSupersededCandidates(t *testing.T) {
+	f := start(t, fakefb.Faults{}, func(c *config.Config) { c.RegistrySync.RetireAfter = 2 })
+	ctx := context.Background()
+	active := docOf(f.seed, "timeline")
+	f.fake.AcceptDocs(timelineQuery, active, "4444444444444444")
+	f.fake.RequireOfDoc("4444444444444444", newSwitch)
+	if _, err := f.s.DB.Exec(ctx, `INSERT INTO fb_queries (name, doc_id, friendly_name, variables_template, parser,
+			parser_version, status, priority, source)
+		SELECT name, '4444444444444444', friendly_name, variables_template, parser, parser_version, 'candidate', priority, 'bundle'
+		FROM fb_queries WHERE name = 'timeline'`); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{registry.StatusCandidate, registry.StatusRetired} {
+		rep := f.run()
+		if v := verdicts(rep)["timeline/4444444444444444"]; v != registrysync.Inconclusive {
+			t.Fatalf("run %d: verdict %s: %+v", i+1, v, rep.Checks)
+		}
+		if got := f.rows()["timeline/4444444444444444"]; got != want || rep.Status != registrysync.StatusOK {
+			t.Fatalf("run %d: %s, want %s: %+v", i+1, got, want, rep)
+		}
+	}
+
+	// The same candidate is what the bundles declare: it may only lack the
+	// variable, and stays.
+	f = start(t, fakefb.Faults{}, func(c *config.Config) { c.RegistrySync.RetireAfter = 1 })
+	next := f.rotate()[timelineQuery]
+	f.fake.AcceptDocs(timelineQuery, next, active)
+	f.fake.RequireOfDoc(next, newSwitch)
+	if rep := f.run(); f.rows()["timeline/"+next] != registry.StatusCandidate || f.rows()["timeline/"+active] != registry.StatusActive {
+		t.Fatalf("the declared candidate: %v %+v", f.rows(), rep)
+	}
+}
+
+// The busiest post often has no reply thread. The check of the replies
+// query looks for one in the page's other posts, then in the stored ones.
+func TestSyncFindsAReplyThread(t *testing.T) {
+	replies := func(rep registrysync.Report) registrysync.Verdict {
+		for k, v := range verdicts(rep) {
+			if strings.HasPrefix(k, "replies/") {
+				return v
+			}
+		}
+		return ""
+	}
+	// threadsOnlyOn leaves replies under one post of the only canary page:
+	// the one with the keep-th most comments among its timeline's first
+	// five, or (keep < 0) the one after those.
+	threadsOnlyOn := func(keep int) (*fixture, *fakefb.Page, *fakefb.Post) {
+		f := start(t, fakefb.Faults{}, func(c *config.Config) { c.RegistrySync.CanaryPages = c.RegistrySync.CanaryPages[:1] })
+		page := f.world.PageByRef(f.cfg.RegistrySync.CanaryPages[0])
+		posts := slices.Clone(page.Posts)
+		slices.SortStableFunc(posts, func(a, b *fakefb.Post) int { return b.CreatedAt.Compare(a.CreatedAt) })
+		for _, p := range posts[:6] {
+			if err := f.world.AddComments(p.ID, 9); err != nil {
+				t.Fatal(err)
+			}
+		}
+		shown := posts[:5]
+		slices.SortStableFunc(shown, func(a, b *fakefb.Post) int { return len(b.Comments) - len(a.Comments) })
+		with := posts[5]
+		if keep >= 0 {
+			with = shown[keep]
+		}
+		for _, p := range posts {
+			p.Pinned = false
+			for _, c := range p.Comments {
+				c.Replies = nil
+			}
+		}
+		// Two replies under a third of its comments, and as many comments
+		// fewer: its count, and so its place, stay.
+		n := len(with.Comments) / 3
+		with.Comments = with.Comments[:len(with.Comments)-2*n]
+		for _, c := range with.Comments[len(with.Comments)-n:] {
+			for i := range int64(2) {
+				c.Replies = append(c.Replies, &fakefb.Comment{ID: c.ID + 7_000_000 + i*1_000_000, PostID: with.ID, Author: c.Author,
+					Text: "a reply", CreatedAt: c.CreatedAt, Depth: 1, Parent: c})
+			}
+		}
+		return f, page, with
+	}
+	f, _, _ := threadsOnlyOn(3)
+	if rep := f.run(); replies(rep) != registrysync.OK || !rep.Checked() {
+		t.Fatalf("a thread under the fourth post: %+v", rep)
+	}
+
+	f, page, post := threadsOnlyOn(-1)
+	if rep := f.run(); replies(rep) != registrysync.Inconclusive || rep.Checked() {
+		t.Fatalf("no thread to be seen: %+v", rep)
+	}
+	ctx := context.Background()
+	if _, err := store.EnsurePartitions(ctx, f.s.DB, time.Now(), store.PartitionWindow{MonthsBack: 2, MonthsAhead: 1, DaysBack: 1, DaysAhead: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.DB.Exec(ctx, `INSERT INTO posts (post_created_at, post_id, page_id, post_type, comment_count_total, content_hash, first_seen_at, last_seen_at)
+		SELECT date_trunc('hour', now()) - interval '5 days', id, $2, 'status', n, '\x01', now(), now() FROM (VALUES ($1::bigint, 1), (1, 900), (2, 800), (3, 700), (4, 600)) v(id, n)`, post.ID, page.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.DB.Exec(ctx, `INSERT INTO comments (post_created_at, created_at, comment_id, post_id, page_id, depth, reply_count, content_hash, first_seen_at, last_seen_at)
+		SELECT post_created_at, now(), $1::bigint, post_id, page_id, 0, 2, '\x01', now(), now() FROM posts WHERE post_id = $2`, post.Comments[0].ID, post.ID); err != nil {
+		t.Fatal(err)
+	}
+	if rep := f.run(); replies(rep) != registrysync.OK || !rep.Checked() {
+		t.Fatalf("a thread under a stored post: %+v", rep)
+	}
+}
+
+// A run's sessions go to the crawlers: each cost a page load, and only a
+// few requests of it are used.
+func TestSyncHandsItsSessionsOver(t *testing.T) {
+	f := start(t, fakefb.Faults{}, nil)
+	rdb := testenv.Redis(t)
+	ns := testenv.TopicPrefix()
+	f.cfg.Kafka.TopicPrefix = ns
+	s, _, err := app.NewRegistrySync(context.Background(), f.cfg, f.s.DB, rdb, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s = s
+	rep := f.run()
+	store := &session.RedisStore{R: rdb, NS: ns}
+	got, err := store.TakeOrphans(context.Background(), "a crawler")
+	if err != nil || len(got) != 1 || len(got[0].Sessions) != 2 || rep.HandedOver != 2 {
+		t.Fatalf("handed over %d: %+v %v", rep.HandedOver, got, err)
+	}
+	for _, s := range got[0].Sessions {
+		if !s.Tokens.Valid() || s.Requests == 0 {
+			t.Fatalf("session: %+v", s)
+		}
+	}
+	// Off with the crawlers' setting: they would take all, used or not.
+	f.cfg.Crawler.ResumeByNeed = false
+	if f.s, _, err = app.NewRegistrySync(context.Background(), f.cfg, f.s.DB, rdb, nil); err != nil {
+		t.Fatal(err)
+	}
+	rep = f.run()
+	if got, err = store.TakeOrphans(context.Background(), "a crawler"); err != nil || len(got) != 0 || rep.HandedOver != 0 {
+		t.Fatalf("off: %d %+v %v", rep.HandedOver, got, err)
 	}
 }
 
