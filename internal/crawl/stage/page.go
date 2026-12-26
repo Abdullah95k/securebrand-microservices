@@ -52,7 +52,7 @@ func (s *PageStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	if len(sc.CountsOf) > 0 {
 		return d.lateCounts(ctx, t, sc)
 	}
-	id, err := d.identity(ctx, "timeline", t.Stalls)
+	id, err := d.identity(ctx, "timeline", t)
 	if err != nil {
 		return noIdentity(t, err, c)
 	}
@@ -301,6 +301,7 @@ timeline:
 	c["pages_fetched"] += int64(st.Pages)
 
 	if finished || truncated != "" {
+		c[jobs.TimelinesFinished]++
 		state := "complete"
 		if truncated != "" {
 			state = "truncated"

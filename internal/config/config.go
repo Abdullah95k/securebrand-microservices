@@ -463,6 +463,22 @@ type Crawler struct {
 	// its profile; in between it goes straight to GraphQL when its identity
 	// already has tokens. 0 reads the HTML on every run.
 	ProfileRefresh time.Duration `koanf:"profile_refresh"`
+	NewPosts       NewPosts      `koanf:"new_posts"`
+	// SkipReadPosts ends a comments task without a request when the post was
+	// read after the task was queued: the read has what the task would bring.
+	SkipReadPosts bool `koanf:"skip_read_posts"`
+}
+
+// NewPosts puts the comments and replies of new posts before the rest of
+// the scheduled work (p1), which Kafka hands out in the order it was queued:
+// they wait in topics of their own (topics.NewPosts), served after p0 and
+// before p1, and their tasks and p0's are the first to get a session.
+type NewPosts struct {
+	// Enabled reads the topics and queues to them. They must exist.
+	Enabled bool `koanf:"enabled"`
+	// MaxAge is how old a post may be and still count as new. 0 queues
+	// nothing more there, while what waits is still read.
+	MaxAge time.Duration `koanf:"max_age"`
 }
 
 type Limits struct {
@@ -494,6 +510,11 @@ type Scheduler struct {
 	// runs as a backfill on p2, so fresh content is never delayed by it
 	// (D-068). 0 reads the history on the first p1 run, as before.
 	FirstRunWindow time.Duration `koanf:"first_run_window"`
+	// OverlapRuns starts a page's next run though its last one is still
+	// going, once that one has read the timeline: what is left of it is
+	// comments waiting their turn, which must not keep the page's new posts
+	// from being found. Off, a run skips its slot until the last has ended.
+	OverlapRuns bool `koanf:"overlap_runs"`
 	// Adaptive tiers: pages registered without an explicit interval move
 	// between Tiers (highest MinPostsPerDay first) by their posting rate
 	// over RateWindow; pages without a post for DormantAfter use
@@ -678,6 +699,9 @@ func (c *Config) Validate() error {
 	var errs []error
 	if c.Crawler.YieldPages <= 0 {
 		errs = append(errs, errors.New("crawler.yield_pages must be > 0"))
+	}
+	if c.Crawler.NewPosts.MaxAge < 0 {
+		errs = append(errs, errors.New("crawler.new_posts.max_age must be >= 0 (0 = queue nothing there)"))
 	}
 	if c.Limits.MaxAgeDays > c.Limits.MaxAgeCapDays {
 		errs = append(errs, errors.New("limits.max_age_days exceeds limits.max_age_cap_days"))

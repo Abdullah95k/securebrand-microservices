@@ -56,6 +56,7 @@ type Pool struct {
 	cond *sync.Cond
 	idle map[string][]*Identity
 	live map[string]int
+	line map[string]*line       // by tier
 	all  map[*Identity]struct{} // every live identity, idle or in use
 }
 
@@ -77,7 +78,7 @@ func NewPool(cfg PoolConfig, proxies *proxy.Pool, fps map[string]Fingerprint, f 
 		cfg.PacedWait = 30 * time.Second
 	}
 	p := &Pool{cfg: cfg, base: base, proxies: proxies, fps: fps, newDoer: f, owner: "crawler-" + randAlnum(10),
-		idle: map[string][]*Identity{}, live: map[string]int{}, all: map[*Identity]struct{}{}}
+		idle: map[string][]*Identity{}, live: map[string]int{}, line: map[string]*line{}, all: map[*Identity]struct{}{}}
 	p.cond = sync.NewCond(&p.mu)
 	return p, nil
 }
@@ -94,7 +95,38 @@ func (p *Pool) Base() *url.URL { return p.base }
 // than going round the retry topics, which under load turns into a hot loop
 // of millions of retries.
 func (p *Pool) Acquire(ctx context.Context, tier string) (*Identity, error) {
-	return p.acquire(ctx, tier, nil)
+	return p.acquire(ctx, tier, false, nil)
+}
+
+// AcquireFirst is Acquire for a task that goes before the others waiting
+// for an identity of the tier. One identity in restShare still goes to the
+// others, so that they never stand still.
+func (p *Pool) AcquireFirst(ctx context.Context, tier string) (*Identity, error) {
+	return p.acquire(ctx, tier, true, nil)
+}
+
+// restShare: while both AcquireFirst and Acquire wait for identities of a
+// tier, one in this many goes to Acquire.
+const restShare = 4
+
+// line is who waits for a tier's identities: AcquireFirst (first) and
+// Acquire (rest). given counts the identities handed out while both wait.
+type line struct{ first, rest, given int }
+
+func (l *line) join(first bool, n int) {
+	if first {
+		l.first += n
+	} else {
+		l.rest += n
+	}
+}
+
+// both reports whether AcquireFirst and Acquire both wait.
+func (l *line) both() bool { return l.first > 0 && l.rest > 0 }
+
+// turn reports whether the next idle identity is for a waiter of this kind.
+func (l *line) turn(first bool) bool {
+	return !l.both() || first == (l.given%restShare != restShare-1)
 }
 
 // AcquireForPageLoad is Acquire for a task whose first request is a page
@@ -106,23 +138,35 @@ func (p *Pool) Acquire(ctx context.Context, tier string) (*Identity, error) {
 // its page loads, give up, and on its retry get the same identity back
 // (the one released last is handed out first).
 func (p *Pool) AcquireForPageLoad(ctx context.Context, tier string) (*Identity, error) {
-	return p.acquire(ctx, tier, func(id *Identity) bool {
+	return p.acquire(ctx, tier, false, func(id *Identity) bool {
 		return id.holdsReservation() || p.proxies.CanLoadPage(id.Endpoint)
 	})
 }
 
 // acquire is Acquire, taking only idle identities usable accepts (nil:
 // any).
-func (p *Pool) acquire(ctx context.Context, tier string, usable func(*Identity) bool) (*Identity, error) {
+func (p *Pool) acquire(ctx context.Context, tier string, first bool, usable func(*Identity) bool) (*Identity, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	l := p.line[tier]
+	if l == nil {
+		l = &line{}
+		p.line[tier] = l
+	}
+	if usable == nil { // the others take only some identities: they don't hold up the line
+		l.join(first, 1)
+		defer func() {
+			l.join(first, -1)
+			p.cond.Broadcast() // the turn may be another's now
+		}()
+	}
 	var waitUntil, createAt time.Time
 	var pacedErr error
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		list := p.idle[tier]
+		list, wait := p.idle[tier], false
 		for i := len(list) - 1; i >= 0; i-- {
 			id := list[i]
 			if p.proxies.IsOpen(id.Endpoint) {
@@ -139,10 +183,17 @@ func (p *Pool) acquire(ctx context.Context, tier string, usable func(*Identity) 
 			if id.coolingDown() || (usable != nil && !usable(id)) {
 				continue
 			}
+			if usable == nil && !l.turn(first) {
+				wait = true // for one of those waiting on the other side
+				break
+			}
+			if l.both() {
+				l.given++
+			}
 			p.idle[tier] = append(list[:i], list[i+1:]...)
 			return id, nil
 		}
-		if p.live[tier] < p.cfg.MaxPerTier && !time.Now().Before(createAt) {
+		if !wait && p.live[tier] < p.cfg.MaxPerTier && !time.Now().Before(createAt) {
 			p.live[tier]++
 			p.mu.Unlock()
 			id, err := p.create(tier)
@@ -165,6 +216,7 @@ func (p *Pool) acquire(ctx context.Context, tier string, usable func(*Identity) 
 				waitUntil = now.Add(p.cfg.PacedWait)
 			}
 			createAt, pacedErr = now.Add(pacedCreateEvery), err
+			continue // one may have been released meanwhile
 		}
 		// At the cap, or no exit can start an identity: wait for a release
 		// (or a cooldown to end). A release may never suit a page load at

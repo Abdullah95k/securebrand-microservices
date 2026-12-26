@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -264,10 +265,13 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 		}
 		sched := laneScheduler(cfg.Crawler, s)
 		if sched != nil {
-			c.Lanes = append(c.Lanes, laneRef{s: sched, lane: 2, max: cfg.Crawler.Lanes["p2"]})
+			c.Lanes = append(c.Lanes, laneRef{s: sched, lane: slices.Index(laneNames(cfg.Crawler, s), "p2"), max: cfg.Crawler.Lanes["p2"]})
 		}
-		for i, lane := range []taskv1.Lane{taskv1.Lane_LANE_P0, taskv1.Lane_LANE_P1, taskv1.Lane_LANE_P2} {
-			n := cfg.Crawler.Lanes[topics.LaneName(lane)]
+		for i, lane := range laneNames(cfg.Crawler, s) {
+			n, topic := laneMax(cfg.Crawler, lane), topics.Task(kind, topics.ParseLane(lane))
+			if lane == newPosts {
+				topic = topics.NewPosts(kind)
+			}
 			if n <= 0 {
 				continue
 			}
@@ -275,7 +279,7 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 			switch {
 			case sched != nil:
 				shared = lanes.Slots{S: sched, Lane: i}
-			case lane == taskv1.Lane_LANE_P2:
+			case lane == "p2":
 				// Fixed slots: backfill still gets a scheduler of its own so
 				// the budget can pause it.
 				own := lanes.New(n, lanes.Lane{Name: "p2", Max: n})
@@ -283,7 +287,7 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 				shared = lanes.Slots{S: own, Lane: 0}
 			}
 			cons, err := kafka.NewConsumer(kafka.ConsumerConfig{
-				ClientConfig: kcfg, Group: "fbs-crawler-" + s + "-" + topics.LaneName(lane), Topics: []string{topics.Task(kind, lane)},
+				ClientConfig: kcfg, Group: "fbs-crawler-" + s + "-" + lane, Topics: []string{topic},
 				MaxInflight: n, MaxInflightPerPartition: cfg.Crawler.MaxInflightPerPartition, DrainTimeout: drain,
 				Slots: shared,
 			}, worker.Handle)
@@ -323,6 +327,26 @@ func (c *Crawler) SaveSessions(ctx context.Context) {
 	}
 }
 
+// newPosts names, among a stage's lanes, the part of p1 that new posts'
+// comments and replies wait in (crawler.new_posts).
+const newPosts = "new"
+
+// laneNames are the lanes a stage takes tasks from, highest priority first.
+func laneNames(c config.Crawler, stage string) []string {
+	if c.NewPosts.Enabled && (stage == "post" || stage == "thread") {
+		return []string{"p0", newPosts, "p1", "p2"}
+	}
+	return []string{"p0", "p1", "p2"}
+}
+
+// laneMax is the most slots a lane may use: new posts' as many as p1.
+func laneMax(c config.Crawler, lane string) int {
+	if lane == newPosts {
+		lane = "p1"
+	}
+	return c.Lanes[lane]
+}
+
 // laneScheduler shares a stage's slots between its lanes, or returns nil
 // when crawler.slots is 0 (fixed slots per lane).
 func laneScheduler(c config.Crawler, stage string) *lanes.Scheduler {
@@ -330,8 +354,8 @@ func laneScheduler(c config.Crawler, stage string) *lanes.Scheduler {
 		return nil
 	}
 	var ls []lanes.Lane
-	for _, name := range []string{"p0", "p1", "p2"} {
-		ls = append(ls, lanes.Lane{Name: name, Max: c.Lanes[name], Min: c.LaneMin})
+	for _, name := range laneNames(c, stage) {
+		ls = append(ls, lanes.Lane{Name: name, Max: laneMax(c, name), Min: c.LaneMin})
 	}
 	s := lanes.New(c.Slots, ls...)
 	s.OnChange = func(lane string, used, waiting int) {

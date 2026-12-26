@@ -584,3 +584,103 @@ func TestAcquireForPageLoadAtTheCapGivesUp(t *testing.T) {
 		t.Fatalf("gave up after %s, want PacedWait", d)
 	}
 }
+
+// While tasks of new posts and others wait for sessions, those of new posts
+// get three of every four that come free, and the others the fourth: they
+// never stand still. Alone, either gets every one.
+func TestAcquireFirstGoesBeforeTheOthers(t *testing.T) {
+	proxies, err := proxy.New(config.Proxy{
+		Tiers:     []config.ProxyTier{{Name: "isp", Kind: "static_list", Endpoints: []string{"http://203.0.113.10:8000"}}},
+		PageLoads: config.PageLoads{Interval: time.Hour, Backoff: time.Hour, MaxBackoff: time.Hour},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fpBytes, _ := configs.FS.ReadFile("fingerprints.yaml")
+	fps, _ := LoadFingerprints(fpBytes)
+	pool, err := NewPool(PoolConfig{BaseURL: "https://www.facebook.com", Profile: "chrome_146", IdentityRPS: 1, IdentityBurst: 1,
+		MaxPerTier: 4, PacedWait: 20 * time.Second}, proxies,
+		fps, func(transport.Options) (transport.Doer, error) { return transport.NewStd(time.Second), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	id, err := pool.Acquire(ctx, "isp") // the only session there can be
+	if err != nil {
+		t.Fatal(err)
+	}
+	type got struct {
+		first bool
+		id    *Identity
+	}
+	ch := make(chan got)
+	ask := func(first bool, n int) {
+		for range n {
+			go func() {
+				get := pool.Acquire
+				if first {
+					get = pool.AcquireFirst
+				}
+				id, err := get(ctx, "isp")
+				if err != nil {
+					t.Errorf("first %v: %v", first, err)
+				}
+				ch <- got{first, id}
+			}()
+		}
+	}
+	waiting := func(first, rest int) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+			pool.mu.Lock()
+			l := *pool.line["isp"]
+			pool.mu.Unlock()
+			if l.first == first && l.rest == rest {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("waiting: %+v, want %d and %d", l, first, rest)
+			}
+		}
+	}
+	ask(false, 10)
+	waiting(0, 10)
+	ask(true, 6)
+	waiting(6, 10)
+	order := ""
+	for range 16 {
+		pool.Release(id)
+		select {
+		case g := <-ch:
+			id = g.id
+			if g.first {
+				order += "n"
+			} else {
+				order += "-"
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("a free session went to nobody, after %q", order)
+		}
+	}
+	// After the 6th new-post task the others are alone.
+	if want := "nnn-nnn---------"; order != want {
+		t.Errorf("order %q, want %q", order, want)
+	}
+
+	// A mention check waiting for an address that can load a page takes no
+	// part: it would hold up sessions it can't use.
+	id.TakeReservation()
+	go func() { _, _ = pool.AcquireForPageLoad(ctx, "isp") }()
+	time.Sleep(20 * time.Millisecond)
+	ask(true, 4)
+	waiting(4, 0)
+	for range 4 {
+		pool.Release(id)
+		select {
+		case g := <-ch:
+			id = g.id
+		case <-time.After(5 * time.Second):
+			t.Fatal("a mention check held up a free session")
+		}
+	}
+}

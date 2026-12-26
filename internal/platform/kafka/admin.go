@@ -19,7 +19,9 @@ type TopicSpec struct {
 }
 
 // EnsureTopics creates missing topics and raises partition counts and
-// retention on existing ones. It never deletes or shrinks.
+// retention on existing ones. It never deletes or shrinks. What the broker
+// refuses for one topic (too many partitions for its memory, no right to
+// alter) is an error too.
 func EnsureTopics(ctx context.Context, cl *kgo.Client, prefix string, specs []TopicSpec, defaultReplicas int16) error {
 	adm := kadm.NewClient(cl)
 	names := make([]string, len(specs))
@@ -55,13 +57,23 @@ func EnsureTopics(ctx context.Context, cl *kgo.Client, prefix string, specs []To
 			continue
 		}
 		if int32(len(td.Partitions)) < s.Partitions {
-			if _, err := adm.UpdatePartitions(ctx, int(s.Partitions), name); err != nil {
-				return fmt.Errorf("kafka: grow %s: %w", name, err)
+			resp, err := adm.UpdatePartitions(ctx, int(s.Partitions), name)
+			if err == nil {
+				err = resp.Error()
+			}
+			if err != nil {
+				return fmt.Errorf("kafka: grow %s to %d partitions: %w", name, s.Partitions, err)
 			}
 		}
 		if s.Retention > 0 {
 			alter := []kadm.AlterConfig{{Op: kadm.SetConfig, Name: "retention.ms", Value: cfgs["retention.ms"]}}
-			if _, err := adm.AlterTopicConfigs(ctx, alter, name); err != nil {
+			resp, err := adm.AlterTopicConfigs(ctx, alter, name)
+			for _, r := range resp {
+				if err == nil {
+					err = r.Err
+				}
+			}
+			if err != nil {
 				return fmt.Errorf("kafka: alter %s: %w", name, err)
 			}
 		}

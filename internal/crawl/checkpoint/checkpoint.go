@@ -28,6 +28,9 @@ type State struct {
 	// Walls counts login walls hit at WallCursor on distinct identities.
 	Walls      int    `json:"walls,omitempty"`
 	WallCursor string `json:"wall_cursor,omitempty"`
+	// Began is when the read of a post's comments sent its first request
+	// (unix ms; 0 = not known).
+	Began int64 `json:"began,omitempty"`
 	// Counters of the pages this segment already read, so a retried or
 	// redelivered segment that resumes at Cursor reports them too.
 	Counters map[string]int64 `json:"counters,omitempty"`
@@ -225,6 +228,13 @@ type PostCache struct {
 	// Answered is Facebook's count in the comments' own last answer (0 =
 	// not known); Reported is the timeline's.
 	Answered int64 `json:"answered,omitempty"`
+	// Began and FullBegan are when the last scheduled or backfill read of
+	// its comments, and the last whole one, sent their first request (unix
+	// ms; 0 = not known). Covers is the comment count that the last one
+	// accounts for.
+	Began     int64 `json:"began,omitempty"`
+	FullBegan int64 `json:"full_began,omitempty"`
+	Covers    int64 `json:"covers,omitempty"`
 }
 
 const cacheTTL = 45 * 24 * time.Hour

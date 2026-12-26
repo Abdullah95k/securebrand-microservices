@@ -140,6 +140,10 @@ hooks:
   migrate: true
   topics: true
   topicReplicas: 3
+  # The most partitions a topic gets (0: as many as configs/topics.yaml says,
+  # over 800 in all). For a small rehearsal broker, which refuses more
+  # partitions than its memory allows.
+  topicPartitionsCap: 0
   # `fbctl schemas apply`: registers the fb.v1 schemas with
   # config.kafka.schema_registry.url (BACKWARD_TRANSITIVE). An incompatible
   # contract change fails the hook, and with it the upgrade.
@@ -258,6 +262,7 @@ components:
       max: 12
       lag:
         - {group: fbs-crawler-post-p0, topic: fbs.task.post.p0, threshold: 50}
+        # - {group: fbs-crawler-post-new, topic: fbs.task.post.new, threshold: 100}  # with config.crawler.new_posts
         - {group: fbs-crawler-post-p1, topic: fbs.task.post.p1, threshold: 500}
         - {group: fbs-crawler-post-p2, topic: fbs.task.post.p2, threshold: 1000}
   crawler-thread:
@@ -273,6 +278,7 @@ components:
       max: 16
       lag:
         - {group: fbs-crawler-thread-p0, topic: fbs.task.thread.p0, threshold: 100}
+        # - {group: fbs-crawler-thread-new, topic: fbs.task.thread.new, threshold: 200}  # with config.crawler.new_posts
         - {group: fbs-crawler-thread-p1, topic: fbs.task.thread.p1, threshold: 1000}
         - {group: fbs-crawler-thread-p2, topic: fbs.task.thread.p2, threshold: 2000}
   crawler-retry:

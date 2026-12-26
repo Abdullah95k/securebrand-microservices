@@ -75,6 +75,8 @@ func topicLane(topic string) (taskv1.Lane, bool) {
 	switch lane {
 	case "p0", "p1", "p2":
 		return topics.ParseLane(lane), true
+	case "new": // new posts' share of the scheduled lane (topics.NewPosts)
+		return taskv1.Lane_LANE_P1, true
 	}
 	return 0, false
 }

@@ -4,8 +4,12 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	taskv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fbs/task/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/config"
+	"github.com/abdullah95k/securebrand-microservices/internal/topics"
 )
 
 func TestNormalizeRef(t *testing.T) {
@@ -99,5 +103,59 @@ func TestRetryKeepsSearchAndCheckScopes(t *testing.T) {
 	}
 	if a, b := NewCheck("v:some.page", 42, at), NewCheck("v:some.page", 42, at.Add(time.Microsecond)); a.TaskId == b.TaskId {
 		t.Fatal("two queueings of a check share a task id")
+	}
+}
+
+// New posts' comments and replies wait in topics of their own only on the
+// scheduled lane, while the post is young and crawler.new_posts is on.
+func TestTopicOfNewPosts(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	on := config.NewPosts{Enabled: true, MaxAge: 24 * time.Hour}
+	build := func(lane taskv1.Lane, age time.Duration) (post, thread, page *taskv1.Task) {
+		page = NewPage("j", lane, fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL, "v:x", 1, "", nil)
+		at := timestamppb.New(now.Add(-age))
+		post = NewPost(page, fbv1.CrawlMode_CRAWL_MODE_FULL, &taskv1.PostScope{PostId: 2, PageId: 1, PostCreatedAt: at})
+		thread = NewThread(post, fbv1.CrawlMode_CRAWL_MODE_FULL, &taskv1.ThreadScope{PostId: 2, PageId: 1, CommentId: 3, PostCreatedAt: at})
+		return post, thread, page
+	}
+	for name, c := range map[string]struct {
+		lane         taskv1.Lane
+		age          time.Duration
+		cfg          config.NewPosts
+		post, thread string
+	}{
+		"new":           {taskv1.Lane_LANE_P1, 23 * time.Hour, on, "fbs.task.post.new", "fbs.task.thread.new"},
+		"a day old":     {taskv1.Lane_LANE_P1, 24 * time.Hour, on, "fbs.task.post.p1", "fbs.task.thread.p1"},
+		"on demand":     {taskv1.Lane_LANE_P0, time.Hour, on, "fbs.task.post.p0", "fbs.task.thread.p0"},
+		"backfill":      {taskv1.Lane_LANE_P2, time.Hour, on, "fbs.task.post.p2", "fbs.task.thread.p2"},
+		"off":           {taskv1.Lane_LANE_P1, time.Hour, config.NewPosts{MaxAge: 24 * time.Hour}, "fbs.task.post.p1", "fbs.task.thread.p1"},
+		"being emptied": {taskv1.Lane_LANE_P1, time.Hour, config.NewPosts{Enabled: true}, "fbs.task.post.p1", "fbs.task.thread.p1"},
+	} {
+		post, thread, page := build(c.lane, c.age)
+		if p, th := Topic(post, c.cfg, now), Topic(thread, c.cfg, now); p != c.post || th != c.thread {
+			t.Errorf("%s: %s and %s, want %s and %s", name, p, th, c.post, c.thread)
+		}
+		if got := Topic(page, c.cfg, now); got != "fbs.task.page."+topics.LaneName(c.lane) {
+			t.Errorf("%s: the page task waits in %s", name, got)
+		}
+	}
+	// A post whose time isn't known is not new.
+	post, _, _ := build(taskv1.Lane_LANE_P1, 0)
+	post.GetPost().PostCreatedAt = nil
+	if OfNewPost(post, on, now) {
+		t.Error("a post without a time counts as new")
+	}
+}
+
+// A retry remembers when its task was first queued; the next segment of a
+// stream is queued anew.
+func TestRetryKeepsWhenItWasQueued(t *testing.T) {
+	page := NewPage("j", taskv1.Lane_LANE_P1, fbv1.CrawlMode_CRAWL_MODE_FULL, "v:x", 1, "", nil)
+	page.EnqueuedAt = timestamppb.New(time.Now().Add(-time.Hour))
+	if r := Retry(Retry(page, ""), "c"); !r.EnqueuedAt.AsTime().Equal(page.EnqueuedAt.AsTime()) {
+		t.Errorf("queued at %v, want %v", r.EnqueuedAt.AsTime(), page.EnqueuedAt.AsTime())
+	}
+	if c := Continuation(page, "c"); time.Since(c.EnqueuedAt.AsTime()) > time.Minute {
+		t.Errorf("the next segment was queued at %v", c.EnqueuedAt.AsTime())
 	}
 }

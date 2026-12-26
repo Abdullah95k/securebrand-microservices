@@ -42,6 +42,7 @@ keda:
 
 hooks:
   topicReplicas: 1
+  topicPartitionsCap: 3
 
 components:
   api: {replicas: 1, pdb: null, resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 512Mi}}}
