@@ -118,7 +118,7 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 		MaxRequestsMin: cfg.FB.IdentityMaxRequestsMin, MaxRequestsMax: cfg.FB.IdentityMaxRequestsMax,
 		MaxPerTier: max(16, slots*len(cfg.Crawler.Stages)*13/10),
 		Store:      &session.RedisStore{R: rdb, NS: cfg.Kafka.TopicPrefix},
-		Uses:       uses, ResumeByNeed: cfg.Crawler.ResumeByNeed,
+		Uses:       uses, ResumeByNeed: cfg.Crawler.ResumeByNeed, SessionWait: cfg.Crawler.SessionWait,
 	}, proxies, fps, o.DoerFactory)
 	if err != nil {
 		return nil, err

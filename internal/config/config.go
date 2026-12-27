@@ -467,6 +467,12 @@ type Crawler struct {
 	// SkipReadPosts ends a comments task without a request when the post was
 	// read after the task was queued: the read has what the task would bring.
 	SkipReadPosts bool `koanf:"skip_read_posts"`
+	// JoinQueuedPosts leaves a post's new comment count with the scheduled
+	// task that already waits to read it, instead of queueing it again.
+	JoinQueuedPosts bool `koanf:"join_queued_posts"`
+	// SessionWait is how long a task waits for a session before it goes to
+	// the back of its line (0, or under 30s: 30s).
+	SessionWait time.Duration `koanf:"session_wait"`
 	// ResumeByNeed shares the sessions a stopped crawler left: each crawler
 	// takes a few as it starts and then one for each task that waits for a
 	// session, and one that uses none takes none. Off: the first crawler to
@@ -712,6 +718,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Crawler.NewPosts.MaxAge < 0 {
 		errs = append(errs, errors.New("crawler.new_posts.max_age must be >= 0 (0 = queue nothing there)"))
+	}
+	if d := c.Crawler.SessionWait; d < 0 || d > 2*time.Hour {
+		errs = append(errs, errors.New("crawler.session_wait must be 0 to 2h"))
 	}
 	if d := c.Scheduler.ReaperMaxAgeBackfill; d < 0 || d > 7*24*time.Hour {
 		errs = append(errs, errors.New("scheduler.reaper_max_age_backfill must be 0 to 168h (a job's state is kept that long)"))

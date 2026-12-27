@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -35,10 +36,15 @@ type PoolConfig struct {
 	// ResumeByNeed makes RunResume take a session only for a task that waits
 	// for one, instead of everything a stopped crawler left.
 	ResumeByNeed bool
-	// PacedWait is how long Acquire waits for an identity of the tier to be
-	// released when no exit can start a new one (they pace or back off
-	// their page loads) before it gives up (default 30s).
+	// PacedWait is how long Acquire waits for an identity of the tier when no
+	// exit can start a new one (they pace or back off their page loads)
+	// before it gives up (default 30s).
 	PacedWait time.Duration
+	// SessionWait, when longer, is how long Acquire and AcquireFirst wait
+	// instead (crawler.session_wait), also while no identity is at work: a
+	// task that gives up goes to the back of its line. AcquireForPageLoad
+	// keeps to PacedWait.
+	SessionWait time.Duration
 }
 
 // pacedCreateEvery is how often a waiting Acquire tries again to start a
@@ -84,6 +90,9 @@ func NewPool(cfg PoolConfig, proxies *proxy.Pool, fps map[string]Fingerprint, f 
 	if cfg.PacedWait <= 0 {
 		cfg.PacedWait = 30 * time.Second
 	}
+	if cfg.SessionWait <= cfg.PacedWait {
+		cfg.SessionWait = 0
+	}
 	p := &Pool{cfg: cfg, base: base, proxies: proxies, fps: fps, newDoer: f, owner: "crawler-" + randAlnum(10),
 		idle: map[string][]*Identity{}, live: map[string]int{}, line: map[string]*line{}, all: map[*Identity]struct{}{}}
 	p.cond = sync.NewCond(&p.mu)
@@ -96,45 +105,77 @@ func (p *Pool) Base() *url.URL { return p.base }
 // Acquire returns an identity on tier for exclusive use. Fresh identities
 // are not bootstrapped yet; the caller bootstraps them on first use.
 //
-// When no exit can start a new identity (they pace or back off their page
-// loads) while identities of the tier are at work, Acquire waits up to
-// PacedWait for one of them to be released: the task holds its slot rather
-// than going round the retry topics, which under load turns into a hot loop
-// of millions of retries.
+// Callers are served in the order they came. When no exit can start a new
+// identity (they pace or back off their page loads), Acquire waits up to
+// SessionWait (or PacedWait) for one to be released or for an exit to be
+// ready: the task holds its slot rather than going round the retry topics,
+// which under load turns into a hot loop of millions of retries and puts it
+// behind everything queued since.
 func (p *Pool) Acquire(ctx context.Context, tier string) (*Identity, error) {
-	return p.acquire(ctx, tier, false, nil)
+	return p.acquire(ctx, tier, &waiter{}, nil)
 }
 
 // AcquireFirst is Acquire for a task that goes before the others waiting
 // for an identity of the tier. One identity in restShare still goes to the
 // others, so that they never stand still.
 func (p *Pool) AcquireFirst(ctx context.Context, tier string) (*Identity, error) {
-	return p.acquire(ctx, tier, true, nil)
+	return p.acquire(ctx, tier, &waiter{first: true}, nil)
+}
+
+// AcquireOnDemand is AcquireFirst for a task a client waits for: it goes
+// before the others there too.
+func (p *Pool) AcquireOnDemand(ctx context.Context, tier string) (*Identity, error) {
+	return p.acquire(ctx, tier, &waiter{first: true, onDemand: true}, nil)
 }
 
 // restShare: while both AcquireFirst and Acquire wait for identities of a
 // tier, one in this many goes to Acquire.
 const restShare = 4
 
-// line is who waits for a tier's identities: AcquireFirst (first) and
-// Acquire (rest). given counts the identities handed out while both wait.
-// waiting counts everyone waiting, AcquireForPageLoad's callers too.
-type line struct{ first, rest, given, waiting int }
+// waiter is a caller of Acquire, AcquireFirst or AcquireOnDemand in its line.
+type waiter struct{ first, onDemand bool }
 
-func (l *line) join(first bool, n int) {
-	if first {
-		l.first += n
-	} else {
-		l.rest += n
-	}
+// line is who waits for a tier's identities, in the order they are served:
+// AcquireFirst and AcquireOnDemand (first), and Acquire (rest). given counts
+// the identities handed out while both wait. waiting counts everyone
+// waiting, AcquireForPageLoad's callers too.
+type line struct {
+	first, rest    []*waiter
+	given, waiting int
 }
 
-// both reports whether AcquireFirst and Acquire both wait.
-func (l *line) both() bool { return l.first > 0 && l.rest > 0 }
+func (l *line) of(w *waiter) *[]*waiter {
+	if w.first {
+		return &l.first
+	}
+	return &l.rest
+}
 
-// turn reports whether the next idle identity is for a waiter of this kind.
-func (l *line) turn(first bool) bool {
-	return !l.both() || first == (l.given%restShare != restShare-1)
+func (l *line) join(w *waiter) {
+	q := l.of(w)
+	at := len(*q)
+	if w.onDemand {
+		if i := slices.IndexFunc(*q, func(o *waiter) bool { return !o.onDemand }); i >= 0 {
+			at = i
+		}
+	}
+	*q = slices.Insert(*q, at, w)
+}
+
+func (l *line) leave(w *waiter) {
+	q := l.of(w)
+	*q = slices.DeleteFunc(*q, func(o *waiter) bool { return o == w })
+}
+
+// ahead reports whether w is the first of its kind.
+func (l *line) ahead(w *waiter) bool { return (*l.of(w))[0] == w }
+
+// both reports whether AcquireFirst and Acquire both wait.
+func (l *line) both() bool { return len(l.first) > 0 && len(l.rest) > 0 }
+
+// turn reports whether the next idle identity is for a waiter of w's kind.
+func (l *line) turn(w *waiter) bool {
+	return !l.both() || w.first == (l.given%restShare != restShare-1)
 }
 
 // AcquireForPageLoad is Acquire for a task whose first request is a page
@@ -146,14 +187,19 @@ func (l *line) turn(first bool) bool {
 // its page loads, give up, and on its retry get the same identity back
 // (the one released last is handed out first).
 func (p *Pool) AcquireForPageLoad(ctx context.Context, tier string) (*Identity, error) {
-	return p.acquire(ctx, tier, false, func(id *Identity) bool {
-		return id.holdsReservation() || p.proxies.CanLoadPage(id.Endpoint)
-	})
+	return p.acquire(ctx, tier, nil, p.canLoad)
 }
 
-// acquire is Acquire, taking only idle identities usable accepts (nil:
-// any).
-func (p *Pool) acquire(ctx context.Context, tier string, first bool, usable func(*Identity) bool) (*Identity, error) {
+// canLoad reports whether id can load a page now.
+func (p *Pool) canLoad(id *Identity) bool {
+	return id.holdsReservation() || p.proxies.CanLoadPage(id.Endpoint)
+}
+
+// acquire is Acquire for w in the tier's line, or for a caller outside it
+// (w nil), who takes only the idle identities usable accepts. One without
+// tokens starts with a page load: until its exit can do one, it is of no use
+// to those in the line either, and each would be sent away with it in turn.
+func (p *Pool) acquire(ctx context.Context, tier string, w *waiter, usable func(*Identity) bool) (*Identity, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	l := p.line[tier]
@@ -163,21 +209,30 @@ func (p *Pool) acquire(ctx context.Context, tier string, first bool, usable func
 	}
 	l.waiting++
 	defer func() { l.waiting-- }()
-	if usable == nil { // the others take only some identities: they don't hold up the line
-		l.join(first, 1)
+	var waitUntil, createAt time.Time
+	pacedErr := proxy.ErrExitsPaced
+	most := p.cfg.PacedWait
+	if w != nil {
+		usable = func(id *Identity) bool { return id.Bootstrapped() || p.canLoad(id) }
+		if p.cfg.SessionWait > 0 {
+			most = p.cfg.SessionWait
+			waitUntil = time.Now().Add(most) // the time in the line counts
+		}
+		l.join(w)
 		defer func() {
-			l.join(first, -1)
+			l.leave(w)
 			p.cond.Broadcast() // the turn may be another's now
 		}()
 	}
-	var waitUntil, createAt time.Time
-	var pacedErr error
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		list, wait := p.idle[tier], false
-		for i := len(list) - 1; i >= 0; i-- {
+		// The others behind the first of their kind neither take nor start
+		// an identity.
+		mine := w == nil || l.ahead(w)
+		list, wait := p.idle[tier], !mine
+		for i := len(list) - 1; i >= 0 && mine; i-- {
 			id := list[i]
 			if p.proxies.IsOpen(id.Endpoint) {
 				// Its exit bucket is cooling down: retire rather than reuse.
@@ -191,10 +246,10 @@ func (p *Pool) acquire(ctx context.Context, tier string, first bool, usable func
 				go id.Doer.Close()
 				continue
 			}
-			if id.coolingDown() || (usable != nil && !usable(id)) {
+			if id.coolingDown() || !usable(id) {
 				continue
 			}
-			if usable == nil && !l.turn(first) {
+			if w != nil && !l.turn(w) {
 				wait = true // for one of those waiting on the other side
 				break
 			}
@@ -219,12 +274,12 @@ func (p *Pool) acquire(ctx context.Context, tier string, first bool, usable func
 			// identities at work; with every breaker open, a released one
 			// would be retired, so there is nothing to wait for.
 			waitable := errors.Is(err, proxy.ErrExitsPaced) || (errors.Is(err, proxy.ErrTierOpen) && p.proxies.Available(tier))
-			if !waitable || p.live[tier] == 0 {
+			if !waitable || (p.live[tier] == 0 && (w == nil || p.cfg.SessionWait == 0)) {
 				return nil, err // nothing to wait for
 			}
 			now := time.Now()
 			if waitUntil.IsZero() {
-				waitUntil = now.Add(p.cfg.PacedWait)
+				waitUntil = now.Add(most)
 			}
 			createAt, pacedErr = now.Add(pacedCreateEvery), err
 			continue // one may have been released meanwhile
@@ -232,10 +287,13 @@ func (p *Pool) acquire(ctx context.Context, tier string, first bool, usable func
 		// At the cap, or no exit can start an identity: wait for a release
 		// (or a cooldown to end). A release may never suit a page load at
 		// the cap: that wait is bounded too.
-		if usable != nil && waitUntil.IsZero() && p.live[tier] >= p.cfg.MaxPerTier {
-			waitUntil, pacedErr = time.Now().Add(p.cfg.PacedWait), proxy.ErrExitsPaced
+		if waitUntil.IsZero() && (w == nil && p.live[tier] >= p.cfg.MaxPerTier || !mine) {
+			waitUntil = time.Now().Add(most)
 		}
 		wake := time.Second
+		if !mine {
+			wake = most // whoever is ahead wakes the line on leaving it
+		}
 		if !waitUntil.IsZero() {
 			left := time.Until(waitUntil)
 			if left <= 0 {

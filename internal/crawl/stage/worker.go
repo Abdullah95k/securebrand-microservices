@@ -103,14 +103,11 @@ func (w *Worker) Run(ctx context.Context, t *taskv1.Task) error {
 	// while this run still goes, a record produced twice) waits for it
 	// instead of running alongside it, where both would produce the next
 	// segment and every child twice, and so on for the rest of the stream.
-	lease, ok, err := d.Ckpt.Acquire(ctx, task.ScopeKey(t), t.LineageId+"/"+uuid.NewString(), w.LeaseTTL)
-	if err != nil {
+	lease := &hold{ckpt: d.Ckpt, scope: task.ScopeKey(t), task: t.TaskId, owner: t.LineageId + "/" + uuid.NewString(), ttl: w.LeaseTTL}
+	if ok, err := lease.take(ctx); err != nil {
 		return err
-	}
-	if !ok {
-		// Another run is paginating the same stream; come back later.
-		metrics.Tasks.WithLabelValues(name, lane, "lease_busy").Inc()
-		return w.toRetry(ctx, t, "30s")
+	} else if !ok {
+		return w.busy(ctx, t)
 	}
 
 	// The checkpoint before the run tells whether a run that failed still
@@ -168,6 +165,11 @@ func (w *Worker) Run(ctx context.Context, t *taskv1.Task) error {
 		slog.Debug("task retry", "stage", name, "task", t.TaskId, "attempt", next.Attempt, "stalls", next.Stalls,
 			"delay", out.Delay, "reason", out.Reason)
 		return w.toRetry(ctx, next, out.Delay)
+	case Busy:
+		return w.busy(ctx, t)
+	case Leave:
+		metrics.Tasks.WithLabelValues(name, lane, "left").Inc()
+		return kafka.ErrLeave
 	default:
 		metrics.Tasks.WithLabelValues(name, lane, "failed").Inc()
 		return w.deadLetter(ctx, t, "permanent", out.Reason, out.Counters)
@@ -244,9 +246,21 @@ func (w *Worker) exhausted(next *taskv1.Task) string {
 // is produced, so the next segment can claim it at once), also when the
 // stage panics: the consumer recovers a panic, and a lease left behind
 // would be kept alive forever and block its stream.
-func (w *Worker) runStage(ctx context.Context, st Stage, t *taskv1.Task, lease *checkpoint.Lease) Outcome {
-	defer lease.Release(ctx)
-	return st.Run(ctx, t)
+func (w *Worker) runStage(ctx context.Context, st Stage, t *taskv1.Task, lease *hold) Outcome {
+	defer lease.drop(ctx)
+	return st.Run(context.WithValue(ctx, holdKey{}, lease), t)
+}
+
+// busy puts off a task whose stream another run is reading, unless that was a
+// copy of the task and has ended it.
+func (w *Worker) busy(ctx context.Context, t *taskv1.Task) error {
+	if end, isDone, err := w.D.Ckpt.Done(ctx, t.TaskId); err != nil {
+		return err
+	} else if isDone {
+		return w.report(ctx, t, end)
+	}
+	metrics.Tasks.WithLabelValues(stageNames[t.Kind], topics.LaneName(t.Lane), "lease_busy").Inc()
+	return w.toRetry(ctx, t, "30s")
 }
 
 // scopePage is the page a task works on (0 when not known yet).

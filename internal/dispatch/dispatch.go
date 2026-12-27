@@ -24,6 +24,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/task"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
+	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
 	"github.com/abdullah95k/securebrand-microservices/internal/topics"
 )
 
@@ -97,6 +98,9 @@ type Dispatcher struct {
 	// NewPosts is crawler.new_posts: which tasks wait before the rest of the
 	// scheduled lane.
 	NewPosts config.NewPosts
+	// JoinQueued is crawler.join_queued_posts: a scheduled job's refresh of a
+	// post whose comments already wait to be read is left to that task.
+	JoinQueued bool
 }
 
 // ErrTooManyJobs is returned when a client exceeds its concurrent job cap.
@@ -244,11 +248,25 @@ func (d *Dispatcher) Create(ctx context.Context, r Request, maxRunning int) (*Jo
 		roots = append(roots, task.NewCounts(root, r.Counts.Posts, r.Counts.From))
 	}
 	for _, p := range r.Posts {
-		pt := task.NewPost(root, p.Mode, p.Scope)
-		roots = append(roots, pt)
+		pt, state := task.NewPost(root, p.Mode, p.Scope), jobs.PostPending
+		if d.JoinQueued && r.Lane == taskv1.Lane_LANE_P1 {
+			// Not while a task that would read it waits for its turn.
+			by, err := d.Jobs.JoinWaiting(ctx, p.Scope.PostId, jobs.WaitingTask(pt, d.NewPosts, time.Now()))
+			if err != nil {
+				d.fail(ctx, id, err)
+				return nil, false, err
+			}
+			if by != "" {
+				state = jobs.PostSkipped
+				metrics.PostsJoined.WithLabelValues("refresh").Inc()
+			}
+		}
+		if state == jobs.PostPending {
+			roots = append(roots, pt)
+		}
 		// Coverage of refreshed posts is reported with the job's.
 		if _, err := d.Jobs.SetPost(ctx, id.String(), p.Scope.PostId, p.Scope.PostCreatedAt.AsTime().Unix(),
-			p.Scope.ReportedCommentCount, jobs.PostPending); err != nil {
+			p.Scope.ReportedCommentCount, state); err != nil {
 			d.fail(ctx, id, err)
 			return nil, false, err
 		}

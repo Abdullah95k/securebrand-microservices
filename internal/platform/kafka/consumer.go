@@ -23,6 +23,11 @@ import (
 // route it elsewhere (retry topic, DLQ) themselves and return nil.
 type Handler func(ctx context.Context, rec *kgo.Record) error
 
+// ErrLeave is returned by a handler that did nothing with its record and
+// stops because its consumer does (UntilDrain): the record keeps its place,
+// and whoever consumes the partition next gets it.
+var ErrLeave = errors.New("kafka: record left where it is")
+
 // ConsumerConfig configures a group consumer.
 type ConsumerConfig struct {
 	ClientConfig
@@ -81,6 +86,22 @@ func IsDraining(ctx context.Context) bool {
 	default:
 		return false
 	}
+}
+
+// UntilDrain returns a context that also ends when the consumer that invoked
+// the handler starts to shut down, for a wait before any work.
+func UntilDrain(ctx context.Context) (context.Context, context.CancelFunc) {
+	out, cancel := context.WithCancel(ctx)
+	if ch, ok := ctx.Value(drainKey{}).(chan struct{}); ok {
+		go func() {
+			select {
+			case <-ch:
+				cancel()
+			case <-out.Done():
+			}
+		}()
+	}
+	return out, cancel
 }
 
 // WithDrain returns a context carrying a drain signal, for tests and callers
@@ -260,7 +281,7 @@ func (c *Consumer) process(ctx context.Context, r *kgo.Record) bool {
 		if err == nil {
 			return true
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || errors.Is(err, ErrLeave) {
 			return false
 		}
 		slog.Warn("kafka: handler failed; retrying", "topic", r.Topic, "partition", r.Partition,
