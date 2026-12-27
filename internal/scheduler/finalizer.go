@@ -29,6 +29,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/persist"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
+	"github.com/abdullah95k/securebrand-microservices/internal/store"
 	"github.com/abdullah95k/securebrand-microservices/internal/topics"
 )
 
@@ -381,6 +382,13 @@ func (f *Finalizer) missing(ctx context.Context, job string, p jobs.Pass) ([]*fb
 		covered += 1 + replies
 	}
 	outcome := f.Deletions.verdict(covered, p.Reported)
+	times, err := store.PostTimes(ctx, f.DB, []int64{p.PostID})
+	if err != nil {
+		return nil, err
+	}
+	if t, ok := times[p.PostID]; ok {
+		p.PostCreated = t // not the read's own: its comments are stored under this one
+	}
 	rows, err := f.DB.Query(ctx, `SELECT comment_id, page_id FROM comments
 		WHERE post_created_at = $1 AND post_id = $2 AND depth = 0 AND status = 'visible' AND NOT redacted
 		  AND first_seen_at < $3`, p.PostCreated, p.PostID, p.Start)
@@ -562,6 +570,15 @@ func (f *Finalizer) coverage(ctx context.Context, posts []jobs.PostState, lane s
 	if len(ids) == 0 {
 		c.MedianRatio, c.MinRatio = 1, 1
 		return c, nil, nil
+	}
+	times, err := store.PostTimes(ctx, f.DB, ids)
+	if err != nil {
+		return c, nil, fmt.Errorf("coverage: the posts' times: %w", err)
+	}
+	for i, id := range ids {
+		if t, ok := times[id]; ok {
+			created[i] = t
+		}
 	}
 	rows, err := f.DB.Query(ctx, `
 		WITH t AS (

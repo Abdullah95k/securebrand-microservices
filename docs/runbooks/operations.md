@@ -775,6 +775,33 @@ The timeline scan re-reads posts younger than `scheduler.incremental_overlap` (2
 
 **Cost:** the seen lists live in Redis, 12 bytes per top-level comment, until the job finalizes. A post whose comments were all deleted (Facebook counts none) is not read, so it is not checked.
 
+## One creation time per post
+
+Facebook doesn't give a post the same `creation_time` in every read: two reads can be seconds or days apart. The keys of `posts` and `comments` begin with that time, so a post has one, the time it was first stored with, in `post_index`. The persister looks it up by `post_id` before it writes posts and comments, and registers a new post there first (whoever is first sets the time, post or comment). The refresh list, the deletion checks, the coverage, the captions and the erasure lookup take the time from there too, and so does the post's event on `content.post.v1`.
+
+Before that (up to image `bc42f22`), a read with another time made a second row. `fbctl posts one-time` counts what is left of it, and prints counts only, never which posts. It only reads, one partition at a time:
+
+```bash
+kubectl -n fbs exec deploy/fbs-persister -- /usr/local/bin/fbctl posts one-time
+```
+
+- `post_rows`, `comment_rows`: rows too many, which the repair deletes;
+- `posts_alone`, `comments_alone`, `refreshes`: under the wrong time but the only one, which the repair moves;
+- `account_posts`: rows filed under their page's own number: different posts, left alone;
+- `not_in_index`: posts that `post_index` doesn't know, left alone.
+
+With `--apply` it repairs them, each post in its own transaction, and counts again (`left`):
+
+```bash
+kubectl -n fbs exec deploy/fbs-persister -- /usr/local/bin/fbctl posts one-time --apply
+```
+
+- Run it once no persister of an older image is left: an older one makes new second rows.
+- Of an item's rows, the one read last stays, with the earliest `first_seen_at` and the newest `last_seen_at`; a row whose author was erased stays before any other. Captions, coverage, edits and deletions the other rows knew are kept.
+- It can be stopped and run again, and the collectors can go on meanwhile.
+- It publishes nothing. If the last event of such a post had the other time, its next read sends the post once more, with the time in `post_index`.
+- Run it before erasure is switched to `apply`: a comment kept only under the wrong time is not found by the lookup that keeps an erased author out.
+
 ## Daily budget
 
 `scheduler.budget.requests_per_day` and `bytes_per_day` bound Facebook traffic fleet-wide per UTC day. 0 means unlimited, the default; set them from the Phase 0 cost projection.

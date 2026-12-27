@@ -15,6 +15,12 @@ import (
 // itself tells. What is stored under a replacement stays under it. The ID
 // the reading came with is not erased for that: one wrong reading must not
 // take a stranger's name off all they write.
+//
+// The items are looked up under the time their post is stored under
+// (store.PostTimes), which the reading's own can differ from. That time is
+// looked up apart (MATERIALIZED), and then each item by its key (OFFSET 0
+// keeps the planner from joining whole tables), so that only the partition
+// of its month is searched.
 
 // stored narrows a query on the items in $1.. to those under a replacement;
 // none is looked for while nothing is erased.
@@ -36,9 +42,11 @@ func KeepComments(ctx context.Context, q Querier, cs ...*fbv1.Comment) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := q.Query(ctx, `SELECT post_id, comment_id, author_id, author_key FROM comments
-		WHERE (post_created_at, post_id, comment_id) IN (SELECT * FROM unnest($1::timestamptz[], $2::bigint[], $3::bigint[]))`+stored,
-		created, posts, ids)
+	rows, err := q.Query(ctx, `WITH k AS MATERIALIZED (
+			SELECT coalesce(i.post_created_at, v.created) AS created, v.post, v.id
+			FROM unnest($1::timestamptz[], $2::bigint[], $3::bigint[]) AS v(created, post, id) LEFT JOIN post_index i ON i.post_id = v.post)
+		SELECT k.post, k.id, c.author_id, c.author_key FROM k, LATERAL (SELECT author_id, author_key FROM comments
+			WHERE post_created_at = k.created AND post_id = k.post AND comment_id = k.id`+stored+` OFFSET 0) c`, created, posts, ids)
 	if err != nil {
 		return err
 	}
@@ -68,8 +76,11 @@ func KeepPosts(ctx context.Context, q Querier, ps ...*fbv1.Post) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := q.Query(ctx, `SELECT post_id, author_id FROM posts
-		WHERE (post_created_at, post_id) IN (SELECT * FROM unnest($1::timestamptz[], $2::bigint[]))`+stored, created, ids)
+	rows, err := q.Query(ctx, `WITH k AS MATERIALIZED (
+			SELECT coalesce(i.post_created_at, v.created) AS created, v.id
+			FROM unnest($1::timestamptz[], $2::bigint[]) AS v(created, id) LEFT JOIN post_index i ON i.post_id = v.id)
+		SELECT k.id, p.author_id FROM k, LATERAL (SELECT author_id FROM posts
+			WHERE post_created_at = k.created AND post_id = k.id`+stored+` OFFSET 0) p`, created, ids)
 	if err != nil {
 		return err
 	}

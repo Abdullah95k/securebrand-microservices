@@ -370,6 +370,7 @@ func TestErasedPersonReadUnderANewID(t *testing.T) {
 		`SELECT count(*) FROM mention_events WHERE coalesce(account_id, 0) IN (100000000000022, 100000000000033, 100000000000044) OR account_ref IN ('v:new.name', 'v:ahmad.demo', 'v:ahmaddemo')`)
 
 	next := now.Add(24 * time.Hour)
+	created = timestamppb.New(now.Add(-2 * time.Hour)) // Facebook gives the post another time (store.PostTimes)
 	sent = contract.Batch{}
 	c1, c2 := comment(1, next, &fbv1.Author{Id: "pfbid0Tomorrow", Name: "Changed", Url: "https://www.facebook.com/changed", AvatarUrl: pic[:40] + "/two_n.jpg"}), comment(2, next, nil)
 	c1.Text = "edited"
