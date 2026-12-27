@@ -2000,7 +2000,7 @@
         "x": 8,
         "y": 88
       },
-      "description": "Full reads of known posts compared with the store, per hour. skipped_partial: the read did not account for Facebook's comment count, so nothing was marked.",
+      "description": "Full reads of known posts compared with the store, per hour. skipped_partial: the read returned fewer comments than Facebook counts; skipped_over: more; skipped_no_count: Facebook gave no count. A skipped post is not checked for deletions.",
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -2032,6 +2032,73 @@
           "expr": "sum by (outcome) (increase(fbs_deletion_checks_total[1h]))",
           "legendFormat": "{{outcome}}",
           "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Why deletion checks are skipped",
+      "id": 50,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 88
+      },
+      "description": "Over 24 hours. Returned / counted: the median of what a full read returned over Facebook's count, with replies and without. All stored comments came back: the share of skipped posts whose list was complete all the same; near 100% the counts are off, near 0% the lists are partial.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "fillOpacity": 15,
+            "stacking": {
+              "mode": "normal"
+            },
+            "lineWidth": 1
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(fbs_deletion_check_ratio_bucket{of=\"all\"}[24h])))",
+          "legendFormat": "returned / counted, with replies",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "histogram_quantile(0.5, sum by (le) (increase(fbs_deletion_check_ratio_bucket{of=\"top\"}[24h])))",
+          "legendFormat": "returned / counted, without replies",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(increase(fbs_deletion_check_unreturned_ratio_bucket{outcome=~\"skipped_.*\",le=~\"0|0.0\"}[24h])) / sum(increase(fbs_deletion_check_unreturned_ratio_count{outcome=~\"skipped_.*\"}[24h]))",
+          "legendFormat": "all stored comments came back",
+          "refId": "C"
         }
       ]
     },

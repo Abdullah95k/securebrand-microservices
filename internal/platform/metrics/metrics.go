@@ -194,9 +194,19 @@ var (
 	// search: a language it doesn't search in, too long).
 	KeywordRecords = counterVec("keyword_records_total", "Keyword source records read, by source and result.", "source", "result")
 	CommentChanges = counterVec("comment_changes_total", "Stored comments edited, marked deleted or seen again after a deletion, by kind (edited, deleted, restored).", "kind")
-	DeletionChecks = counterVec("deletion_checks_total", "Full comment reads of a post checked for deleted comments, by outcome (checked, skipped_partial).", "outcome")
-	PersistBatch   = histVec("persist_batch_seconds", "Persister batch flush duration.", prometheus.ExponentialBuckets(0.005, 2, 12), "entity")
-	Jobs           = counterVec("jobs_total", "Jobs reaching a terminal state.", "status", "lane")
+	DeletionChecks = counterVec("deletion_checks_total", "Full comment reads of a post checked for deleted comments, by outcome (checked, skipped_partial: fewer comments than Facebook counts, skipped_over: more, skipped_no_count).", "outcome")
+	// DeletionCheckRatio and DeletionCheckUnreturned tell a partial comment
+	// list from a count that is only a little off. The ratio is what a full
+	// read returned over Facebook's count from the same read: of "all" (the
+	// comments and the replies Facebook counts under them, what the check
+	// compares) and of "top" (the comments alone: 1 here and more than 1 for
+	// "all" would mean the count leaves replies out). Unreturned is the share
+	// of the post's stored comments the read didn't return: 0 on a skipped
+	// post means its list was complete all the same.
+	DeletionCheckRatio      = histVec("deletion_check_ratio", "Comments a full read returned / Facebook's count from the same read, with the replies counted under them (all) and without (top).", []float64{0.25, 0.5, 0.7, 0.8, 0.9, 0.95, 0.98, 0.99, 0.9999, 1, 1.01, 1.02, 1.05, 1.1, 1.25, 1.5, 2, 3}, "of")
+	DeletionCheckUnreturned = histVec("deletion_check_unreturned_ratio", "Share of a post's stored comments that a full read of it did not return, by the check's outcome.", []float64{0, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 0.75, 1}, "outcome")
+	PersistBatch            = histVec("persist_batch_seconds", "Persister batch flush duration.", prometheus.ExponentialBuckets(0.005, 2, 12), "entity")
+	Jobs                    = counterVec("jobs_total", "Jobs reaching a terminal state.", "status", "lane")
 	// ScheduleSlots counts what became of a due page: its run "started",
 	// started while its last one's comments still wait ("overlapped"), or was
 	// left out because its last one hadn't ended ("skipped").

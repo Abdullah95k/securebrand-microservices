@@ -423,11 +423,12 @@ groups:
         for: 1h
         labels: {severity: warning}
         annotations:
-          summary: "{{ $value | humanizePercentage }} of full comment reads look partial; deletions are not being detected"
+          summary: "{{ $value | humanizePercentage }} of full comment reads don't match Facebook's count; deletions are not being detected"
           description: >-
             Full reads of known posts do not account for the comment count
             Facebook gives, so their posts are not checked for deleted
-            comments. Facebook is likely serving partial comment lists.
+            comments. Either the lists are partial or the counts are off:
+            fbs_deletion_check_unreturned_ratio tells which.
           runbook_url: https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#comment-edits-and-deletions
       - alert: FbsBudgetOverrun
         expr: |
