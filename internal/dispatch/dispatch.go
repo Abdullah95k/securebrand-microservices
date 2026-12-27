@@ -20,6 +20,7 @@ import (
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	taskv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fbs/task/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/config"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/task"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/kafka"
@@ -93,6 +94,9 @@ type Dispatcher struct {
 	Jobs     *jobs.Tracker
 	Producer *kafka.Producer
 	BaseURL  string
+	// NewPosts is crawler.new_posts: which tasks wait before the rest of the
+	// scheduled lane.
+	NewPosts config.NewPosts
 }
 
 // ErrTooManyJobs is returned when a client exceeds its concurrent job cap.
@@ -251,9 +255,10 @@ func (d *Dispatcher) Create(ctx context.Context, r Request, maxRunning int) (*Jo
 	}
 	ids := make([]string, len(roots))
 	recs := make([]*kgo.Record, len(roots))
+	now := time.Now()
 	for i, t := range roots {
 		ids[i] = t.TaskId
-		rec, err := d.Producer.Record(topics.Task(t.Kind, t.Lane), task.ScopeKey(t), t)
+		rec, err := d.Producer.Record(task.Topic(t, d.NewPosts, now), task.ScopeKey(t), t)
 		if err != nil {
 			d.fail(ctx, id, err)
 			return nil, false, err

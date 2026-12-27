@@ -310,7 +310,8 @@ timeline:
 		if capped {
 			c["timelines_capped"]++
 		}
-		if err := d.savePageWatermark(ctx, sc.PageId, passNewest(st, mode, truncated != ""), oldest, state, truncated, mode == fbv1.CrawlMode_CRAWL_MODE_FULL); err != nil {
+		if err := d.savePageWatermark(ctx, sc.PageId, passNewest(st, mode, truncated != ""), oldest, state, truncated,
+			mode == fbv1.CrawlMode_CRAWL_MODE_FULL, brought(t, st)); err != nil {
 			return retry(t, st.Cursor, "30s", "watermark: "+err.Error(), c)
 		}
 		return done(c)
@@ -461,6 +462,10 @@ func passNewest(st checkpoint.State, mode fbv1.CrawlMode, truncated bool) time.T
 	}
 	return time.Unix(st.NewestSeenUnix, 0).UTC()
 }
+
+// brought reports whether the pass t is a segment of has read a page: in this
+// segment or in one before it. One walled off from the start has not.
+func brought(t *taskv1.Task, st checkpoint.State) bool { return st.Pages > 0 || t.Seq > 0 }
 
 // wallTruncates records a login wall at cursor and reports whether it has
 // now been seen on enough distinct identities to call the stream truncated.

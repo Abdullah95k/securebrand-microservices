@@ -12,7 +12,9 @@ import (
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	taskv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fbs/task/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/crawl/checkpoint"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
+	"github.com/abdullah95k/securebrand-microservices/internal/crawl/task"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/parse"
 )
 
@@ -29,5 +31,25 @@ func TestLookedLeavesPinnedPostsOut(t *testing.T) {
 	from, to, err := d.Jobs.Window(context.Background(), "j")
 	if err != nil || !from.Equal(now.Add(-2*time.Hour)) || !to.Equal(now.Add(-time.Hour)) {
 		t.Fatalf("window %s to %s, %v", from, to, err)
+	}
+}
+
+// A pass has read something once one of its segments has, though the last
+// one was walled off at once.
+func TestBrought(t *testing.T) {
+	first := task.NewPage("j", taskv1.Lane_LANE_P1, incremental, "v:x", 1, "", nil)
+	for _, c := range []struct {
+		name  string
+		task  *taskv1.Task
+		pages int
+		want  bool
+	}{
+		{"walled off from the start", first, 0, false},
+		{"a page read", first, 1, true},
+		{"walled off in a later segment", task.Continuation(first, "c"), 0, true},
+	} {
+		if got := brought(c.task, checkpoint.State{Pages: c.pages}); got != c.want {
+			t.Errorf("%s: %v", c.name, got)
+		}
 	}
 }

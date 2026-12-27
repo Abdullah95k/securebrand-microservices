@@ -158,6 +158,7 @@ type dueRefresh struct {
 	lastCount, collected, total *int64
 	feedbackID, permalink       *string
 	newestComment               *time.Time
+	read                        bool // its comments were read since the last refresh was sent
 }
 
 // DueRefreshes plans up to PostRefresh.MaxPerJob due refreshes of pageID
@@ -173,7 +174,7 @@ func (a *Adaptive) DueRefreshes(ctx context.Context, pageID int64, tier string) 
 	}
 	now := a.now()
 	rows, err := a.DB.Query(ctx, `SELECT r.post_id, r.post_created_at, r.refreshes, r.unchanged, r.recrawls, r.last_comment_count,
-			p.comments_collected, p.comment_count_total, p.feedback_id, p.permalink,
+			p.comments_collected, p.comment_count_total, p.feedback_id, p.permalink, coalesce(p.comments_synced_at > r.last_refresh_at, false),
 			(SELECT max(c.created_at) FROM comments c WHERE c.post_created_at = r.post_created_at AND c.post_id = r.post_id)
 		FROM post_refresh r JOIN posts p ON p.post_created_at = r.post_created_at AND p.post_id = r.post_id
 		WHERE r.page_id = $1 AND r.next_refresh_at <= $2
@@ -184,7 +185,7 @@ func (a *Adaptive) DueRefreshes(ctx context.Context, pageID int64, tier string) 
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (dueRefresh, error) {
 		d := dueRefresh{pageID: pageID}
 		return d, r.Scan(&d.postID, &d.created, &d.refreshes, &d.unchanged, &d.recrawls, &d.lastCount,
-			&d.collected, &d.total, &d.feedbackID, &d.permalink, &d.newestComment)
+			&d.collected, &d.total, &d.feedbackID, &d.permalink, &d.read, &d.newestComment)
 	})
 	if err != nil {
 		return nil, noop, err
@@ -246,7 +247,7 @@ func plan(pr config.PostRefresh, tier string, d dueRefresh, now time.Time) (act 
 	age := now.Sub(d.created)
 	collected := val(d.collected)
 	unchanged = d.unchanged
-	if d.refreshes > 0 {
+	if d.refreshes > 0 && d.read { // one still waiting, or lost, tells nothing
 		if d.lastCount != nil && collected == *d.lastCount {
 			unchanged++
 		} else {

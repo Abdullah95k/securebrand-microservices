@@ -107,12 +107,15 @@ func TestRetryKeepsSearchAndCheckScopes(t *testing.T) {
 }
 
 // New posts' comments and replies wait in topics of their own only on the
-// scheduled lane, while the post is young and crawler.new_posts is on.
+// scheduled lane, while the post is young and crawler.new_posts is on; a hot
+// page's do whatever the post's age.
 func TestTopicOfNewPosts(t *testing.T) {
 	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
 	on := config.NewPosts{Enabled: true, MaxAge: 24 * time.Hour}
-	build := func(lane taskv1.Lane, age time.Duration) (post, thread, page *taskv1.Task) {
+	off, emptied := config.NewPosts{MaxAge: 24 * time.Hour}, config.NewPosts{Enabled: true}
+	build := func(lane taskv1.Lane, age time.Duration, hot bool) (post, thread, page *taskv1.Task) {
 		page = NewPage("j", lane, fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL, "v:x", 1, "", nil)
+		page.Hot = hot
 		at := timestamppb.New(now.Add(-age))
 		post = NewPost(page, fbv1.CrawlMode_CRAWL_MODE_FULL, &taskv1.PostScope{PostId: 2, PageId: 1, PostCreatedAt: at})
 		thread = NewThread(post, fbv1.CrawlMode_CRAWL_MODE_FULL, &taskv1.ThreadScope{PostId: 2, PageId: 1, CommentId: 3, PostCreatedAt: at})
@@ -121,29 +124,40 @@ func TestTopicOfNewPosts(t *testing.T) {
 	for name, c := range map[string]struct {
 		lane         taskv1.Lane
 		age          time.Duration
+		hot          bool
 		cfg          config.NewPosts
 		post, thread string
 	}{
-		"new":           {taskv1.Lane_LANE_P1, 23 * time.Hour, on, "fbs.task.post.new", "fbs.task.thread.new"},
-		"a day old":     {taskv1.Lane_LANE_P1, 24 * time.Hour, on, "fbs.task.post.p1", "fbs.task.thread.p1"},
-		"on demand":     {taskv1.Lane_LANE_P0, time.Hour, on, "fbs.task.post.p0", "fbs.task.thread.p0"},
-		"backfill":      {taskv1.Lane_LANE_P2, time.Hour, on, "fbs.task.post.p2", "fbs.task.thread.p2"},
-		"off":           {taskv1.Lane_LANE_P1, time.Hour, config.NewPosts{MaxAge: 24 * time.Hour}, "fbs.task.post.p1", "fbs.task.thread.p1"},
-		"being emptied": {taskv1.Lane_LANE_P1, time.Hour, config.NewPosts{Enabled: true}, "fbs.task.post.p1", "fbs.task.thread.p1"},
+		"new":                {taskv1.Lane_LANE_P1, 23 * time.Hour, false, on, "fbs.task.post.new", "fbs.task.thread.new"},
+		"a day old":          {taskv1.Lane_LANE_P1, 24 * time.Hour, false, on, "fbs.task.post.p1", "fbs.task.thread.p1"},
+		"on demand":          {taskv1.Lane_LANE_P0, time.Hour, false, on, "fbs.task.post.p0", "fbs.task.thread.p0"},
+		"backfill":           {taskv1.Lane_LANE_P2, time.Hour, false, on, "fbs.task.post.p2", "fbs.task.thread.p2"},
+		"off":                {taskv1.Lane_LANE_P1, time.Hour, false, off, "fbs.task.post.p1", "fbs.task.thread.p1"},
+		"being emptied":      {taskv1.Lane_LANE_P1, time.Hour, false, emptied, "fbs.task.post.p1", "fbs.task.thread.p1"},
+		"hot":                {taskv1.Lane_LANE_P1, 30 * 24 * time.Hour, true, on, "fbs.task.post.new", "fbs.task.thread.new"},
+		"hot, on demand":     {taskv1.Lane_LANE_P0, 30 * 24 * time.Hour, true, on, "fbs.task.post.p0", "fbs.task.thread.p0"},
+		"hot, backfill":      {taskv1.Lane_LANE_P2, time.Hour, true, on, "fbs.task.post.p2", "fbs.task.thread.p2"},
+		"hot, off":           {taskv1.Lane_LANE_P1, time.Hour, true, off, "fbs.task.post.p1", "fbs.task.thread.p1"},
+		"hot, being emptied": {taskv1.Lane_LANE_P1, time.Hour, true, emptied, "fbs.task.post.p1", "fbs.task.thread.p1"},
 	} {
-		post, thread, page := build(c.lane, c.age)
-		if p, th := Topic(post, c.cfg, now), Topic(thread, c.cfg, now); p != c.post || th != c.thread {
-			t.Errorf("%s: %s and %s, want %s and %s", name, p, th, c.post, c.thread)
+		post, thread, page := build(c.lane, c.age, c.hot)
+		for what, x := range map[string][2]*taskv1.Task{"queued": {post, thread}, "queued again": {Retry(post, ""), Retry(thread, "")},
+			"going on": {Continuation(post, "c"), Continuation(thread, "c")}} {
+			if p, th := Topic(x[0], c.cfg, now), Topic(x[1], c.cfg, now); p != c.post || th != c.thread {
+				t.Errorf("%s, %s: %s and %s, want %s and %s", name, what, p, th, c.post, c.thread)
+			}
 		}
 		if got := Topic(page, c.cfg, now); got != "fbs.task.page."+topics.LaneName(c.lane) {
 			t.Errorf("%s: the page task waits in %s", name, got)
 		}
 	}
-	// A post whose time isn't known is not new.
-	post, _, _ := build(taskv1.Lane_LANE_P1, 0)
-	post.GetPost().PostCreatedAt = nil
-	if OfNewPost(post, on, now) {
-		t.Error("a post without a time counts as new")
+	// A post whose time isn't known is not new, but a hot page's goes first.
+	for _, hot := range []bool{false, true} {
+		post, _, _ := build(taskv1.Lane_LANE_P1, 0, hot)
+		post.GetPost().PostCreatedAt = nil
+		if GoesFirst(post, on, now) != hot {
+			t.Errorf("a post without a time goes first: %v (hot: %v)", !hot, hot)
+		}
 	}
 }
 

@@ -74,7 +74,7 @@ func runScheduler(ctx context.Context, cfg *config.Config) error {
 		return err
 	}
 	tracker := jobs.New(rdb)
-	disp := &dispatch.Dispatcher{DB: db, Jobs: tracker, Producer: producer, BaseURL: cfg.FB.BaseURL}
+	disp := &dispatch.Dispatcher{DB: db, Jobs: tracker, Producer: producer, BaseURL: cfg.FB.BaseURL, NewPosts: cfg.Crawler.NewPosts}
 	adaptive := &scheduler.Adaptive{DB: db, Cfg: cfg}
 	fin := &scheduler.Finalizer{DB: db, Jobs: tracker, Producer: producer, Timeout: cfg.Scheduler.FinalizeTimeout, Adaptive: adaptive,
 		Deletions: scheduler.DeletionsFrom(cfg), Marks: checkpoint.New(rdb)}

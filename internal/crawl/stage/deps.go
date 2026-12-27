@@ -160,11 +160,11 @@ type Stage interface {
 }
 
 // identity acquires an identity for a query class, on the tier tierFor
-// picks. With crawler.new_posts, on-demand work and new posts' comments and
-// replies are the first in line for one.
+// picks. With crawler.new_posts, on-demand work and the comments and replies
+// of new posts and of hot pages are the first in line for one.
 func (d *Deps) identity(ctx context.Context, class string, t *taskv1.Task) (*session.Identity, error) {
 	tier := d.tierFor(class, t.Stalls)
-	if np := d.Cfg.Crawler.NewPosts; np.Enabled && (t.Lane == taskv1.Lane_LANE_P0 || task.OfNewPost(t, np, d.now())) {
+	if np := d.Cfg.Crawler.NewPosts; np.Enabled && (t.Lane == taskv1.Lane_LANE_P0 || task.GoesFirst(t, np, d.now())) {
 		return d.Pool.AcquireFirst(ctx, tier)
 	}
 	return d.Pool.Acquire(ctx, tier)
@@ -428,8 +428,9 @@ func (d *Deps) pageWatermark(ctx context.Context, pageID int64) (time.Time, bool
 	return *ts, true, nil
 }
 
-// savePageWatermark records the end of a timeline pass.
-func (d *Deps) savePageWatermark(ctx context.Context, pageID int64, newest, oldest time.Time, state, reason string, full bool) error {
+// savePageWatermark records the end of a timeline pass, and that the page was
+// read then unless the pass brought nothing (read false: blocked throughout).
+func (d *Deps) savePageWatermark(ctx context.Context, pageID int64, newest, oldest time.Time, state, reason string, full, read bool) error {
 	if d.DB == nil || pageID == 0 {
 		return nil
 	}
@@ -444,14 +445,14 @@ func (d *Deps) savePageWatermark(ctx context.Context, pageID int64, newest, olde
 		INSERT INTO crawl_cursors (scope_type, scope_id, ordering, newest_seen_at, oldest_seen_at, state,
 			truncated_reason, last_full_at, last_incremental_at, updated_at)
 		VALUES ('page_timeline', $1, 'default', $2, $3, $4, NULLIF($5, ''),
-			CASE WHEN $6 THEN now() END, CASE WHEN NOT $6 THEN now() END, now())
+			CASE WHEN $6 AND $7 THEN now() END, CASE WHEN NOT $6 AND $7 THEN now() END, now())
 		ON CONFLICT (scope_type, scope_id, ordering) DO UPDATE SET
 			newest_seen_at = GREATEST(crawl_cursors.newest_seen_at, EXCLUDED.newest_seen_at),
 			oldest_seen_at = LEAST(crawl_cursors.oldest_seen_at, EXCLUDED.oldest_seen_at),
 			state = EXCLUDED.state, truncated_reason = EXCLUDED.truncated_reason,
 			last_full_at = COALESCE(EXCLUDED.last_full_at, crawl_cursors.last_full_at),
 			last_incremental_at = COALESCE(EXCLUDED.last_incremental_at, crawl_cursors.last_incremental_at),
-			updated_at = now()`, pageID, nw, ol, state, reason, full)
+			updated_at = now()`, pageID, nw, ol, state, reason, full, read)
 	return err
 }
 
