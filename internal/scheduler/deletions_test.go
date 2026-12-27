@@ -9,7 +9,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 
+	"github.com/abdullah95k/securebrand-microservices/internal/config"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
+	"github.com/abdullah95k/securebrand-microservices/internal/persist"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
 	"github.com/abdullah95k/securebrand-microservices/internal/store"
 	"github.com/abdullah95k/securebrand-microservices/internal/testenv"
@@ -148,5 +150,99 @@ func TestDeletionCheckTellsListsFromCounts(t *testing.T) {
 			near("ratio, all", n-nAll, sum-sumAll, 1, (top+float64(c.replies))/float64(c.reported))
 			near("ratio, top", n2-nTop, sum2-sumTop, 1, top/float64(c.reported))
 		})
+	}
+}
+
+// A post whose read gave another creation time than the one it is stored
+// under (store.PostTimes): the check sees all its stored comments, its
+// coverage is written, and the refresh list has the stored time.
+func TestDeletionCheckOfAPostReadWithAnotherTime(t *testing.T) {
+	db := testenv.Postgres(t)
+	tr := jobs.New(testenv.Redis(t))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := store.EnsurePartitions(ctx, db, time.Now(), store.PartitionWindow{MonthsBack: 2, MonthsAhead: 1, DaysBack: 1, DaysAhead: 1})
+	must(err)
+	stored := time.Now().Add(-8 * 24 * time.Hour).UTC().Truncate(time.Second)
+	read := stored.Add(40 * time.Minute)
+	began := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	const post = int64(8201)
+	job := "deletions-time-" + time.Now().Format("150405.000000000")
+	exec := func(q string, args ...any) {
+		t.Helper()
+		_, err := db.Exec(ctx, q, args...)
+		must(err)
+	}
+	// As the persister left it before each post had one time: a second row,
+	// and half of the comments, under the read's.
+	for i, at := range []time.Time{read, stored} {
+		exec(`INSERT INTO posts (post_created_at, post_id, page_id, post_type, comment_count_total, content_hash, first_seen_at, last_seen_at)
+			VALUES ($1, $2, 4005, 'status', 4, '\x01', $3, $3)`, at, post, began.Add(-time.Hour))
+		exec(`INSERT INTO comments (comment_id, post_id, post_created_at, page_id, depth, content_hash, first_seen_at, last_seen_at)
+			SELECT $1::bigint + n, $2, $3, 4005, 0, '\x01', $4, $4 FROM generate_series(1, 2) n`, int64(100*(i+1)), post, at, began.Add(-time.Hour))
+	}
+	exec(`INSERT INTO post_index (post_id, page_id, post_created_at) VALUES ($1, 4005, $2)`, post, stored)
+	exec(`INSERT INTO page_schedule (page_ref, page_id, interval_seconds, next_run_at) VALUES ('id:4005', 4005, 3600, now())`)
+
+	// The read returned one comment of each half.
+	must(tr.BeginPass(ctx, job, "l", post, began))
+	must(tr.AddSeen(ctx, job, post, []jobs.SeenComment{{ID: 101}, {ID: 201}}))
+	must(tr.EndPass(ctx, job, "l", post, read, 2))
+	_, err = tr.SetPost(ctx, job, post, read.Unix(), 2, jobs.PostComplete)
+	must(err)
+	passes, _, err := tr.Passes(ctx, job)
+	must(err)
+	if len(passes) != 1 || !passes[0].PostCreated.Equal(read) {
+		t.Fatalf("passes: %+v", passes)
+	}
+	f := &Finalizer{DB: db, Jobs: tr, Deletions: Deletions{Enabled: true}}
+	missing := func() map[int64]bool {
+		t.Helper()
+		got, err := f.missing(ctx, job, passes[0])
+		must(err)
+		ids := map[int64]bool{}
+		for _, c := range got {
+			ids[c.CommentId] = true
+			if !c.PostCreatedAt.AsTime().Equal(stored) {
+				t.Errorf("comment %d: post time %v, want %v", c.CommentId, c.PostCreatedAt.AsTime(), stored)
+			}
+		}
+		return ids
+	}
+	if got := missing(); len(got) != 1 || !got[202] {
+		t.Errorf("before the repair: %v, want 202, the one missing under the stored time", got)
+	}
+	cfg, err := config.Load("")
+	must(err)
+	cfg.Scheduler.PostRefresh.Enabled = true
+	must((&Adaptive{DB: db, Cfg: cfg, Now: time.Now}).AfterJob(ctx, 4005))
+	var at time.Time
+	must(db.QueryRow(ctx, `SELECT post_created_at FROM post_refresh WHERE post_id = $1`, post).Scan(&at))
+	if !at.Equal(stored) {
+		t.Errorf("the refresh list has %v, want %v", at, stored)
+	}
+
+	must(persist.OneTime{DB: db}.Apply(ctx))
+	if got := missing(); len(got) != 2 || !got[102] || !got[202] {
+		t.Errorf("after the repair: %v, want 102 and 202", got)
+	}
+	posts, err := tr.Posts(ctx, job)
+	must(err)
+	c, rows, err := f.coverage(ctx, posts, "p1")
+	must(err)
+	if len(rows) != 1 || rows[0].top != 4 || c.PostsComplete != 1 || c.CommentsCollected != 4 {
+		t.Errorf("coverage: %+v, %+v; want the post with its 4 comments", c, rows)
+	}
+	var state string
+	var n int
+	must(db.QueryRow(ctx, `SELECT comments_state, comments_collected FROM posts WHERE post_id = $1`, post).Scan(&state, &n))
+	if state != "complete" || n != 4 {
+		t.Errorf("stored coverage: %s, %d", state, n)
 	}
 }

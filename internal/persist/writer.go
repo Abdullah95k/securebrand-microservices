@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
@@ -141,23 +142,24 @@ func notAccounts[T interface {
 // parser refused that, to the post's real ID (p, just stored): the row whose
 // creation time is p's, its comments, and, when no other post of the page
 // was filed that way, the counts, media and mentions, which name only the
-// number. The old row goes; what it held that p's lacks is kept.
-func refile(ctx context.Context, tx pgx.Tx, p *fbv1.Post) (contract.Refiled, error) {
+// number. The old row goes; what it held that p's lacks is kept. read is the
+// time this read gave p, which the old row was stored under.
+func refile(ctx context.Context, tx pgx.Tx, p *fbv1.Post, read time.Time) (contract.Refiled, error) {
 	created := p.CreatedAt.AsTime()
 	out := contract.Refiled{PageID: p.PageId, PostID: p.PostId, CreatedAt: created}
-	tag, err := tx.Exec(ctx, `WITH old AS (DELETE FROM posts WHERE post_created_at = $1 AND post_id = $2 AND page_id = $2
+	tag, err := tx.Exec(ctx, `WITH old AS (DELETE FROM posts WHERE post_created_at = $4 AND post_id = $2 AND page_id = $2
 			RETURNING first_seen_at, captions, captions_state)
 		UPDATE posts p SET first_seen_at = LEAST(p.first_seen_at, old.first_seen_at),
 			captions = COALESCE(p.captions, old.captions), captions_state = COALESCE(p.captions_state, old.captions_state)
-		FROM old WHERE p.post_created_at = $1 AND p.post_id = $3`, created, p.PageId, p.PostId)
+		FROM old WHERE p.post_created_at = $1 AND p.post_id = $3`, created, p.PageId, p.PostId, read)
 	if err != nil || tag.RowsAffected() == 0 {
 		return out, err
 	}
 	out.Moved = true
-	rows, err := tx.Query(ctx, `UPDATE comments c SET post_id = $3
-		WHERE post_created_at = $1 AND post_id = $2
+	rows, err := tx.Query(ctx, `UPDATE comments c SET post_id = $3, post_created_at = $1
+		WHERE post_created_at = $4 AND post_id = $2
 		AND NOT EXISTS (SELECT 1 FROM comments m WHERE m.post_created_at = $1 AND m.post_id = $3 AND m.comment_id = c.comment_id)
-		RETURNING comment_id`, created, p.PageId, p.PostId)
+		RETURNING comment_id`, created, p.PageId, p.PostId, read)
 	if err != nil {
 		return out, err
 	}
@@ -170,13 +172,13 @@ func refile(ctx context.Context, tx pgx.Tx, p *fbv1.Post) (contract.Refiled, err
 	}
 	// Already stored under the real ID: that one stays. The counts of those
 	// moved are the same but name another post: they are due again.
-	if _, err := tx.Exec(ctx, `DELETE FROM comments WHERE post_created_at = $1 AND post_id = $2`, created, p.PageId); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM comments WHERE post_created_at = $1 AND post_id = $2`, read, p.PageId); err != nil {
 		return out, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE contract_state SET counts_hash = NULL WHERE id = ANY($1)`, ids); err != nil {
 		return out, err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM post_index WHERE post_id = $2 AND post_created_at = $1`, created, p.PageId); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM post_index WHERE post_id = $2 AND post_created_at = $1`, read, p.PageId); err != nil {
 		return out, err
 	}
 	var others bool
@@ -226,12 +228,13 @@ func latest[T interface {
 }
 
 // withPartitions retries fn once after creating any missing partitions.
-func (w *Writer) withPartitions(ctx context.Context, table string, months []time.Time, fn func() error) error {
+// months is asked after fn ran, which can change an item's time (claimTimes).
+func (w *Writer) withPartitions(ctx context.Context, table string, months func() []time.Time, fn func() error) error {
 	err := fn()
 	if !store.IsNoPartition(err) {
 		return err
 	}
-	for _, m := range months {
+	for _, m := range months() {
 		if perr := store.EnsurePartitionFor(ctx, w.DB, table, m); perr != nil {
 			return errors.Join(err, perr)
 		}
@@ -252,8 +255,74 @@ func copyTemp(ctx context.Context, tx pgx.Tx, tmp, like string, cols []string, r
 	return err
 }
 
-// Posts upserts posts, maintains post_index and appends post_metrics rows
-// when engagement changed.
+// postItem is a post, or a comment on one.
+type postItem interface {
+	GetPostId() int64
+	GetPageId() int64
+}
+
+func postTime(p *fbv1.Post) **timestamppb.Timestamp       { return &p.CreatedAt }
+func commentTime(c *fbv1.Comment) **timestamppb.Timestamp { return &c.PostCreatedAt }
+
+// knownTimes gives the items the time their post is stored under
+// (store.PostTimes) and returns the posts not stored yet.
+func knownTimes[T postItem](ctx context.Context, q store.Querier, xs []T, at func(T) **timestamppb.Timestamp) (fresh map[int64]bool, err error) {
+	ids := make([]int64, 0, len(xs))
+	for _, x := range xs {
+		ids = append(ids, x.GetPostId())
+	}
+	times, err := store.PostTimes(ctx, q, ids)
+	if err != nil {
+		return nil, err
+	}
+	fresh = map[int64]bool{}
+	for _, x := range xs {
+		if t, ok := times[x.GetPostId()]; !ok {
+			fresh[x.GetPostId()] = true
+		} else if *at(x) != nil {
+			*at(x) = timestamppb.New(t)
+		}
+	}
+	return fresh, nil
+}
+
+// claimTimes registers the items' posts that are fresh (knownTimes) and
+// gives the items the time they are to be stored under.
+func claimTimes[T postItem](ctx context.Context, tx pgx.Tx, xs []T, fresh map[int64]bool, at func(T) **timestamppb.Timestamp) error {
+	var ps []store.PostTime
+	for _, x := range xs {
+		if fresh[x.GetPostId()] {
+			ps = append(ps, store.PostTime{PostID: x.GetPostId(), PageID: x.GetPageId(), Created: (*at(x)).AsTime()})
+		}
+	}
+	times, err := store.ClaimPostTimes(ctx, tx, ps)
+	if err != nil {
+		return fmt.Errorf("the posts' times: %w", err)
+	}
+	for _, x := range xs {
+		if t, ok := times[x.GetPostId()]; ok {
+			*at(x) = timestamppb.New(t)
+		}
+	}
+	return nil
+}
+
+// timesOf returns a function that tells the items' post times, as they are
+// when it is called.
+func timesOf[T postItem](xs []T, at func(T) **timestamppb.Timestamp) func() []time.Time {
+	return func() []time.Time {
+		out := make([]time.Time, 0, len(xs))
+		for _, x := range xs {
+			if t := *at(x); t != nil {
+				out = append(out, t.AsTime())
+			}
+		}
+		return out
+	}
+}
+
+// Posts upserts posts, each under its one time (store.PostTimes), maintains
+// post_index and appends post_metrics rows when engagement changed.
 func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 	posts = notAccounts("post", posts)
 	posts = latest(posts, func(p *fbv1.Post) string { return strconv.FormatInt(p.PostId, 10) })
@@ -261,15 +330,24 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 		return nil
 	}
 	start := time.Now()
+	read := map[int64]time.Time{} // a refiled post's own time in this read
+	for _, p := range posts {
+		if p.RefiledFromPage {
+			read[p.PostId] = p.CreatedAt.AsTime()
+		}
+	}
+	fresh, err := knownTimes(ctx, w.DB, posts, postTime)
+	if err != nil {
+		return fmt.Errorf("persist: posts: their times: %w", err)
+	}
 	pageIDs := make([]int64, len(posts))
-	months := make([]time.Time, len(posts))
 	er := w.erased(nil)
 	var mentioned [][]byte
 	evs := map[int64][]mentions.Event{}
 	var targetIDs []int64
 	rels := make([]float64, len(posts))
 	for i, p := range posts {
-		pageIDs[i], months[i] = p.PageId, p.CreatedAt.AsTime()
+		pageIDs[i] = p.PageId
 		rels[i] = relevance.Text(p.Text).Score
 		mentioned = append(mentioned, er.PostKeys(p)...)
 		if w.Mentions != nil {
@@ -285,7 +363,7 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 	var found map[string]int
 	var stored []*fbv1.Post
 	var refiled []contract.Refiled
-	err := w.withPartitions(ctx, "posts", months, func() error {
+	err = w.withPartitions(ctx, "posts", timesOf(posts, postTime), func() error {
 		written, found, stored, refiled = 0, nil, nil, nil
 		return pgx.BeginFunc(ctx, w.DB, func(tx pgx.Tx) error {
 			// Posts of a page erased before D-098 still in flight are
@@ -297,7 +375,6 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 			if err := gdpr.KeepPosts(ctx, tx, posts...); err != nil {
 				return err
 			}
-			rows := make([][]any, 0, len(posts))
 			var relIDs []int64
 			var relScores []float32
 			for i, p := range posts {
@@ -308,13 +385,19 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 						// name, their ID isn't on the list.
 						evs[p.PostId] = w.recentMentions(mentions.PostEvents(p, rels[i]))
 					}
-					rows = append(rows, postRow(p))
 					stored = append(stored, p)
 					relIDs, relScores = append(relIDs, p.PostId), append(relScores, float32(rels[i]))
 				}
 			}
-			if len(rows) == 0 {
+			if len(stored) == 0 {
 				return nil
+			}
+			if err := claimTimes(ctx, tx, stored, fresh, postTime); err != nil {
+				return err
+			}
+			rows := make([][]any, len(stored))
+			for i, p := range stored {
+				rows[i] = postRow(p)
 			}
 			if err := copyTemp(ctx, tx, "tmp_posts", "posts", postCols, rows); err != nil {
 				return err
@@ -331,8 +414,10 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 				}
 				set = append(set, c+" = EXCLUDED."+c)
 			}
+			// In a fixed order: writers of the same posts then wait for each
+			// other instead of locking each other out.
 			q := `INSERT INTO posts AS t (` + strings.Join(postCols, ",") + `)
-				SELECT ` + strings.Join(postCols, ",") + ` FROM tmp_posts
+				SELECT ` + strings.Join(postCols, ",") + ` FROM tmp_posts ORDER BY post_id
 				ON CONFLICT (post_created_at, post_id) DO UPDATE SET ` + strings.Join(set, ", ") + `
 				WHERE t.content_hash IS DISTINCT FROM EXCLUDED.content_hash
 				   OR t.last_seen_at < EXCLUDED.last_seen_at - interval '1 day'
@@ -377,10 +462,6 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 			if found, err = w.writeMentions(ctx, tx, sup, newEvents); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `INSERT INTO post_index (post_id, page_id, post_created_at)
-				SELECT post_id, page_id, post_created_at FROM tmp_posts ON CONFLICT (post_id) DO NOTHING`); err != nil {
-				return err
-			}
 			// The text's relevance, for the comments' mention events; an
 			// edit can change it.
 			if _, err := tx.Exec(ctx, `UPDATE post_index i SET relevance = v.rel
@@ -397,7 +478,7 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 				// An erased page's (its number is a stand-in now): the
 				// erasure dealt with what was under the real one.
 				if p.RefiledFromPage && p.PageId > 0 {
-					r, err := refile(ctx, tx, p)
+					r, err := refile(ctx, tx, p, read[p.PostId])
 					if err != nil {
 						return fmt.Errorf("refiling: %w", err)
 					}
@@ -497,6 +578,10 @@ func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
 	if len(cs) == 0 {
 		return nil
 	}
+	fresh, err := knownTimes(ctx, w.DB, cs, commentTime)
+	if err != nil {
+		return fmt.Errorf("persist: comments: their posts' times: %w", err)
+	}
 	if w.CommentsRetention > 0 {
 		cutoff := time.Now().Add(-w.CommentsRetention)
 		kept := cs[:0]
@@ -515,15 +600,11 @@ func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
 	start := time.Now()
 	keys := make([][]byte, 0, len(cs))
 	pageIDs := make([]int64, 0, len(cs))
-	var months []time.Time
 	evs := map[int64][]mentions.Event{}
 	lookup := []int64{}
 	for _, c := range cs {
 		keys = append(keys, w.erased(nil).CommentKeys(c)...)
 		pageIDs = append(pageIDs, c.PageId)
-		if c.PostCreatedAt != nil {
-			months = append(months, c.PostCreatedAt.AsTime())
-		}
 		if w.Mentions != nil {
 			if e := w.recentMentions(mentions.CommentEvents(c, *w.Mentions)); len(e) > 0 {
 				evs[c.CommentId] = e
@@ -535,7 +616,7 @@ func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
 	var written, edited, restored, upserted int64
 	var found map[string]int
 	var stored []*fbv1.Comment
-	err := w.withPartitions(ctx, "comments", months, func() error {
+	err = w.withPartitions(ctx, "comments", timesOf(cs, commentTime), func() error {
 		written, edited, restored, found, stored = 0, 0, 0, nil, nil
 		return pgx.BeginFunc(ctx, w.DB, func(tx pgx.Tx) error {
 			// Comments of a page erased before D-098 still in flight are
@@ -549,9 +630,7 @@ func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
 			if err := gdpr.KeepComments(ctx, tx, cs...); err != nil {
 				return err
 			}
-			rows := make([][]any, 0, len(cs))
-			var dels []*fbv1.Comment
-			authors := map[string][]any{}
+			var dels, kept []*fbv1.Comment
 			for _, c := range cs {
 				if c.PostCreatedAt == nil || sup.PageSuppressed(c.PageId) {
 					continue
@@ -563,8 +642,17 @@ func (w *Writer) Comments(ctx context.Context, cs []*fbv1.Comment) error {
 				stored = append(stored, c)
 				if c.Status == fbv1.CommentStatus_COMMENT_STATUS_DELETED {
 					dels = append(dels, c)
-					continue
+				} else {
+					kept = append(kept, c)
 				}
+			}
+			// The comments can be here before their post.
+			if err := claimTimes(ctx, tx, kept, fresh, commentTime); err != nil {
+				return err
+			}
+			rows := make([][]any, 0, len(kept))
+			authors := map[string][]any{}
+			for _, c := range kept {
 				rows = append(rows, commentRow(c))
 				if a := c.Author; a != nil && len(a.AuthorKey) > 0 && !c.Redacted && !sup.AuthorSuppressed(a.AuthorKey) && !gdpr.IsReplacement(a.Id) {
 					seen := observed(c.Obs)
@@ -662,7 +750,7 @@ func upsertComments(ctx context.Context, tx pgx.Tx, rows [][]any, written, edite
 		"status = CASE WHEN "+commentRestored+" THEN 'visible' ELSE t.status END",
 		"deleted_at = CASE WHEN "+commentRestored+" THEN NULL ELSE t.deleted_at END")
 	r, err := tx.Query(ctx, `INSERT INTO comments AS t (`+strings.Join(commentCols, ",")+`)
-		SELECT `+strings.Join(commentCols, ",")+` FROM tmp_comments
+		SELECT `+strings.Join(commentCols, ",")+` FROM tmp_comments ORDER BY post_id, comment_id
 		ON CONFLICT (post_created_at, post_id, comment_id) DO UPDATE SET `+strings.Join(set, ", ")+`
 		WHERE NOT t.redacted AND EXCLUDED.last_seen_at >= t.last_seen_at
 		  AND (t.content_hash IS DISTINCT FROM EXCLUDED.content_hash

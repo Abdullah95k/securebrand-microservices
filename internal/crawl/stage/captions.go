@@ -79,7 +79,8 @@ type storedCaption struct {
 	tracks []*fbv1.CaptionTrack
 }
 
-// storedCaptions reads what earlier reads stored for these posts.
+// storedCaptions reads what earlier reads stored for these posts, under the
+// time each is stored under (store.PostTimes).
 func (d *Deps) storedCaptions(ctx context.Context, due []parse.PostBundle) map[int64]storedCaption {
 	out := map[int64]storedCaption{}
 	if d.DB == nil {
@@ -90,8 +91,11 @@ func (d *Deps) storedCaptions(ctx context.Context, due []parse.PostBundle) map[i
 	for i, pb := range due {
 		created[i], ids[i] = pb.Post.GetCreatedAt().AsTime(), pb.Post.PostId
 	}
-	rows, err := d.DB.Query(ctx, `SELECT p.post_id, coalesce(p.captions_state, ''), p.captions FROM posts p
-		JOIN unnest($1::timestamptz[], $2::bigint[]) AS k(c, id) ON p.post_created_at = k.c AND p.post_id = k.id`, created, ids)
+	rows, err := d.DB.Query(ctx, `WITH k AS MATERIALIZED (
+			SELECT coalesce(i.post_created_at, v.c) AS c, v.id
+			FROM unnest($1::timestamptz[], $2::bigint[]) AS v(c, id) LEFT JOIN post_index i ON i.post_id = v.id)
+		SELECT p.post_id, coalesce(p.captions_state, ''), p.captions
+		FROM k, LATERAL (SELECT * FROM posts WHERE post_created_at = k.c AND post_id = k.id OFFSET 0) p`, created, ids)
 	if err != nil {
 		return out // read them again rather than fail the page
 	}

@@ -138,9 +138,13 @@ func (a *Adaptive) AfterJob(ctx context.Context, pageID int64) error {
 	}
 	// Posts younger than the timeline overlap are re-read by every scan;
 	// their first refresh is due once they age out of it.
+	// A second row of a post, stored before each had one time
+	// (store.PostTimes), is not the one to refresh.
 	_, err := a.DB.Exec(ctx, `INSERT INTO post_refresh (post_id, page_id, post_created_at, next_refresh_at, last_comment_count)
-		SELECT post_id, page_id, post_created_at, post_created_at + make_interval(secs => $3), comments_collected
-		FROM posts WHERE page_id = $1 AND post_created_at > $2 AND status = 'visible'
+		SELECT p.post_id, p.page_id, p.post_created_at, p.post_created_at + make_interval(secs => $3), p.comments_collected
+		FROM posts p LEFT JOIN post_index i ON i.post_id = p.post_id
+		WHERE p.page_id = $1 AND p.post_created_at > $2 AND p.status = 'visible'
+		  AND p.post_created_at = coalesce(i.post_created_at, p.post_created_at)
 		ON CONFLICT (post_id) DO NOTHING`, pageID, oldest, sc.IncrementalOverlap.Seconds())
 	return err
 }

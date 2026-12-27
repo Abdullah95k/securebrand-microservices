@@ -51,6 +51,7 @@ commands:
   media ack --consumer NAME [--status processed|failed_permanent|failed_retryable] [--max N]
   pages import --api URL --key KEY [--interval-hours N] [--rps 5] [--backfill=false] FILE
   pages seed [--wait 25m]   (registers the config's pages.seed; already scheduled pages are left alone)
+  posts one-time [--apply]   (rows stored under another time than their post's: counts them; --apply repairs them)
   discovery keywords seed | discovery keywords import --file F | discovery keywords list [--language L] [--group G]
   contract backfill [--pilot] [--run NAME] [--since T] [--rate 500] [--batch 500] [--dry-run] [--restart]`)
 	os.Exit(2)
@@ -113,6 +114,11 @@ func main() {
 		// Runs for hours at its pace (it resumes if stopped); Ctrl-C or SIGTERM stops it.
 		bctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		err = contractBackfill(bctx, cfg, rest)
+		stop()
+	case "posts one-time":
+		// Each post on its own: stopped, it is run again.
+		octx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		err = postsOneTime(octx, cfg, rest)
 		stop()
 	case "pages seed":
 		err = pagesSeed(ctx, cfg, rest)
