@@ -172,12 +172,15 @@ func (id *Identity) Wait(ctx context.Context) error {
 const MaxTransportFailures = 3
 
 // MaxRateLimits is how many rate limits in a row retire an identity as
-// "blocked". Facebook's rate limits fall on the exit (its IP and the query)
-// more than on the session, so a fresh identity on the same exit meets the
-// same limit and costs a page load, the scarcest thing fbs has. In between,
-// the identity cools down for longer each time (1, 2, 4, 8, then 15 minutes):
-// a short limit is waited out, and an identity Facebook keeps refusing goes
-// after about half an hour (11 Nov: two in a row retired 153 an hour).
+// "blocked". A limit mostly stays with the session: on 27 December one was
+// answered after 23 to 27% of its rests, whether of 1 minute or of 15, while
+// its exit went on answering 95% of what it was sent. So a longer rest gains
+// nothing, and a fresh identity would do better, but each costs a page load,
+// the scarcest thing fbs has. In between, the identity cools down for longer
+// each time (1, 2, 4, 8, then 15 minutes), and one Facebook keeps refusing
+// goes after about half an hour (11 Nov: two in a row retired 153 an hour).
+// More tries would give each session more answers and Facebook more requests
+// to refuse: past the block rate the fleet keeps to (fb.aimd).
 const MaxRateLimits = 6
 
 // Soft errors in a row (server errors, HTML instead of GraphQL, an error

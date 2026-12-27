@@ -278,6 +278,29 @@ type Deletions struct {
 	CountSlack float64
 }
 
+// What a deletion check can come to (fbs_deletion_checks_total).
+const (
+	checkDone    = "checked"
+	checkPartial = "skipped_partial"  // the read returned fewer comments than Facebook counts
+	checkOver    = "skipped_over"     // it returned more
+	checkNoCount = "skipped_no_count" // Facebook gave no count
+)
+
+// verdict tells whether a full read that returned covered comments and
+// replies accounts for the reported ones.
+func (d Deletions) verdict(covered, reported int64) string {
+	slack := int64(math.Round(d.CountSlack * float64(reported)))
+	switch {
+	case reported <= 0:
+		return checkNoCount
+	case covered < reported-slack:
+		return checkPartial
+	case covered > reported+slack:
+		return checkOver
+	}
+	return checkDone
+}
+
 // DeletionsFrom reads the deletion settings from the configuration.
 func DeletionsFrom(cfg *config.Config) Deletions {
 	pr := cfg.Scheduler.PostRefresh
@@ -346,7 +369,8 @@ func (f *Finalizer) deletions(ctx context.Context, job string, cancelled bool) (
 // counts: the comments it returned, with the reply counts Facebook gave for
 // them, must add up to the post's comment count from the same read (within
 // Deletions.CountSlack). Otherwise Facebook may have answered partially and
-// the post is skipped.
+// the post is skipped; the metrics keep how far off it was, and how many of
+// its stored comments the read left out.
 func (f *Finalizer) missing(ctx context.Context, job string, p jobs.Pass) ([]*fbv1.Comment, error) {
 	seen, err := f.Jobs.Seen(ctx, job, p.PostID)
 	if err != nil {
@@ -356,14 +380,7 @@ func (f *Finalizer) missing(ctx context.Context, job string, p jobs.Pass) ([]*fb
 	for _, replies := range seen {
 		covered += 1 + replies
 	}
-	slack := int64(math.Round(f.Deletions.CountSlack * float64(p.Reported)))
-	if p.Reported <= 0 || covered < p.Reported-slack || covered > p.Reported+slack {
-		metrics.DeletionChecks.WithLabelValues("skipped_partial").Inc()
-		slog.Debug("finalizer: partial comment read; not checked for deletions", "job", job, "post", p.PostID,
-			"returned", covered, "reported", p.Reported)
-		return nil, nil
-	}
-	metrics.DeletionChecks.WithLabelValues("checked").Inc()
+	outcome := f.Deletions.verdict(covered, p.Reported)
 	rows, err := f.DB.Query(ctx, `SELECT comment_id, page_id FROM comments
 		WHERE post_created_at = $1 AND post_id = $2 AND depth = 0 AND status = 'visible' AND NOT redacted
 		  AND first_seen_at < $3`, p.PostCreated, p.PostID, p.Start)
@@ -371,20 +388,38 @@ func (f *Finalizer) missing(ctx context.Context, job string, p jobs.Pass) ([]*fb
 		return nil, err
 	}
 	var out []*fbv1.Comment
+	stored := 0
 	for rows.Next() {
 		var id, page int64
 		if err := rows.Scan(&id, &page); err != nil {
 			rows.Close()
 			return nil, err
 		}
+		stored++
 		if _, ok := seen[id]; !ok {
 			out = append(out, &fbv1.Comment{CommentId: id, PostId: p.PostID, PageId: page,
 				PostCreatedAt: timestamppb.New(p.PostCreated)})
 		}
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil || len(out) == 0 {
+	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	metrics.DeletionChecks.WithLabelValues(outcome).Inc()
+	if p.Reported > 0 {
+		metrics.DeletionCheckRatio.WithLabelValues("all").Observe(float64(covered) / float64(p.Reported))
+		metrics.DeletionCheckRatio.WithLabelValues("top").Observe(float64(len(seen)) / float64(p.Reported))
+	}
+	if stored > 0 {
+		metrics.DeletionCheckUnreturned.WithLabelValues(outcome).Observe(float64(len(out)) / float64(stored))
+	}
+	if outcome != checkDone {
+		slog.Debug("finalizer: comment read doesn't add up; not checked for deletions", "job", job, "post", p.PostID,
+			"outcome", outcome, "returned", covered, "top", len(seen), "reported", p.Reported, "stored", stored, "unreturned", len(out))
+		return nil, nil
+	}
+	if len(out) == 0 {
+		return nil, nil
 	}
 	// Deleting a comment deletes its replies.
 	roots := make([]int64, len(out))

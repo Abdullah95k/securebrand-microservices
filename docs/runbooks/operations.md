@@ -99,7 +99,7 @@ Adding pods never adds load: every pod paces against the same fleet ceiling.
       env: [{name: FBS_CRAWLER__SLOTS, value: "60"}]   # default 240
   ```
   Remove it once `fbs_schedule_lag_seconds` is back to normal.
-* **`fbs_identity_retired_total{reason="blocked"}`** counts identities that got six rate limits in a row (`session.MaxRateLimits`). In between, an identity cools down for longer each time (1, 2, 4, 8, then 15 minutes), because Facebook's rate limits fall on the exit more than on the session: a fresh identity on the same exit meets the same limit and costs a page load. Read it against `fbs_fb_requests_total{class="rate_limited"}`. Until 11 November two in a row retired an identity, which retired 153 an hour during the timeline catch-up.
+* **`fbs_identity_retired_total{reason="blocked"}`** counts identities that got six rate limits in a row (`session.MaxRateLimits`). In between, an identity cools down for longer each time (1, 2, 4, 8, then 15 minutes), because each fresh identity costs a page load. A limit mostly stays with the session: on 27 December a limited one was answered after 23 to 27% of its rests, short or long (`fbs_identity_after_rest_total`), while its exit went on answering 95% (`fbs_exit_answers_total`). An exit that gives no answer at all is the exit's fault: have it swapped. Read it against `fbs_fb_requests_total{class="rate_limited"}`. Until 11 November two in a row retired an identity, which retired 153 an hour during the timeline catch-up.
 
 ## Identity pool low
 
@@ -755,20 +755,23 @@ The timeline scan re-reads posts younger than `scheduler.incremental_overlap` (2
 
 "Deleted" means no longer publicly visible: deleted by its author, removed or hidden by the page, or filtered by Facebook. The content is kept. Replies are only marked through their top-level comment.
 
-**Only complete reads count.** Facebook sometimes serves a logged-out visitor fewer comments than it counts. A read that ends early (login wall, `max_comments_per_post`) never marks anything. A read that reached the last page counts as complete when it accounts for the post's comment count from that same read: the top-level comments it returned, plus the reply count Facebook gave for each, must add up to the count, within `scheduler.post_refresh.deletion_count_slack` (a share; 0 = exactly). Any other read may be a partial answer, and its post is skipped (`skipped_partial`). A skipped post is checked again at its next full read. Busy posts that change while being read can miss the exact count; that also skips, and only delays detection.
+**Only complete reads count.** Facebook sometimes serves a logged-out visitor fewer comments than it counts. A read that ends early (login wall, `max_comments_per_post`) never marks anything. A read that reached the last page counts as complete when it accounts for the post's comment count from that same read: the top-level comments it returned, plus the reply count Facebook gave for each, must add up to the count, within `scheduler.post_refresh.deletion_count_slack` (a share; 0 = exactly). Any other read may be a partial answer, and its post is skipped (`skipped_partial`, `skipped_over`, `skipped_no_count`). A skipped post is checked again at its next full read. Busy posts that change while being read can miss the exact count; that also skips, and only delays detection.
 
 **A comment seen again** after being marked deleted is `visible` again, with the replies that were deleted with it (same `deleted_at`). That happens, for example, when a page hides a comment and shows it again later.
 
 **Signals:**
 - `fbs_comment_changes_total{kind="edited"|"deleted"|"restored"}`;
-- `fbs_deletion_checks_total{outcome="checked"|"skipped_partial"}`;
+- `fbs_deletion_checks_total{outcome}`: `checked`; `skipped_partial`, the read returned fewer comments than Facebook counts; `skipped_over`, more; `skipped_no_count`, Facebook gave no count;
+- `fbs_deletion_check_ratio{of}`: how far off each read was, returned / counted, with the replies (`all`, what the check compares) and without them (`top`);
+- `fbs_deletion_check_unreturned_ratio{outcome}`: the share of the post's stored comments that the read didn't return;
 - the "Comment edits and deletions" and "Deletion checks" panels.
 
-**`FbsDeletionChecksSkipped`:** more than a quarter of the checks were skipped over 6h.
-1. Facebook is likely serving partial comment lists, or its counts include comments it does not show. Expect `FbsCommentCompletenessLow` too.
-2. Check `fbs_fb_requests_total` for login walls on `comments`.
-3. Compare the orderings with the Phase 0 harness (`fbs-spike run`).
-4. If the lists are complete and only the counts are a little off, raise `deletion_count_slack` (for example to 0.02). A partial answer within the slack can then mark live comments deleted until they are seen again. `detect_deletions: false` turns detection off.
+**`FbsDeletionChecksSkipped`:** more than a quarter of the checks were skipped over 6h. Either Facebook serves partial comment lists, or its counts don't match what it shows. The figures of the skipped posts tell which:
+1. **Most have an unreturned share near 0** (`fbs_deletion_check_unreturned_ratio{outcome=~"skipped_.*"}`): every comment stored before came back, so the lists are complete and the counts are off. Look at `fbs_deletion_check_ratio`:
+   - `top` near 1 and `all` above it: the count leaves replies out, and the check compares the wrong numbers. Fix the check, not the slack.
+   - `all` a little under or over 1: raise `deletion_count_slack` to cover it (for example 0.02). A partial answer within the slack can then mark live comments deleted until they are seen again.
+2. **A high unreturned share:** the lists are partial. Expect `FbsCommentCompletenessLow` too. Check `fbs_fb_requests_total` for login walls on `comments`, and compare the orderings with the Phase 0 harness (`fbs-spike run`). Leave the slack alone.
+3. `detect_deletions: false` turns detection off.
 
 **Cost:** the seen lists live in Redis, 12 bytes per top-level comment, until the job finalizes. A post whose comments were all deleted (Facebook counts none) is not read, so it is not checked.
 
