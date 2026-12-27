@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
 	contentv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/content/v1"
 	coveragev1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/coverage/v1"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -35,7 +37,9 @@ import (
 
 // Finalizer turns jobs whose tasks are all done into terminal job rows and
 // fb.job.v1 events, once the persister has written everything produced so
-// far (so "completed" means "queryable").
+// far (so "completed" means "queryable"). Until then it counts, in the same
+// way, what is stored of each post whose comments a running job has read: with
+// a backlog a job runs for a day.
 type Finalizer struct {
 	DB       *pgxpool.Pool
 	Jobs     *jobs.Tracker
@@ -56,11 +60,12 @@ type Finalizer struct {
 	Marks *checkpoint.Store
 
 	pending []finalBatch
-	held    map[string]bool // jobs in pending
+	held    map[string]bool // jobs and readings (jobs.ReadPost.Key) in pending
 }
 
 type finalBatch struct {
 	jobs  []string
+	reads []jobs.ReadPost
 	ends  kadm.ListedOffsets
 	since time.Time
 }
@@ -73,6 +78,11 @@ func (f *Finalizer) Tick(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// After the jobs: what a finished job read is then among them.
+	reads, err := f.Jobs.PostsRead(ctx, 500)
+	if err != nil {
+		return err
+	}
 	if f.held == nil {
 		f.held = map[string]bool{}
 	}
@@ -82,7 +92,8 @@ func (f *Finalizer) Tick(ctx context.Context) error {
 			fresh = append(fresh, id)
 		}
 	}
-	if len(fresh) > 0 {
+	reads = slices.DeleteFunc(reads, func(r jobs.ReadPost) bool { return f.held[r.Key()] })
+	if len(fresh) > 0 || len(reads) > 0 {
 		ts := make([]string, len(topics.Entity))
 		for i, t := range topics.Entity {
 			ts[i] = f.Producer.Topic(t)
@@ -94,25 +105,36 @@ func (f *Finalizer) Tick(ctx context.Context) error {
 		for _, id := range fresh {
 			f.held[id] = true
 		}
-		f.pending = append(f.pending, finalBatch{jobs: fresh, ends: ends, since: time.Now()})
+		for _, r := range reads {
+			f.held[r.Key()] = true
+		}
+		f.pending = append(f.pending, finalBatch{jobs: fresh, reads: reads, ends: ends, since: time.Now()})
 	}
 	group := f.PersisterGroup
 	if group == "" {
 		group = f.Producer.Topic(persist.Group)
 	}
-	keep := f.pending[:0]
-	for _, b := range f.pending {
+	for len(f.pending) > 0 {
+		b := f.pending[0]
 		caught, err := kafka.GroupCaughtUp(ctx, f.Producer.Client(), group, b.ends)
 		if err != nil {
 			slog.Warn("finalizer: offset check failed", "err", err)
 		}
 		timedOut := time.Since(b.since) > f.Timeout
 		if !caught && !timedOut {
-			keep = append(keep, b)
-			continue
+			break // nor on the later ones
 		}
 		if timedOut && !caught {
-			slog.Warn("finalizer: persister lag; finalising anyway", "jobs", len(b.jobs))
+			slog.Warn("finalizer: persister lag; finalising anyway", "jobs", len(b.jobs), "posts_read", len(b.reads))
+		}
+		f.pending = f.pending[1:]
+		// Before the jobs, whose own figures are the final ones.
+		for _, r := range b.reads {
+			delete(f.held, r.Key())
+		}
+		if err := f.countRead(ctx, b.reads); err != nil {
+			// Still recorded: taken again on the next tick.
+			slog.Error("finalizer: read posts not counted", "posts", len(b.reads), "err", err)
 		}
 		for _, id := range b.jobs {
 			delete(f.held, id)
@@ -126,8 +148,92 @@ func (f *Finalizer) Tick(ctx context.Context) error {
 			}
 		}
 	}
-	f.pending = keep
 	return nil
+}
+
+// countRead writes what is stored of posts whose comments a job has read. A
+// job that ended meanwhile has written its own figures.
+func (f *Finalizer) countRead(ctx context.Context, reads []jobs.ReadPost) error {
+	if len(reads) == 0 {
+		return nil
+	}
+	of := make([]uuid.UUID, 0, len(reads))
+	for _, r := range reads {
+		if id, err := uuid.Parse(r.Job); err == nil {
+			of = append(of, id)
+		}
+	}
+	rows, err := f.DB.Query(ctx, `SELECT job_id::text FROM jobs WHERE job_id = ANY($1) AND status IN ('running','cancelling','finalizing')`, of)
+	if err != nil {
+		return err
+	}
+	running, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	ids := make([]int64, len(reads))
+	for i, r := range reads {
+		ids[i] = r.PostID
+	}
+	times, err := store.PostTimes(ctx, f.DB, ids)
+	if err != nil {
+		return fmt.Errorf("the posts' times: %w", err)
+	}
+	for _, r := range reads {
+		created, ok := times[r.PostID]
+		if !ok || !slices.Contains(running, r.Job) {
+			continue
+		}
+		// One at a time: the persister locks many posts at once.
+		rows, err := f.countStored(ctx, []int64{r.PostID}, []time.Time{created}, []string{storedState(r.State)}, true)
+		if err != nil {
+			return err
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	return f.Jobs.ClearPostsRead(ctx, reads)
+}
+
+// storedState is posts.comments_state for a post a job left in state.
+func storedState(state string) string {
+	switch state {
+	case jobs.PostPending, jobs.PostFailed:
+		return "partial"
+	case jobs.PostCapped:
+		return jobs.PostComplete
+	}
+	return state
+}
+
+// countStored writes how many comments are stored of the posts, and returns
+// them. running: their job goes on, so a read post is complete only once all
+// that Facebook counts is stored; its replies may still wait.
+func (f *Finalizer) countStored(ctx context.Context, ids []int64, created []time.Time, states []string, running bool) (pgx.Rows, error) {
+	return f.DB.Query(ctx, `
+		WITH t AS (
+			SELECT unnest($1::bigint[]) AS post_id, unnest($2::timestamptz[]) AS created, unnest($3::text[]) AS state
+		), counts AS (
+			SELECT t.post_id, t.created, t.state,
+				(SELECT count(*) FROM comments c WHERE c.post_created_at = t.created AND c.post_id = t.post_id AND c.depth = 0
+					AND c.status = 'visible') AS top,
+				(SELECT count(*) FROM comments c WHERE c.post_created_at = t.created AND c.post_id = t.post_id AND c.depth > 0
+					AND c.status = 'visible') AS replies,
+				EXISTS (SELECT 1 FROM posts o WHERE o.post_created_at = t.created AND o.post_id = t.post_id
+					AND o.comments_synced_at IS NOT NULL) AS read_before
+			FROM t
+		)
+		UPDATE posts p SET comments_collected = counts.top, replies_collected = counts.replies,
+			completeness = CASE WHEN coalesce(p.comment_count_total, 0) = 0 THEN 1
+				ELSE least(1.0, (counts.top + counts.replies)::real / p.comment_count_total) END,
+			comments_state = CASE WHEN $4 AND counts.state = 'complete' AND counts.top + counts.replies < p.comment_count_total
+				THEN 'partial' ELSE counts.state END,
+			comments_synced_at = now()
+		FROM counts WHERE p.post_created_at = counts.created AND p.post_id = counts.post_id
+		RETURNING p.post_id, p.page_id, p.comment_count_total, counts.top, counts.replies, counts.read_before, p.completeness`,
+		ids, created, states, running)
 }
 
 // Completeness summary stored on the job.
@@ -547,15 +653,10 @@ func (f *Finalizer) coverage(ctx context.Context, posts []jobs.PostState, lane s
 		case jobs.PostComplete, jobs.PostCapped, jobs.PostTruncated, jobs.PostFailed, jobs.PostPending:
 			ids = append(ids, p.PostID)
 			created = append(created, p.CreatedAt)
-			state := p.State
-			if state == jobs.PostPending || state == jobs.PostFailed {
-				state = "partial"
-			}
-			if state == jobs.PostCapped {
-				state = jobs.PostComplete
+			states = append(states, storedState(p.State))
+			if p.State == jobs.PostCapped {
 				c.PostsCapped++
 			}
-			states = append(states, state)
 			switch p.State {
 			case jobs.PostComplete, jobs.PostCapped:
 				c.PostsComplete++
@@ -580,25 +681,7 @@ func (f *Finalizer) coverage(ctx context.Context, posts []jobs.PostState, lane s
 			created[i] = t
 		}
 	}
-	rows, err := f.DB.Query(ctx, `
-		WITH t AS (
-			SELECT unnest($1::bigint[]) AS post_id, unnest($2::timestamptz[]) AS created, unnest($3::text[]) AS state
-		), counts AS (
-			SELECT t.post_id, t.created, t.state,
-				(SELECT count(*) FROM comments c WHERE c.post_created_at = t.created AND c.post_id = t.post_id AND c.depth = 0
-					AND c.status = 'visible') AS top,
-				(SELECT count(*) FROM comments c WHERE c.post_created_at = t.created AND c.post_id = t.post_id AND c.depth > 0
-					AND c.status = 'visible') AS replies,
-				EXISTS (SELECT 1 FROM posts o WHERE o.post_created_at = t.created AND o.post_id = t.post_id
-					AND o.comments_synced_at IS NOT NULL) AS read_before
-			FROM t
-		)
-		UPDATE posts p SET comments_collected = counts.top, replies_collected = counts.replies,
-			completeness = CASE WHEN coalesce(p.comment_count_total, 0) = 0 THEN 1
-				ELSE least(1.0, (counts.top + counts.replies)::real / p.comment_count_total) END,
-			comments_state = counts.state, comments_synced_at = now()
-		FROM counts WHERE p.post_created_at = counts.created AND p.post_id = counts.post_id
-		RETURNING p.post_id, p.page_id, p.comment_count_total, counts.top, counts.replies, counts.read_before, p.completeness`, ids, created, states)
+	rows, err := f.countStored(ctx, ids, created, states, false)
 	if err != nil {
 		return c, nil, fmt.Errorf("coverage: %w", err)
 	}

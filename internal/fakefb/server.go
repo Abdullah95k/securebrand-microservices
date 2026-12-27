@@ -23,6 +23,7 @@ import (
 type Faults struct {
 	RateLimitEvery int           `json:"rate_limit_every"` // every Nth GraphQL request -> rate-limit error
 	LoginWallAfter int           `json:"login_wall_after"` // after N GraphQL requests -> login required
+	LoginWall      bool          `json:"login_wall"`       // every GraphQL request -> login required
 	Latency        time.Duration `json:"latency"`
 	ConsentWall    bool          `json:"consent_wall"`
 	Drift          bool          `json:"drift"` // rename story.message
@@ -384,7 +385,7 @@ func (s *Server) graphql(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `for (;;);{"error":1675004,"errorSummary":"Rate limit exceeded","errorDescription":"Please try again later."}`)
 		return
 	}
-	if f.LoginWallAfter > 0 && gqlCount > f.LoginWallAfter {
+	if f.LoginWall || f.LoginWallAfter > 0 && gqlCount > f.LoginWallAfter {
 		gqlError(w, 1357005, "Please log in to continue.")
 		return
 	}

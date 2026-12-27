@@ -239,7 +239,7 @@ func TestHotPagesKeepTheirInterval(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.Scheduler.HotPages.Enabled = true
-	p := &Planner{DB: db, Cfg: cfg, Dispatch: &dispatch.Dispatcher{DB: db, Jobs: jobs.New(testenv.Redis(t)), Producer: prod, BaseURL: "https://www.facebook.com"},
+	p := &Planner{DB: db, Cfg: cfg, Dispatch: &dispatch.Dispatcher{DB: db, Jobs: jobs.New(testenv.Redis(t)), Producer: prod, BaseURL: "https://www.facebook.com", NewPosts: cfg.Crawler.NewPosts},
 		Budget: func(context.Context) ratelimit.BudgetState {
 			return ratelimit.BudgetState{Stretch: 2, StretchTiers: []string{"T4", ScoreDormant}}
 		}}
@@ -348,8 +348,9 @@ func TestHotPagesKeepTheirInterval(t *testing.T) {
 }
 
 // A hot page is late when its check is over an hour overdue, counted from
-// its last job that got an answer. A blocked check is none, though its job
-// ends as partial like one that read most of the page.
+// the last answer: its timeline read, though the job still waits for
+// comments, or its last job that got one. A blocked check is none, though its
+// job ends as partial like one that read most of the page.
 func TestHotPagesLate(t *testing.T) {
 	db := testenv.Postgres(t)
 	ctx := context.Background()
@@ -361,7 +362,7 @@ func TestHotPagesLate(t *testing.T) {
 	p := &Planner{DB: db, Cfg: cfg}
 	const read = `{"pages_fetched": 1}`
 	hot, scheduled, late := 0.0, 0.0, 0.0
-	for _, c := range []struct {
+	for i, c := range []struct {
 		name     string
 		hotSince int    // minutes ago
 		checked  int    // minutes ago its last job ended (0: none)
@@ -369,25 +370,38 @@ func TestHotPagesLate(t *testing.T) {
 		counters string
 		set      string // on the schedule entry
 		late     bool
+		timeline int // minutes ago it was last read (0: never)
 	}{
-		{"checked", 9999, 100, "completed", read, "", false},
-		{"overdue", 9999, 110, "completed", read, "", true},
-		{"partly read", 9999, 30, "partial", `{"posts": 4, "tasks_failed": 1}`, "", false},
-		{"blocked", 9999, 10, "partial", `{"blocked": 5, "tasks_failed": 1}`, "", true},
-		{"job lost", 9999, 10, "failed", `{}`, "", true},
-		{"still running", 9999, 0, "running", "", "", true},
-		{"no timeline", 9999, 10, "completed", `{"pages_no_feed": 1}`, "", false},
-		{"gone", 9999, 230, "failed", `{"pages_unavailable": 1}`, "", false},
-		{"gone and overdue", 9999, 250, "failed", `{"pages_unavailable": 1}`, "", true},
-		{"never checked", 9999, 0, "", "", "", true},
-		{"just made hot", 5, 600, "completed", read, "", false},
-		{"disabled", 9999, 600, "completed", read, "enabled = false", false},
-		{"resting", 9999, 600, "completed", read, "paused_until = now() + interval '1 hour'", false},
-		{"not hot", 9999, 600, "completed", read, "hot_since = NULL", false},
+		{"checked", 9999, 100, "completed", read, "", false, 0},
+		{"overdue", 9999, 110, "completed", read, "", true, 0},
+		{"partly read", 9999, 30, "partial", `{"posts": 4, "tasks_failed": 1}`, "", false, 0},
+		{"blocked", 9999, 10, "partial", `{"blocked": 5, "tasks_failed": 1}`, "", true, 0},
+		{"job lost", 9999, 10, "failed", `{}`, "", true, 0},
+		{"still running", 9999, 0, "running", "", "", true, 0},
+		{"no timeline", 9999, 10, "completed", `{"pages_no_feed": 1}`, "", false, 0},
+		{"gone", 9999, 230, "failed", `{"pages_unavailable": 1}`, "", false, 0},
+		{"gone and overdue", 9999, 250, "failed", `{"pages_unavailable": 1}`, "", true, 0},
+		{"never checked", 9999, 0, "", "", "", true, 0},
+		{"just made hot", 5, 600, "completed", read, "", false, 0},
+		{"disabled", 9999, 600, "completed", read, "enabled = false", false, 0},
+		{"resting", 9999, 600, "completed", read, "paused_until = now() + interval '1 hour'", false, 0},
+		{"not hot", 9999, 600, "completed", read, "hot_since = NULL", false, 0},
+		{"comments still wait", 9999, 0, "running", "", "", false, 100},
+		{"comments still wait, overdue", 9999, 0, "running", "", "", true, 110},
+		{"blocked since", 9999, 10, "partial", `{"blocked": 5, "tasks_failed": 1}`, "", true, 200},
+		{"gone since", 9999, 230, "failed", `{"pages_unavailable": 1}`, "", false, 300},
+		{"back again, overdue", 9999, 230, "failed", `{"pages_unavailable": 1}`, "", true, 110},
 	} {
-		if _, err := db.Exec(ctx, `INSERT INTO page_schedule (page_ref, interval_seconds, next_run_at, hot_since, created_at)
-			VALUES ($1, 10800, now(), now() - make_interval(mins => $2), now() - interval '30 days')`, c.name, c.hotSince); err != nil {
+		if _, err := db.Exec(ctx, `INSERT INTO page_schedule (page_ref, page_id, interval_seconds, next_run_at, hot_since, created_at)
+			VALUES ($1, $3, 10800, now(), now() - make_interval(mins => $2), now() - interval '30 days')`, c.name, c.hotSince, i+1); err != nil {
 			t.Fatal(err)
+		}
+		if c.timeline > 0 {
+			// The end of a later pass, blocked throughout, says nothing.
+			if _, err := db.Exec(ctx, `INSERT INTO crawl_cursors (scope_type, scope_id, state, last_full_at, last_incremental_at, updated_at)
+				VALUES ('page_timeline', $1, 'truncated', now() - interval '9 days', now() - make_interval(mins => $2), now())`, i+1, c.timeline); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if c.status != "" {
 			if _, err := db.Exec(ctx, `INSERT INTO jobs (job_id, kind, lane, mode, page_ref, params, status, counters, created_at, finished_at)
@@ -439,7 +453,7 @@ func TestLateCounts(t *testing.T) {
 	}
 	h := &cfg.Scheduler.HotPages
 	h.Enabled, h.LateCounts = true, true
-	p := &Planner{DB: db, Cfg: cfg, Dispatch: &dispatch.Dispatcher{DB: db, Jobs: jobs.New(testenv.Redis(t)), Producer: prod, BaseURL: "https://www.facebook.com"}}
+	p := &Planner{DB: db, Cfg: cfg, Dispatch: &dispatch.Dispatcher{DB: db, Jobs: jobs.New(testenv.Redis(t)), Producer: prod, BaseURL: "https://www.facebook.com", NewPosts: cfg.Crawler.NewPosts}}
 	if _, err := store.EnsurePartitions(ctx, db, time.Now(), store.PartitionWindow{MonthsBack: 3, MonthsAhead: 1, DaysBack: 1, DaysAhead: 1}); err != nil {
 		t.Fatal(err)
 	}

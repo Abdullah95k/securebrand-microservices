@@ -54,9 +54,10 @@ func ScopeKey(t *taskv1.Task) string {
 	return "unknown"
 }
 
-// OfNewPost reports whether t collects the comments or replies of a new post
-// on the scheduled lane (crawler.new_posts).
-func OfNewPost(t *taskv1.Task, c config.NewPosts, now time.Time) bool {
+// GoesFirst reports whether t goes before the rest of the scheduled lane
+// (crawler.new_posts): the comments and replies of a new post, and those of
+// any post of a hot page, which would else wait behind every other page's.
+func GoesFirst(t *taskv1.Task, c config.NewPosts, now time.Time) bool {
 	if !c.Enabled || c.MaxAge <= 0 || t.Lane != taskv1.Lane_LANE_P1 {
 		return false
 	}
@@ -66,14 +67,16 @@ func OfNewPost(t *taskv1.Task, c config.NewPosts, now time.Time) bool {
 		created = s.Post.PostCreatedAt
 	case *taskv1.Task_Thread:
 		created = s.Thread.PostCreatedAt
+	default:
+		return false
 	}
-	return created != nil && now.Sub(created.AsTime()) < c.MaxAge
+	return t.Hot || (created != nil && now.Sub(created.AsTime()) < c.MaxAge)
 }
 
-// Topic returns the topic t waits in: its lane's, or the one for new posts.
+// Topic returns the topic t waits in: its lane's, or the one read before it.
 // A post that is no longer new goes on in its lane's.
 func Topic(t *taskv1.Task, c config.NewPosts, now time.Time) string {
-	if OfNewPost(t, c, now) {
+	if GoesFirst(t, c, now) {
 		return topics.NewPosts(t.Kind)
 	}
 	return topics.Task(t.Kind, t.Lane)
@@ -166,7 +169,7 @@ func NewPost(parent *taskv1.Task, mode fbv1.CrawlMode, s *taskv1.PostScope) *tas
 func NewThread(parent *taskv1.Task, mode fbv1.CrawlMode, s *taskv1.ThreadScope) *taskv1.Task {
 	return Finalize(&taskv1.Task{
 		JobId: parent.JobId, Lane: parent.Lane, Kind: taskv1.Kind_KIND_THREAD, Mode: mode, Limits: parent.Limits,
-		Scope: &taskv1.Task_Thread{Thread: s}, Trace: parent.Trace,
+		Scope: &taskv1.Task_Thread{Thread: s}, Trace: parent.Trace, Hot: parent.Hot,
 	})
 }
 

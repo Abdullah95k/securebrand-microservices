@@ -214,6 +214,11 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 			state = jobs.PostCapped
 		}
 		_ = d.Jobs.UpdatePostState(ctx, t.JobId, sc.PostId, state)
+		if brought(t, st) {
+			if err := d.Jobs.PostRead(ctx, t.JobId, sc.PostId, state); err != nil {
+				slog.Warn("post: the reading was not recorded; its comments are counted when the job ends", "job", t.JobId, "err", err)
+			}
+		}
 		prev, known := d.Ckpt.GetPost(ctx, sc.PostId)
 		newest := prev.NewestComment
 		if st.NewestSeenUnix > newest {

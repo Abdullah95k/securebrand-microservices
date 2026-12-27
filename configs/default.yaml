@@ -251,7 +251,9 @@ crawler:
   # scheduled run queues wait in topics of their own (fbs.task.post.new,
   # fbs.task.thread.new), served after p0 and before p1; their tasks and
   # p0's are also the first to get a session (three of four while others
-  # wait too). For jobs, budget and metrics they stay p1.
+  # wait too). So do those of a hot page (scheduler.hot_pages) whatever the
+  # post's age, its refreshes included. For jobs, budget and metrics they stay
+  # p1.
   # The topics must exist before this is switched on. To switch it off
   # without leaving tasks behind: max_age 0, wait until both are empty, then
   # enabled false.
@@ -331,7 +333,7 @@ scheduler:
   # Comments on posts older than incremental_overlap are refreshed on the
   # page's scheduled jobs (up to max_per_job posts each): a newest-first read
   # that stops at the first comment already stored, so an unchanged post
-  # costs one request. Each refresh that finds nothing new doubles that
+  # costs one request. Each refresh that read and found nothing new doubles that
   # post's interval (up to 2^max_backoff). Busy posts get a full recrawl at
   # each recrawl_at age to pick up edits and deletions.
   post_refresh:
@@ -373,8 +375,9 @@ scheduler:
   # the account-score tier "hot" above. A hot page is checked every interval;
   # neither its posting rate nor the budget slows it. A post's comments are
   # read when its counter grew: at every check until comments_fresh, then at
-  # most every comments_interval. max caps the hot pages (0 = no cap). Off,
-  # every page keeps its usual schedule.
+  # most every comments_interval. With crawler.new_posts they are read before
+  # the other pages'. max caps the hot pages (0 = no cap). Off, every page
+  # keeps its usual schedule.
   hot_pages:
     enabled: false
     interval: 45m

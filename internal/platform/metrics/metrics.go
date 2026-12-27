@@ -222,7 +222,7 @@ var (
 	HotPages             = gauge("hot_pages", "Hot pages, disabled ones included.")
 	HotPagesMax          = gauge("hot_pages_max", "Most pages that may be hot (scheduler.hot_pages.max; 0 = no cap).")
 	HotPagesScheduled    = gauge("hot_pages_scheduled", "Hot pages that are being checked: enabled and not resting.")
-	HotPagesLate         = gauge("hot_pages_late", "Of those, the ones whose check is over an hour overdue.")
+	HotPagesLate         = gauge("hot_pages_late", "Of those, the ones whose check is over an hour overdue, counted from the last timeline read (or word that the page is gone).")
 	AccountRequests      = counterVec("account_requests_total", "registry.account_request.v1 records by outcome (hot, normal, unchanged, unknown_page, full, other_action, other_platform, invalid).", "outcome")
 	LateCounts           = counterVec("late_counts_total", "Counts of hot pages' posts at 7 and 30 days (scheduler.hot_pages.late_counts), by outcome: due (put on a check), read, missed (the scan ended without them; two tries for each age).", "outcome")
 	PostRefreshes        = counterVec("post_refreshes_total", "Post comment refreshes dispatched, by kind (refresh, recrawl).", "kind")

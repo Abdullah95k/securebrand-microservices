@@ -402,8 +402,9 @@ groups:
         annotations:
           summary: "{{ $value | humanizePercentage }} of the hot pages are over an hour late"
           description: >-
-            The pages clients watch aren't checked hourly. Look at exits that
-            are cooling down, the block rate and the P1 backlog.
+            The timelines of the pages clients watch aren't read hourly; comments
+            that still wait don't count. Look at exits that are cooling down, the
+            block rate and the backlog of fbs.task.page.p1.
           runbook_url: https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#hot-pages
       - alert: FbsCommentCompletenessLow
         expr: fbs:comment_completeness:p50_1h < 0.8

@@ -474,15 +474,17 @@ type Crawler struct {
 	ResumeByNeed bool `koanf:"resume_by_need"`
 }
 
-// NewPosts puts the comments and replies of new posts before the rest of
-// the scheduled work (p1), which Kafka hands out in the order it was queued:
+// NewPosts puts the comments and replies of new posts, and of all posts of
+// the hot pages (HotPages), before the rest of the scheduled work (p1), which
+// Kafka hands out in the order it was queued:
 // they wait in topics of their own (topics.NewPosts), served after p0 and
 // before p1, and their tasks and p0's are the first to get a session.
 type NewPosts struct {
 	// Enabled reads the topics and queues to them. They must exist.
 	Enabled bool `koanf:"enabled"`
-	// MaxAge is how old a post may be and still count as new. 0 queues
-	// nothing more there, while what waits is still read.
+	// MaxAge is how old a post may be and still count as new; a hot page's
+	// goes there at any age. 0 queues nothing more there, while what waits is
+	// still read.
 	MaxAge time.Duration `koanf:"max_age"`
 }
 

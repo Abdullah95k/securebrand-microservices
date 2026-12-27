@@ -101,7 +101,7 @@ func TestPlanRefresh(t *testing.T) {
 
 	// Two refreshes in a row found nothing: the interval doubles twice.
 	d = base(3 * day)
-	d.refreshes, d.unchanged, d.lastCount = 2, 1, ptr(int64(5))
+	d.refreshes, d.unchanged, d.lastCount, d.read = 2, 1, ptr(int64(5)), true
 	if _, _, next, unchanged, _ := plan(pr, "T1", d, now); unchanged != 2 || next != now.Add(4*day) {
 		t.Fatalf("backoff: unchanged=%d next=%v", unchanged, next.Sub(now))
 	}
@@ -113,6 +113,14 @@ func TestPlanRefresh(t *testing.T) {
 	d.lastCount = ptr(int64(3))
 	if _, _, next, unchanged, _ := plan(pr, "T1", d, now); unchanged != 0 || next != now.Add(day) {
 		t.Fatalf("reset: %d %v", unchanged, next.Sub(now))
+	}
+	// A refresh that never read the post (it waits in a backlog, or was lost
+	// there) didn't find nothing: the interval stays.
+	for _, last := range []int64{5, 3} {
+		d.unchanged, d.lastCount, d.read = 1, &last, false
+		if _, _, next, unchanged, _ := plan(pr, "T1", d, now); unchanged != 1 || next != now.Add(2*day) {
+			t.Fatalf("not read since: %d %v", unchanged, next.Sub(now))
+		}
 	}
 
 	// 7 days with enough comments: one full recrawl, then the 72h window.

@@ -25,6 +25,10 @@ var ErrNeverSpawned = errors.New("jobs: task was never spawned for the job")
 // FinalizeSet holds job ids whose pending count reached zero.
 const FinalizeSet = "jobs:finalize"
 
+// postsReadKey holds the posts whose comments a task just read, for the
+// scheduler to count (PostRead).
+const postsReadKey = "jobs:postsread"
+
 const ttl = 7 * 24 * time.Hour
 
 // Post comment-collection states recorded per job.
@@ -261,6 +265,67 @@ func (t *Tracker) Reads(ctx context.Context, job string) (map[int64]Read, error)
 		}
 	}
 	return out, nil
+}
+
+// ReadPost is a post whose own comments a job has read. Reply threads, and
+// the job's other posts, may still wait.
+type ReadPost struct {
+	PostID     int64
+	Job, State string
+	value      string
+}
+
+// Key tells this reading of the post from every other.
+func (r ReadPost) Key() string { return strconv.FormatInt(r.PostID, 10) + "=" + r.value }
+
+// PostRead records that the job has read the post's own comments, which left
+// it in state, so that what is stored of them is counted now and not only
+// when the job ends. A later reading of the post replaces it.
+func (t *Tracker) PostRead(ctx context.Context, job string, post int64, state string) error {
+	if job == "" {
+		return nil
+	}
+	pipe := t.r.TxPipeline()
+	pipe.HSet(ctx, postsReadKey, strconv.FormatInt(post, 10), job+"|"+state+"|"+strconv.FormatInt(time.Now().UnixNano(), 10))
+	pipe.PExpire(ctx, postsReadKey, ttl)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// PostsRead returns up to n posts recorded by PostRead. They stay until
+// ClearPostsRead.
+func (t *Tracker) PostsRead(ctx context.Context, n int) ([]ReadPost, error) {
+	kv, err := t.r.HRandFieldWithValues(ctx, postsReadKey, n).Result()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ReadPost, 0, len(kv))
+	for _, x := range kv {
+		id, _ := strconv.ParseInt(x.Key, 10, 64)
+		r := ReadPost{PostID: id, value: x.Value}
+		r.Job, r.State, _ = strings.Cut(x.Value, "|")
+		r.State, _, _ = strings.Cut(r.State, "|")
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+var clearPostsReadScript = redis.NewScript(`
+for i = 1, #ARGV, 2 do
+  if redis.call('HGET', KEYS[1], ARGV[i]) == ARGV[i+1] then
+    redis.call('HDEL', KEYS[1], ARGV[i])
+  end
+end
+return 0
+`)
+
+// ClearPostsRead drops the readings, but not one recorded meanwhile.
+func (t *Tracker) ClearPostsRead(ctx context.Context, reads []ReadPost) error {
+	args := make([]any, 0, 2*len(reads))
+	for _, r := range reads {
+		args = append(args, r.PostID, r.value)
+	}
+	return clearPostsReadScript.Run(ctx, t.r, []string{postsReadKey}, args...).Err()
 }
 
 // tailPosts is how many posts at the end of a timeline scan decide how far

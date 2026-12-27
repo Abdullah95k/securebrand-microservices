@@ -57,8 +57,8 @@ func Task(kind taskv1.Kind, lane taskv1.Lane) string {
 }
 
 // NewPosts returns the topic of a stage's scheduled (p1) tasks for the
-// comments or replies of new posts (crawler.new_posts), read before the rest
-// of p1. Only KIND_POST and KIND_THREAD have one.
+// comments or replies of new posts and of hot pages (crawler.new_posts), read
+// before the rest of p1. Only KIND_POST and KIND_THREAD have one.
 func NewPosts(kind taskv1.Kind) string {
 	switch kind {
 	case taskv1.Kind_KIND_POST:

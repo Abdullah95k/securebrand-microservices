@@ -155,7 +155,7 @@ tests:
           - exp_labels: {severity: warning}
             exp_annotations:
               summary: "13.33% of the hot pages are over an hour late"
-              description: "The pages clients watch aren't checked hourly. Look at exits that are cooling down, the block rate and the P1 backlog."
+              description: "The timelines of the pages clients watch aren't read hourly; comments that still wait don't count. Look at exits that are cooling down, the block rate and the backlog of fbs.task.page.p1."
               runbook_url: "https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#hot-pages"
       - eval_time: 3h
         alertname: FbsHotPagesLate
@@ -197,7 +197,7 @@ tests:
           - exp_labels: {severity: warning}
             exp_annotations:
               summary: "100% of the hot pages are over an hour late"
-              description: "The pages clients watch aren't checked hourly. Look at exits that are cooling down, the block rate and the P1 backlog."
+              description: "The timelines of the pages clients watch aren't read hourly; comments that still wait don't count. Look at exits that are cooling down, the block rate and the backlog of fbs.task.page.p1."
               runbook_url: "https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#hot-pages"
   # The hot pages are off: nothing to divide.
   - interval: 5m
