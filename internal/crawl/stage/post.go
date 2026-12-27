@@ -36,26 +36,42 @@ const incrementalOlderStop = 5
 type PostStage struct{ D *Deps }
 
 func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
+	out := s.read(ctx, t)
+	if out.Result == Retry {
+		s.D.waitAgain(ctx, out.Next)
+	}
+	return out
+}
+
+func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 	d := s.D
-	// yield_after counts from here: with the wait for an identity, the
-	// task stays well inside its lease (crawler.lease_ttl).
-	started := time.Now()
 	sc := t.GetPost()
 	c := map[string]int64{}
 	if sc == nil {
 		return Outcome{Result: Fail, Reason: "post task without post scope"}
 	}
-	if d.readSince(ctx, t, sc) {
+	alreadyRead := func() Outcome {
 		c["posts_already_read"]++
 		metrics.PostsAlreadyRead.WithLabelValues(topics.LaneName(t.Lane)).Inc()
 		_ = d.Jobs.UpdatePostState(ctx, t.JobId, sc.PostId, jobs.PostSkipped)
 		return done(c)
 	}
+	if d.readSince(ctx, t, sc) {
+		return alreadyRead()
+	}
+	asked := time.Now()
 	id, err := d.identity(ctx, "comments", t)
 	if err != nil {
 		return noIdentity(t, err, c)
 	}
 	defer d.Pool.Release(id)
+	started := time.Now() // yield_after counts from here, not from the wait for the identity
+	if o := d.overtaken(ctx, t); o != nil {
+		return *o
+	}
+	if started.Sub(asked) > readMargin && d.readSince(ctx, t, sc) {
+		return alreadyRead() // by another task, while this one waited
+	}
 	if pl, err := d.ensureBootstrapped(ctx, id, sc.PageId, t.Lane, c); err != nil {
 		switch {
 		case pl != nil:
@@ -75,6 +91,8 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	if st.Cursor == "" {
 		st.Cursor = t.Cursor
 	}
+
+	d.stopWaiting(ctx, t, sc, st)
 
 	query := "comments"
 	// The read stops after comments older than watermark (a minute of
@@ -252,8 +270,11 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 			}
 			switch {
 			case grew > 0 && found < grew && !d.hotRest(t, prev.FullAt):
-				out.FollowUps = append(out.FollowUps, task.NewPost(t, fbv1.CrawlMode_CRAWL_MODE_RECRAWL, cloneScope(sc)))
-				c["recrawls_spawned"]++
+				whole := task.NewPost(t, fbv1.CrawlMode_CRAWL_MODE_RECRAWL, cloneScope(sc))
+				if d.joinWaiting(ctx, whole, "recrawl") == "" {
+					out.FollowUps = append(out.FollowUps, whole)
+					c["recrawls_spawned"]++
+				}
 			case t.Hot && known:
 				pc.Reported = min(pc.Reported, prev.Reported+found)
 			}
@@ -286,9 +307,10 @@ const readMargin = 2 * time.Second
 
 // readSince reports whether t has nothing left to bring: a read of the
 // post's comments began after t was queued, ended, and left nothing out. A
-// page's every run queues a post again while its comments wait to be read,
-// so the first of those tasks reads the post and the others end here,
-// without a session or a request (crawler.skip_read_posts).
+// page's every run queues a post again while its comments wait to be read
+// (unless the one waiting stands for them all: crawler.join_queued_posts), so
+// the first of those tasks reads the post and the others end here, without a
+// session or a request (crawler.skip_read_posts).
 //
 // Only a task that has not begun itself is asked, and never an on-demand
 // one. A task that reads the post whole needs a whole read since; one that
@@ -303,10 +325,17 @@ func (d *Deps) readSince(ctx context.Context, t *taskv1.Task, sc *taskv1.PostSco
 	if !ok || !pc.ThreadsComplete || pc.Left {
 		return false
 	}
-	queued := t.EnqueuedAt.AsTime().Add(readMargin).UnixMilli()
+	asked, reported := t.EnqueuedAt.AsTime(), sc.ReportedCommentCount
+	if w, ok := d.waiting(ctx, t); ok { // asked for again since
+		reported = max(reported, w.Count)
+		if w.At.After(asked) {
+			asked = w.At
+		}
+	}
+	queued := asked.Add(readMargin).UnixMilli()
 	switch {
 	case pc.FullBegan > queued:
-	case t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL && pc.Began > queued && sc.ReportedCommentCount <= pc.Covers:
+	case t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL && pc.Began > queued && reported <= pc.Covers:
 	default:
 		return false
 	}
@@ -316,9 +345,9 @@ func (d *Deps) readSince(ctx context.Context, t *taskv1.Task, sc *taskv1.PostSco
 	if st, _, err := d.Ckpt.Load(ctx, t.LineageId, t.Seq); err != nil || st.Pages != 0 || st.Cursor != "" {
 		return false
 	}
-	if sc.ReportedCommentCount > pc.Reported {
+	if reported > pc.Reported {
 		// Accounted for too: the page's next run must not take it for growth.
-		pc.Reported = sc.ReportedCommentCount
+		pc.Reported = reported
 		_ = d.Ckpt.SetPost(ctx, sc.PostId, pc)
 	}
 	return true
@@ -537,9 +566,6 @@ type ThreadStage struct{ D *Deps }
 
 func (s *ThreadStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	d := s.D
-	// yield_after counts from here: with the wait for an identity, the
-	// task stays well inside its lease (crawler.lease_ttl).
-	started := time.Now()
 	sc := t.GetThread()
 	c := map[string]int64{}
 	if sc == nil {
@@ -550,6 +576,10 @@ func (s *ThreadStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 		return noIdentity(t, err, c)
 	}
 	defer d.Pool.Release(id)
+	started := time.Now() // yield_after counts from here, not from the wait for the identity
+	if o := d.overtaken(ctx, t); o != nil {
+		return *o
+	}
 	if pl, err := d.ensureBootstrapped(ctx, id, sc.PageId, t.Lane, c); err != nil {
 		switch {
 		case pl != nil:

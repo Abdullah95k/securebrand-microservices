@@ -208,7 +208,7 @@ func pagesSeed(ctx context.Context, cfg *config.Config, args []string) error {
 		return err
 	}
 	defer producer.Close()
-	d := &dispatch.Dispatcher{DB: db, Jobs: jobs.New(rdb), Producer: producer, BaseURL: cfg.FB.BaseURL, NewPosts: cfg.Crawler.NewPosts}
+	d := &dispatch.Dispatcher{DB: db, Jobs: jobs.New(rdb), Producer: producer, BaseURL: cfg.FB.BaseURL, NewPosts: cfg.Crawler.NewPosts, JoinQueued: cfg.Crawler.JoinQueuedPosts}
 	opts := dispatch.SeedOptions{Interval: cfg.Scheduler.DefaultInterval}
 	if cfg.Pages.SeedBackfill {
 		opts.Backfill = task.DefaultLimits(cfg.Limits, true)

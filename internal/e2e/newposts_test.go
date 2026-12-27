@@ -23,7 +23,8 @@ func TestNewPostsBeforeTheBacklog(t *testing.T) {
 		MaxComments: 40, ReplyProbability: 0.3, MaxReplies: 6},
 		Config: func(c *config.Config) {
 			c.Crawler.NewPosts.Enabled = true
-			c.Scheduler.FirstRunWindow = 0 // one job a run
+			c.Scheduler.FirstRunWindow = 0    // one job a run
+			c.Crawler.JoinQueuedPosts = false // as what waited before that was built
 		}})
 	ctx := context.Background()
 	key := s.Key(t, api.ScopeAdmin)

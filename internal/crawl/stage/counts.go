@@ -27,7 +27,6 @@ import (
 // name it either: the API shows them, and which pages are hot is confidential
 // (D-088).
 func (d *Deps) lateCounts(ctx context.Context, t *taskv1.Task, sc *taskv1.PageScope) Outcome {
-	started := time.Now()
 	c := map[string]int64{}
 	if sc.PageId == 0 || sc.CountsFrom == nil {
 		return Outcome{Result: Fail, Reason: "counts task without its page or time"}
@@ -40,6 +39,10 @@ func (d *Deps) lateCounts(ctx context.Context, t *taskv1.Task, sc *taskv1.PageSc
 		return noIdentity(t, err, c)
 	}
 	defer d.Pool.Release(id)
+	started := time.Now()
+	if o := d.overtaken(ctx, t); o != nil {
+		return *o
+	}
 	if pl, err := d.ensureBootstrapped(ctx, id, sc.PageId, t.Lane, c); err != nil {
 		switch {
 		case pl != nil:

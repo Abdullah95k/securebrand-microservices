@@ -112,6 +112,11 @@ const (
 	Retry
 	// Fail: permanent failure; the task goes to the DLQ.
 	Fail
+	// Leave: the crawler stops and the task has done nothing yet; it keeps
+	// its place in its topic for the next one.
+	Leave
+	// Busy: another run reads the task's stream; the task comes back later.
+	Busy
 )
 
 // Outcome is what a stage returns to the worker.
@@ -138,11 +143,17 @@ func retry(t *taskv1.Task, cursor, delay, reason string, c map[string]int64) Out
 // noIdentity retries a task that got no identity. When every exit of its
 // tiers is cooling down behind its breaker (2m, doubling up to 30m), the
 // task waits 5 minutes; when the exits only pace their page loads (a new
-// identity starts with one), 30 seconds. Neither wait is held against the
-// task: short retries would dead-letter it before the exits come back.
+// identity starts with one) and it has waited crawler.session_wait for them,
+// 30 seconds. Neither wait is held against the task: short retries would
+// dead-letter it before the exits come back. A task whose wait ended because
+// the crawler stops, or lost its partition, stays where it is.
 func noIdentity(t *taskv1.Task, err error, c map[string]int64) Outcome {
 	var o Outcome
 	switch {
+	case errors.Is(err, context.Canceled):
+		return Outcome{Result: Leave, Counters: c}
+	case errors.Is(err, errStreamTaken):
+		return Outcome{Result: Busy, Counters: c}
 	case errors.Is(err, proxy.ErrTierOpen):
 		o = retry(t, "", "5m", "no identity: "+err.Error(), c)
 	case errors.Is(err, proxy.ErrExitsPaced):
@@ -160,14 +171,53 @@ type Stage interface {
 }
 
 // identity acquires an identity for a query class, on the tier tierFor
-// picks. With crawler.new_posts, on-demand work and the comments and replies
-// of new posts and of hot pages are the first in line for one.
+// picks. On-demand work is the first in line for one, then, with
+// crawler.new_posts, the comments and replies of new posts and of hot pages.
+// The task waits for one where it is (crawler.session_wait), without its
+// lease, unless the crawler stops.
 func (d *Deps) identity(ctx context.Context, class string, t *taskv1.Task) (*session.Identity, error) {
 	tier := d.tierFor(class, t.Stalls)
-	if np := d.Cfg.Crawler.NewPosts; np.Enabled && (t.Lane == taskv1.Lane_LANE_P0 || task.GoesFirst(t, np, d.now())) {
-		return d.Pool.AcquireFirst(ctx, tier)
+	acquire, line := d.Pool.Acquire, topics.LaneName(t.Lane)
+	switch {
+	case t.Lane == taskv1.Lane_LANE_P0:
+		acquire = d.Pool.AcquireOnDemand
+	case task.GoesFirst(t, d.Cfg.Crawler.NewPosts, d.now()):
+		acquire, line = d.Pool.AcquireFirst, "new"
 	}
-	return d.Pool.Acquire(ctx, tier)
+	lease := holdOf(ctx)
+	lease.drop(ctx)
+	wait, stop := kafka.UntilDrain(ctx)
+	defer stop()
+	asked := time.Now()
+	id, err := acquire(wait, tier)
+	got := "yes"
+	if err != nil {
+		got = "no"
+	}
+	metrics.SessionWait.WithLabelValues(stageNames[t.Kind], line, got).Observe(time.Since(asked).Seconds())
+	if err != nil {
+		return nil, err
+	}
+	if err := lease.retake(ctx); err != nil {
+		d.Pool.Release(id)
+		return nil, err
+	}
+	return id, nil
+}
+
+// overtaken ends a task that lost its reason while it waited for its
+// identity: its page was erased, or its job cancelled.
+func (d *Deps) overtaken(ctx context.Context, t *taskv1.Task) *Outcome {
+	var o Outcome
+	switch {
+	case d.pageErased(scopePage(t)):
+		o = done(map[string]int64{"pages_suppressed": 1})
+	case d.Jobs.Cancelled(ctx, t.JobId):
+		o = done(map[string]int64{"cancelled": 1})
+	default:
+		return nil
+	}
+	return &o
 }
 
 // topic is the topic t waits in (task.Topic).

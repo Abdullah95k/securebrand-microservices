@@ -41,9 +41,6 @@ const refreshHorizon = 72 * time.Hour
 
 func (s *PageStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	d := s.D
-	// yield_after counts from here: with the wait for an identity, the
-	// task stays well inside its lease (crawler.lease_ttl).
-	started := time.Now()
 	sc := t.GetPage()
 	c := map[string]int64{}
 	if sc == nil {
@@ -57,6 +54,10 @@ func (s *PageStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 		return noIdentity(t, err, c)
 	}
 	defer d.Pool.Release(id)
+	started := time.Now() // yield_after counts from here, not from the wait for the identity
+	if o := d.overtaken(ctx, t); o != nil {
+		return *o
+	}
 
 	st, _, err := d.Ckpt.Load(ctx, t.LineageId, t.Seq)
 	if err != nil {
@@ -267,9 +268,16 @@ timeline:
 			c["media_queued"] += n
 			if child, state := s.commentsTask(ctx, t, mode, p); child != nil {
 				// Not again when this job already collected the post (a
-				// refresh riding on the job).
+				// refresh riding on the job), nor while a task that would
+				// read it waits for its turn.
 				if collected, _ := d.Jobs.SetPost(ctx, t.JobId, p.PostId, created.Unix(), p.GetCommentCount(), jobs.PostPending); !collected {
-					children = append(children, child)
+					switch job := d.joinWaiting(ctx, child, "check"); job {
+					case "":
+						children = append(children, child)
+					case t.JobId: // the refresh: this job still counts on it
+					default:
+						_, _ = d.Jobs.SetPost(ctx, t.JobId, p.PostId, created.Unix(), p.GetCommentCount(), jobs.PostSkipped)
+					}
 				}
 			} else {
 				if collected, _ := d.Jobs.SetPost(ctx, t.JobId, p.PostId, created.Unix(), p.GetCommentCount(), state); !collected && state == jobs.PostComplete {

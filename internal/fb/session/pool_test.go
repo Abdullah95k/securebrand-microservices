@@ -534,6 +534,7 @@ func TestAcquireForPageLoadPicksAnExitThatCanLoad(t *testing.T) {
 	if !b.TakeReservation() {
 		t.Fatal("the new identity holds no page load")
 	}
+	b.tokens = htmlx.Tokens{LSD: "x"} // that page load brought them
 	pool.Release(b)
 	if c, _ := pool.Acquire(ctx, "isp"); c != b {
 		t.Fatal("plain Acquire no longer hands out the identity released last")
@@ -637,7 +638,7 @@ func TestAcquireFirstGoesBeforeTheOthers(t *testing.T) {
 			pool.mu.Lock()
 			l := *pool.line["isp"]
 			pool.mu.Unlock()
-			if l.first == first && l.rest == rest {
+			if len(l.first) == first && len(l.rest) == rest {
 				return
 			}
 			if time.Now().After(deadline) {
@@ -672,6 +673,7 @@ func TestAcquireFirstGoesBeforeTheOthers(t *testing.T) {
 	// A mention check waiting for an address that can load a page takes no
 	// part: it would hold up sessions it can't use.
 	id.TakeReservation()
+	id.tokens = htmlx.Tokens{LSD: "x"}
 	go func() { _, _ = pool.AcquireForPageLoad(ctx, "isp") }()
 	time.Sleep(20 * time.Millisecond)
 	ask(true, 4)

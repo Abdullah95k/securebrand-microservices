@@ -229,7 +229,8 @@ crawler:
   # Retries a task gets without its stream moving forward (a stream that
   # saves new pages between rate limits starts counting again), and in all.
   # Waits for proxy exits (every exit cooling down, or pacing its page
-  # loads; 30s or 5m each) count toward neither: max_waits bounds them.
+  # loads for longer than session_wait) count toward neither: max_waits
+  # bounds them.
   # Exhausted tasks go to the DLQ with reason max_attempts,
   # max_total_attempts or max_waits.
   max_attempts: 5
@@ -266,6 +267,19 @@ crawler:
   # (fbs_posts_already_read_total). Never for on-demand work, a post marked
   # incomplete, or one whose new count the read doesn't account for.
   skip_read_posts: true
+  # And it isn't queued again while the task of an earlier run still waits:
+  # the run leaves the count it saw with that task, which reads the post for
+  # both (fbs_posts_joined_total). The same for due refreshes. A post is
+  # queued again when the waiting task reads less (only what is new, where the
+  # whole post is due) or waits in the slower line (the page is hot now), and
+  # when that task's job was closed. false: every run queues it.
+  join_queued_posts: true
+  # How long a task waits for a session (all in use, and every exit pacing or
+  # resting its page loads) before it goes to the back of its line. It holds
+  # its slot meanwhile, and sessions are given in the order they were asked
+  # for (new_posts' lines first). At 30s, the least, a backlog of hours was
+  # read in no order: nine of ten retries were such waits.
+  session_wait: 30m
   # The sessions a stopped crawler left are shared: each crawler takes 16 as
   # it starts and then one for each task that waits for a session; one whose
   # stages use none (retry, and search without a source) takes none. false:
