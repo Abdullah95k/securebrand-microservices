@@ -79,6 +79,10 @@ var (
 	// Identities.
 	IdentityActive  = gaugeVec("identity_active", "Live identities in this pod.", "tier")
 	IdentityRetired = counterVec("identity_retired_total", "Retired identities by reason.", "tier", "reason")
+	// SessionShare and SessionsMoved are the sessions shared between the
+	// crawlers (crawler.share_sessions).
+	SessionShare  = gaugeVec("session_share", "Sessions this crawler has that can work now, could use, and gets as its part of all.", "tier", "what")
+	SessionsMoved = counterVec("sessions_moved_total", "Sessions passed between crawlers, by direction (given, taken).", "tier", "direction")
 	// IdentityRequests and IdentityAfterRest tell whether a rate limit falls
 	// on the session or on its exit, and whether waiting it out helps.
 	IdentityRequests  = histVec("identity_requests", "Requests an identity had made when it was retired, by reason.", []float64{1, 3, 10, 30, 100, 200, 400, 800, 1600, 3200}, "reason")

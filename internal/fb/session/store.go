@@ -27,6 +27,15 @@ type Store interface {
 	// TakeOrphans removes and returns the snapshots of crawlers other than
 	// self whose lease has ended. Each snapshot goes to one crawler.
 	TakeOrphans(ctx context.Context, self string) ([]Snapshot, error)
+
+	// Tell stores for ttl what owner has and needs, by tier, and returns
+	// what every crawler told lately, owner's own included, and how many
+	// given sessions of owner's tiers lie ready (Give).
+	Tell(ctx context.Context, owner string, needs map[string]Need, ttl time.Duration) (all map[string]map[string]Need, ready map[string]int, err error)
+	// Give leaves sessions of a tier for the crawlers that are short of
+	// them, and Take removes and returns at most n: each goes to one crawler.
+	Give(ctx context.Context, tier string, s []Saved) error
+	Take(ctx context.Context, tier string, n int) ([]Saved, error)
 }
 
 // Snapshot is what one crawler leaves for the next.
@@ -76,6 +85,9 @@ func (s *RedisStore) tag() string                  { return "{" + s.NS + "fbs:se
 func (s *RedisStore) ownersKey() string            { return s.tag() + ":owners" }
 func (s *RedisStore) snapKey(owner string) string  { return s.tag() + ":snap:" + owner }
 func (s *RedisStore) leaseKey(owner string) string { return s.tag() + ":lease:" + owner }
+func (s *RedisStore) needersKey() string           { return s.tag() + ":needers" }
+func (s *RedisStore) needKey(owner string) string  { return s.tag() + ":need:" + owner }
+func (s *RedisStore) givenKey(tier string) string  { return s.tag() + ":given:" + tier }
 
 func (s *RedisStore) Checkpoint(ctx context.Context, owner string, snap Snapshot, lease time.Duration) error {
 	b, err := json.Marshal(snap)
@@ -98,7 +110,7 @@ func (s *RedisStore) Checkpoint(ctx context.Context, owner string, snap Snapshot
 }
 
 func (s *RedisStore) Release(ctx context.Context, owner string) error {
-	return s.R.Del(ctx, s.leaseKey(owner)).Err()
+	return s.R.Del(ctx, s.leaseKey(owner), s.needKey(owner)).Err()
 }
 
 func (s *RedisStore) TakeOrphans(ctx context.Context, self string) ([]Snapshot, error) {
@@ -136,4 +148,79 @@ func (s *RedisStore) TakeOrphans(ctx context.Context, self string) ([]Snapshot, 
 		out = append(out, snap)
 	}
 	return out, nil
+}
+
+func (s *RedisStore) Tell(ctx context.Context, owner string, needs map[string]Need, ttl time.Duration) (map[string]map[string]Need, map[string]int, error) {
+	b, err := json.Marshal(needs)
+	if err != nil {
+		return nil, nil, err
+	}
+	var owners *redis.StringSliceCmd
+	given := map[string]*redis.IntCmd{}
+	if _, err := s.R.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.Set(ctx, s.needKey(owner), b, ttl)
+		p.SAdd(ctx, s.needersKey(), owner)
+		p.Expire(ctx, s.needersKey(), SavedSessionTTL)
+		owners = p.SMembers(ctx, s.needersKey())
+		for tier := range needs {
+			given[tier] = p.LLen(ctx, s.givenKey(tier))
+		}
+		return nil
+	}); err != nil {
+		return nil, nil, err
+	}
+	ready := map[string]int{}
+	for tier, n := range given {
+		ready[tier] = int(n.Val())
+	}
+	keys := make([]string, len(owners.Val()))
+	for i, o := range owners.Val() {
+		keys[i] = s.needKey(o)
+	}
+	vals, err := s.R.MGet(ctx, keys...).Result()
+	if err != nil {
+		return nil, nil, err
+	}
+	all := map[string]map[string]Need{}
+	for i, o := range owners.Val() {
+		var n map[string]Need
+		if v, ok := vals[i].(string); !ok {
+			_ = s.R.SRem(ctx, s.needersKey(), o).Err() // it stopped
+		} else if json.Unmarshal([]byte(v), &n) == nil {
+			all[o] = n
+		}
+	}
+	return all, ready, nil
+}
+
+func (s *RedisStore) Give(ctx context.Context, tier string, saved []Saved) error {
+	vals := make([]any, len(saved))
+	for i, v := range saved {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		vals[i] = b
+	}
+	_, err := s.R.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.RPush(ctx, s.givenKey(tier), vals...)
+		p.Expire(ctx, s.givenKey(tier), SavedSessionTTL)
+		return nil
+	})
+	return err
+}
+
+func (s *RedisStore) Take(ctx context.Context, tier string, n int) ([]Saved, error) {
+	vals, err := s.R.LPopCount(ctx, s.givenKey(tier), n).Result()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
+	var out []Saved
+	for _, v := range vals {
+		var sv Saved
+		if json.Unmarshal([]byte(v), &sv) == nil && time.Since(sv.SavedAt) <= SavedSessionTTL {
+			out = append(out, sv)
+		}
+	}
+	return out, err
 }

@@ -478,6 +478,10 @@ type Crawler struct {
 	// session, and one that uses none takes none. Off: the first crawler to
 	// look takes all it may hold.
 	ResumeByNeed bool `koanf:"resume_by_need"`
+	// ShareSessions evens out the sessions of the crawlers that read pages,
+	// posts and replies, all the time and not only at a restart. It needs
+	// ResumeByNeed.
+	ShareSessions bool `koanf:"share_sessions"`
 }
 
 // NewPosts puts the comments and replies of new posts, and of all posts of

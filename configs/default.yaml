@@ -285,6 +285,13 @@ crawler:
   # stages use none (retry, and search without a source) takes none. false:
   # the first crawler to look takes all it may hold, used or not.
   resume_by_need: true
+  # The crawlers that read pages, posts and replies share all sessions evenly,
+  # by what their tasks can use: each tells the others every 5 seconds what it
+  # has, and one with more than its part passes sessions on as its tasks
+  # finish with them. Without it, a restart can leave one of them nearly none
+  # for hours: new sessions come slowly, each with a page load. Needs
+  # resume_by_need.
+  share_sessions: true
 
 limits:            # defaults applied to jobs that do not override them
   max_age_days: 365

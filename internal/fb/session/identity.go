@@ -285,6 +285,26 @@ func (id *Identity) coolingDown() bool {
 	return time.Now().Before(id.cooldown)
 }
 
+// works reports whether id can send a request now: it has tokens and isn't
+// resting after a rate limit.
+func (id *Identity) works() bool {
+	id.mu.Lock()
+	defer id.mu.Unlock()
+	return id.retired == "" && id.tokens.Valid() && !time.Now().Before(id.cooldown)
+}
+
+// canMove reports whether another crawler can go on with id: it works, and
+// its last request did too. A saved session doesn't say what went wrong
+// before, so the other crawler would start its rests and counts again.
+func (id *Identity) canMove() bool {
+	if _, ok := id.saved(); !ok || !id.works() {
+		return false
+	}
+	id.mu.Lock()
+	defer id.mu.Unlock()
+	return id.consecBlocks == 0 && id.consecFails == 0 && id.consecSoft == 0
+}
+
 // saved returns id's session to keep across a restart: false when it is
 // retired, has no tokens, or is on a gateway (whose sticky session expires).
 func (id *Identity) saved() (Saved, bool) {
