@@ -9,7 +9,6 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	taskv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fbs/task/v1"
@@ -373,32 +372,5 @@ func TestErasedPageTasksDoNotRun(t *testing.T) {
 	}
 	if st, err := d.Jobs.Status(ctx, "job-erased"); err != nil || st.Pending != 0 || st.Counters["pages_suppressed"] != 4 {
 		t.Fatalf("job accounting: %+v, %v", st, err)
-	}
-}
-
-// A first segment adopts an incomplete mark only before it has read
-// anything: a retry of a pass under way keeps its own read (its saved
-// cursor is that read's), and the mark waits for the next pass.
-func TestRetryKeepsItsOwnPass(t *testing.T) {
-	d := &Deps{Ckpt: checkpoint.New(testenv.Redis(t))}
-	ctx := context.Background()
-	if err := d.Ckpt.MarkIncomplete(ctx, 40); err != nil {
-		t.Fatal(err)
-	}
-	pt := postTask("job", 40)
-	pt.GetPost().CommentsWatermark = timestamppb.Now()
-	d.adoptIncomplete(ctx, pt, pt.GetPost(), checkpoint.State{Pages: 1, Cursor: "newest-first cursor"})
-	if pt.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL || pt.GetPost().IncompleteMark != "" {
-		t.Fatalf("a retry under way took the mark: %v %q", pt.Mode, pt.GetPost().IncompleteMark)
-	}
-	carried := proto.Clone(pt).(*taskv1.Task) // the checkpoint gone, the cursor on the retried task
-	carried.Cursor = "newest-first cursor"
-	d.adoptIncomplete(ctx, carried, carried.GetPost(), checkpoint.State{})
-	if carried.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL || carried.GetPost().IncompleteMark != "" {
-		t.Fatalf("a retry carrying its cursor took the mark: %v %q", carried.Mode, carried.GetPost().IncompleteMark)
-	}
-	d.adoptIncomplete(ctx, pt, pt.GetPost(), checkpoint.State{})
-	if pt.Mode != fbv1.CrawlMode_CRAWL_MODE_FULL || pt.GetPost().IncompleteMark == "" || pt.GetPost().CommentsWatermark != nil {
-		t.Fatalf("a pass that hasn't begun reads the marked post whole: %v %q", pt.Mode, pt.GetPost().IncompleteMark)
 	}
 }

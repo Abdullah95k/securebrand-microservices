@@ -31,6 +31,10 @@ type State struct {
 	// Began is when the read of a post's comments sent its first request
 	// (unix ms; 0 = not known).
 	Began int64 `json:"began,omitempty"`
+	// Whole: the segment's task asked for what is new, and reads the post
+	// whole instead. A redelivered copy of the task still asks for what is
+	// new, but Cursor belongs to the whole read.
+	Whole bool `json:"whole,omitempty"`
 	// Counters of the pages this segment already read, so a retried or
 	// redelivered segment that resumes at Cursor reports them too.
 	Counters map[string]int64 `json:"counters,omitempty"`
@@ -218,8 +222,10 @@ type PostCache struct {
 	Reported        int64 `json:"reported"`
 	NewestComment   int64 `json:"newest_comment"`
 	ThreadsComplete bool  `json:"threads_complete"`
-	// ReadAt and FullAt are when its comments were last read, and last read
-	// whole (unix; 0 = not known).
+	// ReadAt and FullAt are when its comments were last read, and when a
+	// whole read of them last ended (unix; 0 = not known). A whole read ends
+	// at the last comment, at a wall, or at the cap of a scheduled job; one
+	// that ends at the cap of an on-demand job doesn't count.
 	ReadAt int64 `json:"read_at,omitempty"`
 	FullAt int64 `json:"full_at,omitempty"`
 	// Left: comments were left unread, or may have been, and no reading has
@@ -236,6 +242,11 @@ type PostCache struct {
 	FullBegan int64 `json:"full_began,omitempty"`
 	Covers    int64 `json:"covers,omitempty"`
 }
+
+// ReadToEnd reports whether a whole read of the post's comments ever ended.
+// Until one does, reads of what is new would leave out for good the older
+// comments that none has brought.
+func (pc PostCache) ReadToEnd() bool { return pc.FullAt > 0 }
 
 const cacheTTL = 45 * 24 * time.Hour
 

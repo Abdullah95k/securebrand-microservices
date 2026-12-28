@@ -140,7 +140,7 @@ func (s *CheckStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 		unclaim()
 		return s.wait(ctx, t, ref, sc.QueuedAt.AsTime(), noIdentity(t, err, c))
 	}
-	defer d.Pool.Release(id)
+	defer d.giveBack(ctx, id)
 	u, err := id.Base.Parse(task.RefPath(ref))
 	if err != nil {
 		unclaim()

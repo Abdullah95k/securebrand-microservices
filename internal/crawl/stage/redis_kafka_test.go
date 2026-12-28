@@ -103,7 +103,7 @@ func TestLostThreadMarksThePost(t *testing.T) {
 	page := task.NewPage("job1", taskv1.Lane_LANE_P1, fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL, "v:brand", 9, "", &taskv1.Limits{IncludeComments: true})
 	n := int64(5)
 	post := &fbv1.Post{PostId: 77, PageId: 9, CommentCount: &n, CreatedAt: timestamppb.Now()}
-	if err := d.Ckpt.SetPost(ctx, 77, checkpoint.PostCache{Reported: 5, NewestComment: time.Now().Unix(), ThreadsComplete: true}); err != nil {
+	if err := d.Ckpt.SetPost(ctx, 77, checkpoint.PostCache{Reported: 5, NewestComment: time.Now().Unix(), ThreadsComplete: true, FullAt: time.Now().Unix()}); err != nil {
 		t.Fatal(err)
 	}
 	skipped := func() bool {

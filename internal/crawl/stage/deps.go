@@ -205,6 +205,13 @@ func (d *Deps) identity(ctx context.Context, class string, t *taskv1.Task) (*ses
 	return id, nil
 }
 
+// giveBack returns the session a run has read with, and lets its stream go
+// first: the next in line can want the same stream, and would find it taken.
+func (d *Deps) giveBack(ctx context.Context, id *session.Identity) {
+	holdOf(ctx).drop(ctx)
+	d.Pool.Release(id)
+}
+
 // overtaken ends a task that lost its reason while it waited for its
 // identity: its page was erased, or its job cancelled.
 func (d *Deps) overtaken(ctx context.Context, t *taskv1.Task) *Outcome {
