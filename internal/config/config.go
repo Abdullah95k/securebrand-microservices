@@ -478,10 +478,11 @@ type Crawler struct {
 	// session, and one that uses none takes none. Off: the first crawler to
 	// look takes all it may hold.
 	ResumeByNeed bool `koanf:"resume_by_need"`
-	// ShareSessions evens out the sessions of the crawlers that read pages,
-	// posts and replies, all the time and not only at a restart. It needs
-	// ResumeByNeed.
-	ShareSessions bool `koanf:"share_sessions"`
+	// ShareSessions shares the sessions of the crawlers that read pages,
+	// posts and replies, all the time and not only at a restart, by
+	// SessionWeights (stage to weight, 1 when missing). It needs ResumeByNeed.
+	ShareSessions  bool           `koanf:"share_sessions"`
+	SessionWeights map[string]int `koanf:"session_weights"`
 }
 
 // NewPosts puts the comments and replies of new posts, and of all posts of
@@ -725,6 +726,11 @@ func (c *Config) Validate() error {
 	}
 	if d := c.Crawler.SessionWait; d < 0 || d > 2*time.Hour {
 		errs = append(errs, errors.New("crawler.session_wait must be 0 to 2h"))
+	}
+	for stage, w := range c.Crawler.SessionWeights {
+		if (stage != "page" && stage != "post" && stage != "thread") || w < 1 || w > 100 {
+			errs = append(errs, fmt.Errorf("crawler.session_weights: %s: %d must be page, post or thread with 1 to 100", stage, w))
+		}
 	}
 	if d := c.Scheduler.ReaperMaxAgeBackfill; d < 0 || d > 7*24*time.Hour {
 		errs = append(errs, errors.New("scheduler.reaper_max_age_backfill must be 0 to 168h (a job's state is kept that long)"))

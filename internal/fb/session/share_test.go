@@ -15,18 +15,26 @@ import (
 )
 
 func TestParts(t *testing.T) {
+	need := func(post, page, thread int) map[string]Need {
+		return map[string]Need{"post": {Need: post, Weight: 6}, "page": {Need: page, Weight: 1}, "thread": {Need: thread, Weight: 3}}
+	}
 	for _, c := range []struct {
-		needs map[string]int
+		name  string
+		all   map[string]Need
 		total int
 		want  map[string]int
 	}{
-		{map[string]int{"post": 240, "page": 240, "thread": 240}, 100, map[string]int{"page": 33, "post": 33, "thread": 34}},
-		{map[string]int{"post": 240, "page": 15, "thread": 240}, 101, map[string]int{"page": 15, "post": 43, "thread": 43}},
-		{map[string]int{"post": 10, "page": 0, "thread": 20}, 100, map[string]int{"page": 0, "post": 10, "thread": 20}},
-		{map[string]int{"post": 5}, 0, map[string]int{"post": 0}},
+		{"by weight", need(240, 240, 240), 100, map[string]int{"post": 60, "page": 10, "thread": 30}},
+		{"what one doesn't need", need(240, 2, 240), 47, map[string]int{"post": 30, "page": 2, "thread": 15}},
+		{"what two don't need", need(10, 240, 0), 100, map[string]int{"post": 10, "page": 90}},
+		{"one each", need(240, 240, 240), 3, map[string]int{"post": 1, "page": 1, "thread": 1}},
+		{"the heavier first", need(240, 240, 240), 2, map[string]int{"post": 1, "thread": 1}},
+		{"enough for all", need(3, 2, 1), 100, map[string]int{"post": 3, "page": 2, "thread": 1}},
+		{"none", need(5, 5, 5), 0, map[string]int{}},
+		{"an older version tells no weight", map[string]Need{"a": {Need: 9}, "b": {Need: 9, Weight: 1}, "c": {Need: 9, Weight: 2}}, 8, map[string]int{"a": 2, "b": 2, "c": 4}},
 	} {
-		if got := parts(c.needs, c.total); !maps.Equal(got, c.want) {
-			t.Errorf("%d for %v: %v, want %v", c.total, c.needs, got, c.want)
+		if got := parts(c.all, c.total); !maps.Equal(got, c.want) {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
 }
@@ -61,10 +69,10 @@ type sharer struct {
 	stop func()
 }
 
-func newSharer(t *testing.T, store Store, tasks int) *sharer {
+func newSharer(t *testing.T, store Store, tasks, weight int) *sharer {
 	t.Helper()
 	pool, _ := storePool(t, store, storeExits...)
-	pool.cfg.ResumeByNeed, pool.cfg.Share, pool.cfg.MaxPerTier, pool.cfg.Uses = true, true, 60, 60
+	pool.cfg.ResumeByNeed, pool.cfg.Share, pool.cfg.MaxPerTier, pool.cfg.Uses, pool.cfg.Weight = true, true, 60, 60, weight
 	pool.cfg.SessionWait = time.Minute
 	for range storeExits { // no exit has a page load left for a new session
 		id, err := pool.Acquire(context.Background(), "isp")
@@ -113,31 +121,31 @@ func look(t *testing.T, n int, all ...*sharer) {
 }
 
 // After a restart the first crawler to look has every session. The others get
-// their part while all work, no session is lost or used twice, and what one
-// no longer needs goes to those that do.
+// their part by weight while all work, no session is lost or used twice, and
+// what one no longer needs goes to those that do.
 func TestSessionsAreShared(t *testing.T) {
 	mr := miniredis.RunT(t)
 	store := &RedisStore{R: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
 	spare(t, store, 30, time.Now())
-	post := newSharer(t, store, 50)
-	look(t, 2, post)
-	if post.has() != 30 {
-		t.Fatalf("alone: %d of 30", post.has())
+	page := newSharer(t, store, 50, 1)
+	look(t, 2, page)
+	if page.has() != 30 {
+		t.Fatalf("alone: %d of 30", page.has())
 	}
-	thread, page := newSharer(t, store, 50), newSharer(t, store, 50)
-	look(t, 6, post, thread, page)
+	post, thread := newSharer(t, store, 50, 6), newSharer(t, store, 50, 3)
+	look(t, 8, page, post, thread)
 	near := func(s *sharer, want int) bool { return s.has() >= want-1 && s.has() <= want+1 }
-	if !near(post, 10) || !near(thread, 10) || !near(page, 10) {
-		t.Fatalf("post %d, thread %d, page %d, want 10 each", post.has(), thread.has(), page.has())
+	if !near(post, 18) || !near(thread, 9) || !near(page, 3) {
+		t.Fatalf("post %d, thread %d, page %d, want 18, 9 and 3", post.has(), thread.has(), page.has())
 	}
-	page.stop()
+	post.stop()
 	look(t, 3, post, thread, page)
-	if page.has() < 9 {
-		t.Fatalf("page passed its sessions on as soon as nothing waited: %d", page.has())
+	if post.has() < 17 {
+		t.Fatalf("post passed its sessions on as soon as nothing waited: %d", post.has())
 	}
 	look(t, needLooks+4, post, thread, page)
-	if page.has() > 1 || !near(post, 15) || !near(thread, 15) {
-		t.Fatalf("post %d, thread %d, page %d, want 15, 15 and none", post.has(), thread.has(), page.has())
+	if post.has() > 3 || !near(thread, 22) || !near(page, 7) {
+		t.Fatalf("post %d, thread %d, page %d, want none, 22 and 7", post.has(), thread.has(), page.has())
 	}
 	seen := map[string]int{}
 	for _, s := range []*sharer{post, thread, page} {
@@ -172,16 +180,16 @@ func TestSessionsAreShared(t *testing.T) {
 func TestSavedSessionsAreShared(t *testing.T) {
 	mr := miniredis.RunT(t)
 	store := &RedisStore{R: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
-	post, thread := newSharer(t, store, 50), newSharer(t, store, 50)
+	post, thread := newSharer(t, store, 50, 2), newSharer(t, store, 50, 1)
 	look(t, 1, post, thread)
 	spare(t, store, 30, time.Now())
 	look(t, 1, post)
-	if post.has() != 15 {
-		t.Fatalf("post took %d of 30, want its half", post.has())
+	if post.has() != 20 {
+		t.Fatalf("post took %d of 30, want its 20", post.has())
 	}
 	look(t, 1, thread)
-	if thread.has() != 15 {
-		t.Fatalf("thread took %d, want the other half", thread.has())
+	if thread.has() != 10 {
+		t.Fatalf("thread took %d, want the other 10", thread.has())
 	}
 }
 
@@ -191,7 +199,7 @@ func TestSessionsThatRestStay(t *testing.T) {
 	mr := miniredis.RunT(t)
 	store := &RedisStore{R: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
 	spare(t, store, 6, time.Now())
-	post := newSharer(t, store, 0)
+	post := newSharer(t, store, 0, 1)
 	if n, err := post.Resume(context.Background(), 6); n != 6 || err != nil {
 		t.Fatal(n, err)
 	}
@@ -203,7 +211,7 @@ func TestSessionsThatRestStay(t *testing.T) {
 			id.Record(detect.Transport)
 		}
 	}
-	thread := newSharer(t, store, 50)
+	thread := newSharer(t, store, 50, 1)
 	if n, _ := post.needs(); n["isp"].Have != 4 {
 		t.Fatalf("%+v, want 4 that can work", n)
 	}
@@ -249,6 +257,31 @@ func TestReleasedSessionsArePassedOn(t *testing.T) {
 	}
 }
 
+// Sessions that rest don't count toward what a crawler can use: one with few
+// slots would else stop taking any once it holds that many resting ones.
+func TestRestingSessionsLeaveRoom(t *testing.T) {
+	mr := miniredis.RunT(t)
+	store := &RedisStore{R: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
+	spare(t, store, 12, time.Now())
+	page := newSharer(t, store, 0, 1)
+	page.cfg.Uses, page.cfg.MaxPerTier = 4, 10
+	if n, err := page.Resume(context.Background(), 12); n != 4 || err != nil {
+		t.Fatal(n, err)
+	}
+	for _, id := range page.idle["isp"] {
+		id.Record(detect.RateLimited)
+	}
+	if n, err := page.Resume(context.Background(), 12); n != 4 || err != nil {
+		t.Fatalf("%d more (%v), want 4 for its 4 slots", n, err)
+	}
+	for _, id := range page.idle["isp"] {
+		id.Record(detect.RateLimited)
+	}
+	if n, err := page.Resume(context.Background(), 12); n != 2 || err != nil {
+		t.Fatalf("%d more (%v), want 2 up to the cap", n, err)
+	}
+}
+
 // A crawler that dies after it passed sessions on leaves only those it kept.
 // While Valkey is away, none leaves.
 func TestPassedOnOnce(t *testing.T) {
@@ -256,7 +289,7 @@ func TestPassedOnOnce(t *testing.T) {
 	store := &RedisStore{R: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
 	ctx := context.Background()
 	spare(t, store, 6, time.Now())
-	post := newSharer(t, store, 0)
+	post := newSharer(t, store, 0, 1)
 	if n, err := post.Resume(ctx, 6); n != 6 || err != nil {
 		t.Fatal(n, err)
 	}

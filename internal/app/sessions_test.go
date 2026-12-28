@@ -44,6 +44,14 @@ func TestSharesSessions(t *testing.T) {
 			t.Errorf("%q: %v, want %v", stage, got, want)
 		}
 	}
+	for _, c := range []struct {
+		stages []string
+		want   int
+	}{{[]string{"page"}, 1}, {[]string{" post"}, 8}, {[]string{"thread"}, 3}, {[]string{"page", "post", "thread", "retry"}, 12}, {[]string{"check"}, 0}} {
+		if got := sessionWeight(cfg, c.stages); got != c.want {
+			t.Errorf("weight of %v: %d, want %d", c.stages, got, c.want)
+		}
+	}
 	cfg.Crawler.ShareSessions = false
 	if sharesSessions(cfg, []string{"post"}) {
 		t.Error("switched off, and it shares")

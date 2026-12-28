@@ -36,9 +36,11 @@ type PoolConfig struct {
 	// ResumeByNeed makes RunResume take a session only for a task that waits
 	// for one, instead of everything a stopped crawler left.
 	ResumeByNeed bool
-	// Share makes RunResume keep an even part of all sessions, of those
-	// stopped crawlers left and of those at work: see share.
-	Share bool
+	// Share makes RunResume keep this crawler's part of all sessions, of
+	// those stopped crawlers left and of those at work: see share. Weight is
+	// how much of them it gets against the others' weights (0 = 1).
+	Share  bool
+	Weight int
 	// PacedWait is how long Acquire waits for an identity of the tier when no
 	// exit can start a new one (they pace or back off their page loads)
 	// before it gives up (default 30s).
@@ -491,6 +493,7 @@ func (p *Pool) resume(ctx context.Context, snaps []Snapshot, quota func(tier str
 	for _, snap := range snaps {
 		p.proxies.RestorePageGate(snap.Exits)
 		added, left := p.resumeSessions(snap.Sessions, quota)
+		metrics.Bootstraps.WithLabelValues("resumed", "ok").Add(float64(added))
 		total += added
 		if len(left) > 0 {
 			err = errors.Join(err, p.putBack(ctx, snap, left))
@@ -541,13 +544,21 @@ func (p *Pool) HandOver(ctx context.Context, ids []*Identity, reason string) int
 	return len(snap.Sessions)
 }
 
-// room is how many more identities of tier Resume may add; p.mu is held.
+// room is how many more identities of tier Resume may add; p.mu is held. One
+// resting after a rate limit serves no task, so it doesn't count toward Uses:
+// a crawler with few slots would else soon hold only such ones.
 func (p *Pool) room(tier string) int {
-	most := p.cfg.MaxPerTier
+	n := p.cfg.MaxPerTier - p.live[tier]
 	if p.cfg.Uses > 0 {
-		most = min(most, p.cfg.Uses)
+		at := p.live[tier]
+		for id := range p.all {
+			if id.Endpoint.Tier == tier && id.coolingDown() {
+				at--
+			}
+		}
+		n = min(n, p.cfg.Uses-at)
 	}
-	return max(0, most-p.live[tier])
+	return max(0, n)
 }
 
 // resumeSessions adds the saved sessions to the pool, as many as quota (see
@@ -569,7 +580,6 @@ func (p *Pool) resumeSessions(saved []Saved, quota func(tier string) *int) (adde
 		p.mu.Lock()
 		p.add(id)
 		p.mu.Unlock()
-		metrics.Bootstraps.WithLabelValues("resumed", "ok").Inc()
 		added++
 		*n--
 	}
@@ -597,7 +607,7 @@ func (p *Pool) wanted() int {
 // RunResume resumes, every interval, what crawlers that stopped after this
 // one started left behind: a rolling update starts the new pod first, and
 // a crawler that died frees its last checkpoint only when its lease ends.
-// With Share it also evens out the sessions at work.
+// With Share it also shares the sessions at work.
 func (p *Pool) RunResume(ctx context.Context, interval time.Duration) error {
 	if p.cfg.Store == nil {
 		return nil
