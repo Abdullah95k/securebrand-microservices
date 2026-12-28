@@ -55,7 +55,7 @@ func (s *SearchStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	if err != nil {
 		return noIdentity(t, err, c)
 	}
-	defer d.Pool.Release(id)
+	defer d.giveBack(ctx, id)
 	results, err := s.Source(id).Search(ctx, sc.Term, sc.Since.AsTime())
 	switch {
 	case errors.Is(err, discovery.ErrSearchNotAvailable):

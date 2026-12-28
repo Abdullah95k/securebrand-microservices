@@ -38,7 +38,7 @@ func (d *Deps) lateCounts(ctx context.Context, t *taskv1.Task, sc *taskv1.PageSc
 	if err != nil {
 		return noIdentity(t, err, c)
 	}
-	defer d.Pool.Release(id)
+	defer d.giveBack(ctx, id)
 	started := time.Now()
 	if o := d.overtaken(ctx, t); o != nil {
 		return *o

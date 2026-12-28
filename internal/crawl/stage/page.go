@@ -53,7 +53,7 @@ func (s *PageStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	if err != nil {
 		return noIdentity(t, err, c)
 	}
-	defer d.Pool.Release(id)
+	defer d.giveBack(ctx, id)
 	started := time.Now() // yield_after counts from here, not from the wait for the identity
 	if o := d.overtaken(ctx, t); o != nil {
 		return *o
@@ -415,7 +415,9 @@ func (s *PageStage) commentsTask(ctx context.Context, t *taskv1.Task, mode fbv1.
 	}
 	cmode := fbv1.CrawlMode_CRAWL_MODE_FULL
 	if mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
-		if prev, ok := s.D.Ckpt.GetPost(ctx, p.PostId); ok {
+		// A post no whole read of which ever ended is read whole, like one
+		// never read.
+		if prev, ok := s.D.Ckpt.GetPost(ctx, p.PostId); ok && (prev.ReadToEnd() || t.Lane == taskv1.Lane_LANE_P0) {
 			// A post one of whose reply threads was lost is never skipped;
 			// PostStage reads it whole.
 			if reported <= prev.Reported && prev.ThreadsComplete && s.D.Ckpt.Incomplete(ctx, p.PostId) == "" {

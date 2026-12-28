@@ -64,7 +64,7 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 	if err != nil {
 		return noIdentity(t, err, c)
 	}
-	defer d.Pool.Release(id)
+	defer d.giveBack(ctx, id)
 	started := time.Now() // yield_after counts from here, not from the wait for the identity
 	if o := d.overtaken(ctx, t); o != nil {
 		return *o
@@ -86,7 +86,7 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 	if err != nil {
 		return retry(t, "", "30s", "checkpoint: "+err.Error(), c)
 	}
-	d.adoptIncomplete(ctx, t, sc, st)
+	d.readWhole(ctx, t, sc, &st, c)
 	st.Resume(c)
 	if st.Cursor == "" {
 		st.Cursor = t.Cursor
@@ -244,7 +244,7 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 		}
 		pc := checkpoint.PostCache{Reported: sc.ReportedCommentCount, NewestComment: newest, ThreadsComplete: !truncated,
 			ReadAt: d.now().Unix(), FullAt: prev.FullAt, Left: truncated || capped, Answered: reported}
-		if t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
+		if t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL && (!capped || t.Lane != taskv1.Lane_LANE_P0) {
 			pc.FullAt = pc.ReadAt
 		}
 		if sc.IncompleteMark != "" && exhausted && !truncated && t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
@@ -539,15 +539,29 @@ func threadTasks(ctx context.Context, d *Deps, t *taskv1.Task, refs []parse.Thre
 	return out
 }
 
-// adoptIncomplete makes a pass over a post one of whose reply threads was
-// lost since its last pass read it whole, whoever planned the pass: a
-// newest-first read would never reach that old comment again. The pass
-// keeps the mark it began with (continuations and retries carry it) and
-// clears it once it has read the post whole. A retry of a pass already
-// under way (st, its checkpoint, has progress) doesn't take a mark set
-// meanwhile: its saved cursor belongs to its own read, and the threads it
-// spawned are done for this job, so the mark is left for the next pass.
-func (d *Deps) adoptIncomplete(ctx context.Context, t *taskv1.Task, sc *taskv1.PostScope, st checkpoint.State) {
+// readWhole makes a pass that would take only what is new read the post
+// whole, whoever planned it, when a newest-first read would never reach what
+// is missing:
+//
+//   - One of the post's reply threads was lost since its last pass. The pass
+//     keeps the mark it began with (continuations and retries carry it) and
+//     clears it once it has read the post whole.
+//   - No whole read of the post ever ended: the rest of it was lost in a
+//     queue, with some comments stored. An on-demand pass stays as asked.
+//
+// A retry of a pass already under way (st, its checkpoint, has progress)
+// takes neither: its saved cursor belongs to its own read, and the threads it
+// spawned are done for this job, so a mark set meanwhile is left for the next
+// pass.
+func (d *Deps) readWhole(ctx context.Context, t *taskv1.Task, sc *taskv1.PostScope, st *checkpoint.State, c map[string]int64) {
+	whole := func() {
+		if t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
+			t.Mode, sc.CommentsWatermark, st.Whole = fbv1.CrawlMode_CRAWL_MODE_FULL, nil, true
+		}
+	}
+	if st.Whole {
+		whole() // a redelivered task: its read goes on as it began
+	}
 	// A retry carries its cursor on the task too (the checkpoint may be
 	// gone: a failed save, its TTL).
 	if t.Seq != 0 || sc.IncompleteMark != "" || st.Pages != 0 || st.Cursor != "" || t.Cursor != "" {
@@ -555,9 +569,16 @@ func (d *Deps) adoptIncomplete(ctx context.Context, t *taskv1.Task, sc *taskv1.P
 	}
 	if mark := d.Ckpt.Incomplete(ctx, sc.PostId); mark != "" {
 		sc.IncompleteMark = mark
-		if t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
-			t.Mode, sc.CommentsWatermark = fbv1.CrawlMode_CRAWL_MODE_FULL, nil
-		}
+		whole()
+		return
+	}
+	if t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL || t.Lane == taskv1.Lane_LANE_P0 {
+		return
+	}
+	if pc, _ := d.Ckpt.GetPost(ctx, sc.PostId); !pc.ReadToEnd() {
+		whole()
+		c["posts_unfinished"]++
+		metrics.PostsUnfinished.WithLabelValues(topics.LaneName(t.Lane)).Inc()
 	}
 }
 
@@ -575,7 +596,7 @@ func (s *ThreadStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	if err != nil {
 		return noIdentity(t, err, c)
 	}
-	defer d.Pool.Release(id)
+	defer d.giveBack(ctx, id)
 	started := time.Now() // yield_after counts from here, not from the wait for the identity
 	if o := d.overtaken(ctx, t); o != nil {
 		return *o
