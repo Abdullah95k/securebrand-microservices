@@ -119,7 +119,7 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 		MaxPerTier: max(16, slots*len(cfg.Crawler.Stages)*13/10),
 		Store:      &session.RedisStore{R: rdb, NS: cfg.Kafka.TopicPrefix},
 		Uses:       uses, ResumeByNeed: cfg.Crawler.ResumeByNeed, SessionWait: cfg.Crawler.SessionWait,
-		Share: sharesSessions(cfg, stages),
+		Share: sharesSessions(cfg, stages), Weight: sessionWeight(cfg, stages),
 	}, proxies, fps, o.DoerFactory)
 	if err != nil {
 		return nil, err
@@ -368,6 +368,16 @@ func sharesSessions(cfg *config.Config, stages []string) bool {
 		}
 		return false
 	})
+}
+
+// sessionWeight is the weight of a crawler running stages when sessions are
+// shared.
+func sessionWeight(cfg *config.Config, stages []string) int {
+	n := 0
+	for _, s := range stages {
+		n += cfg.Crawler.SessionWeights[strings.TrimSpace(s)]
+	}
+	return n
 }
 
 // sessionUses is how many sessions a crawler running stages can use at

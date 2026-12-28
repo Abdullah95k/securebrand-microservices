@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
@@ -16,8 +15,10 @@ import (
 // without for hours while another holds three times its part (28 December:
 // posts 146, replies 4). Every look, each crawler tells the others what it
 // has and what its tasks could use, and all work out the same parts from
-// that. One with less than its part takes what lies ready; one with more
-// passes sessions on as its tasks finish with them.
+// that, by weight (PoolConfig.Weight): sessions on the same exit share its
+// pace, so what one crawler gets, another doesn't. One with less than its part
+// takes what lies ready; one with more passes sessions on as its tasks finish
+// with them.
 
 const (
 	// shareTTL is how long what a crawler told counts: one that stopped
@@ -35,26 +36,38 @@ type Need struct {
 	Have int `json:"have"`
 	// Need is one for each task that reads or waits for a session.
 	Need int `json:"need"`
+	// Weight is the crawler's PoolConfig.Weight; 0, from an older version, is 1.
+	Weight int `json:"weight,omitempty"`
 }
 
-// parts shares total sessions between crawlers by what they need: evenly,
-// and what one doesn't need goes to the others. Every crawler gets the same
-// answer from the same figures.
-func parts(needs map[string]int, total int) map[string]int {
-	owners := make([]string, 0, len(needs))
-	for o := range needs {
-		owners = append(owners, o)
-	}
-	slices.SortFunc(owners, func(a, b string) int {
-		if needs[a] != needs[b] {
-			return needs[a] - needs[b]
+// parts shares total sessions between crawlers by weight: each next one goes
+// to the crawler with the fewest for its weight, so that each has at least
+// one, and none gets more than it needs. Every crawler gets the same answer
+// from the same figures.
+func parts(all map[string]Need, total int) map[string]int {
+	out := make(map[string]int, len(all))
+	// before reports whether a gets the next session rather than b.
+	before := func(a, b string) bool {
+		wa, wb := max(1, all[a].Weight), max(1, all[b].Weight)
+		if x, y := out[a]*wb, out[b]*wa; x != y {
+			return x < y
 		}
-		return strings.Compare(a, b)
-	})
-	out := make(map[string]int, len(owners))
-	for i, o := range owners {
-		out[o] = min(needs[o], total/(len(owners)-i))
-		total -= out[o]
+		if wa != wb {
+			return wa > wb
+		}
+		return a < b
+	}
+	for ; total > 0; total-- {
+		next, found := "", false
+		for o, n := range all {
+			if out[o] < n.Need && (!found || before(o, next)) {
+				next, found = o, true
+			}
+		}
+		if !found {
+			break
+		}
+		out[next]++
 	}
 	return out
 }
@@ -106,13 +119,12 @@ func (p *Pool) share(ctx context.Context) error {
 	all, part := map[string]map[string]Need{}, map[string]map[string]int{}
 	for tier, m := range mine {
 		all[tier] = map[string]Need{}
-		needs, total := map[string]int{}, ready[tier]+orphans[tier]
+		total := ready[tier] + orphans[tier]
 		for o, byTier := range told {
-			n := byTier[tier]
-			all[tier][o], needs[o] = n, n.Need
-			total += n.Have
+			all[tier][o] = byTier[tier]
+			total += byTier[tier].Have
 		}
-		part[tier] = parts(needs, total)
+		part[tier] = parts(all[tier], total)
 		n := max(0, min(waiting[tier], part[tier][p.owner]-m.Have))
 		want[tier], lack[tier] = &n, n
 		for what, v := range map[string]int{"have": m.Have, "need": m.Need, "part": part[tier][p.owner]} {
@@ -139,7 +151,8 @@ func (p *Pool) share(ctx context.Context) error {
 			pass[tier] = passOn(p.owner, all[tier], part[tier], ready[tier]+orphans[tier])
 		}
 		if n := lack[tier] - *want[tier]; n > 0 {
-			mine[tier], took = Need{Have: m.Have + n, Need: m.Need}, true
+			m.Have += n
+			mine[tier], took = m, true
 		}
 	}
 	p.setPassOn(pass)
@@ -163,19 +176,19 @@ func (p *Pool) needs() (needs map[string]Need, waiting map[string]int) {
 	for tier, l := range p.line {
 		tiers[tier] = len(l.first) + len(l.rest)
 	}
+	have := map[string]int{}
+	for id := range p.all {
+		if id.works() {
+			have[id.Endpoint.Tier]++
+		}
+	}
 	for tier, w := range tiers {
 		now := p.live[tier] - len(p.idle[tier]) + w
 		seen := append(p.needed[tier], now)
 		seen = seen[max(0, len(seen)-needLooks):]
 		p.needed[tier] = seen
-		needs[tier] = Need{Need: min(slices.Max(seen), p.room(tier)+p.live[tier])}
 		waiting[tier] = min(w, p.room(tier))
-	}
-	for id := range p.all {
-		if n, ok := needs[id.Endpoint.Tier]; ok && id.works() {
-			n.Have++
-			needs[id.Endpoint.Tier] = n
-		}
+		needs[tier] = Need{Have: have[tier], Need: min(slices.Max(seen), have[tier]+p.room(tier)), Weight: p.cfg.Weight}
 	}
 	return needs, waiting
 }
