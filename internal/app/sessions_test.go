@@ -32,3 +32,20 @@ func TestSessionUses(t *testing.T) {
 		t.Errorf("fixed slots: %d", got)
 	}
 }
+
+// The crawlers that read share their sessions, unless it is switched off.
+func TestSharesSessions(t *testing.T) {
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for stage, want := range map[string]bool{"page": true, " post": true, "thread": true, "retry": false, "search": false, "check": false} {
+		if got := sharesSessions(cfg, []string{stage}); got != want {
+			t.Errorf("%q: %v, want %v", stage, got, want)
+		}
+	}
+	cfg.Crawler.ShareSessions = false
+	if sharesSessions(cfg, []string{"post"}) {
+		t.Error("switched off, and it shares")
+	}
+}

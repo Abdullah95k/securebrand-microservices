@@ -36,6 +36,9 @@ type PoolConfig struct {
 	// ResumeByNeed makes RunResume take a session only for a task that waits
 	// for one, instead of everything a stopped crawler left.
 	ResumeByNeed bool
+	// Share makes RunResume keep an even part of all sessions, of those
+	// stopped crawlers left and of those at work: see share.
+	Share bool
 	// PacedWait is how long Acquire waits for an identity of the tier when no
 	// exit can start a new one (they pace or back off their page loads)
 	// before it gives up (default 30s).
@@ -62,8 +65,11 @@ type Pool struct {
 	fps     map[string]Fingerprint
 	newDoer DoerFactory
 
-	// owner names this pool's snapshots in the store (Checkpoint).
-	owner string
+	// owner names this pool's snapshots in the store (Checkpoint). saving is
+	// held while one is taken and stored, so that an older one never
+	// replaces a newer.
+	owner  string
+	saving sync.Mutex
 
 	mu   sync.Mutex
 	cond *sync.Cond
@@ -71,6 +77,13 @@ type Pool struct {
 	live map[string]int
 	line map[string]*line       // by tier
 	all  map[*Identity]struct{} // every live identity, idle or in use
+
+	// For share, by tier: the need at the last looks, and how many sessions
+	// still leave for other crawlers. leaving are those set aside for them,
+	// neither idle nor in use.
+	needed  map[string][]int
+	passOn  map[string]int
+	leaving []*Identity
 }
 
 func NewPool(cfg PoolConfig, proxies *proxy.Pool, fps map[string]Fingerprint, f DoerFactory) (*Pool, error) {
@@ -94,7 +107,8 @@ func NewPool(cfg PoolConfig, proxies *proxy.Pool, fps map[string]Fingerprint, f 
 		cfg.SessionWait = 0
 	}
 	p := &Pool{cfg: cfg, base: base, proxies: proxies, fps: fps, newDoer: f, owner: "crawler-" + randAlnum(10),
-		idle: map[string][]*Identity{}, live: map[string]int{}, line: map[string]*line{}, all: map[*Identity]struct{}{}}
+		idle: map[string][]*Identity{}, live: map[string]int{}, line: map[string]*line{}, all: map[*Identity]struct{}{},
+		needed: map[string][]int{}, passOn: map[string]int{}}
 	p.cond = sync.NewCond(&p.mu)
 	return p, nil
 }
@@ -238,9 +252,7 @@ func (p *Pool) acquire(ctx context.Context, tier string, w *waiter, usable func(
 				// Its exit bucket is cooling down: retire rather than reuse.
 				list = append(list[:i], list[i+1:]...)
 				p.idle[tier] = list
-				p.live[tier]--
-				delete(p.all, id)
-				metrics.IdentityActive.WithLabelValues(tier).Set(float64(p.live[tier]))
+				p.drop(id)
 				metrics.IdentityRetired.WithLabelValues(tier, "breaker").Inc()
 				metrics.IdentityRequests.WithLabelValues("breaker").Observe(float64(id.served()))
 				go id.Doer.Close()
@@ -316,13 +328,16 @@ func (p *Pool) Release(id *Identity) {
 	defer p.mu.Unlock()
 	defer p.cond.Broadcast()
 	if reason := id.RetireReason(); reason != "" {
-		p.live[tier]--
-		delete(p.all, id)
-		metrics.IdentityActive.WithLabelValues(tier).Set(float64(p.live[tier]))
+		p.drop(id)
 		metrics.IdentityRetired.WithLabelValues(tier, reason).Inc()
 		metrics.IdentityRequests.WithLabelValues(reason).Observe(float64(id.served()))
 		slog.Debug("session: identity retired", "identity", id.ID, "tier", tier, "reason", reason)
 		go id.Doer.Close()
+		return
+	}
+	if p.passOn[tier] > 0 && id.canMove() {
+		p.passOn[tier]--
+		p.leaving = append(p.leaving, id)
 		return
 	}
 	p.idle[tier] = append(p.idle[tier], id)
@@ -398,6 +413,8 @@ func (p *Pool) Checkpoint(ctx context.Context) (int, error) {
 	if p.cfg.Store == nil {
 		return 0, nil
 	}
+	p.saving.Lock()
+	defer p.saving.Unlock()
 	snap := p.snapshot(false)
 	return len(snap.Sessions), p.cfg.Store.Checkpoint(ctx, p.owner, snap, checkpointLease)
 }
@@ -436,7 +453,7 @@ func (p *Pool) Save(ctx context.Context) (int, error) {
 	for id := range p.all {
 		ids = append(ids, id)
 	}
-	p.idle, p.live, p.all = map[string][]*Identity{}, map[string]int{}, map[*Identity]struct{}{}
+	p.idle, p.live, p.all, p.leaving = map[string][]*Identity{}, map[string]int{}, map[*Identity]struct{}{}, nil
 	p.mu.Unlock()
 	err := p.cfg.Store.Checkpoint(ctx, p.owner, snap, checkpointLease)
 	if err == nil {
@@ -464,10 +481,16 @@ func (p *Pool) Resume(ctx context.Context, n int) (int, error) {
 		return 0, nil
 	}
 	snaps, err := p.cfg.Store.TakeOrphans(ctx, p.owner)
-	total := 0
+	total, rerr := p.resume(ctx, snaps, func(string) *int { return &n })
+	return total, errors.Join(err, rerr)
+}
+
+// resume is Resume for snapshots taken from the store; quota is how many
+// more sessions of a tier to add, counted down as they are.
+func (p *Pool) resume(ctx context.Context, snaps []Snapshot, quota func(tier string) *int) (total int, err error) {
 	for _, snap := range snaps {
 		p.proxies.RestorePageGate(snap.Exits)
-		added, left := p.resumeSessions(snap.Sessions, n-total)
+		added, left := p.resumeSessions(snap.Sessions, quota)
 		total += added
 		if len(left) > 0 {
 			err = errors.Join(err, p.putBack(ctx, snap, left))
@@ -527,12 +550,13 @@ func (p *Pool) room(tier string) int {
 	return max(0, most-p.live[tier])
 }
 
-// resumeSessions adds at most n of the saved sessions to the pool and
-// returns how many, and those left for want of room.
-func (p *Pool) resumeSessions(saved []Saved, n int) (added int, left []Saved) {
+// resumeSessions adds the saved sessions to the pool, as many as quota (see
+// resume) and the room allow, and returns how many, and those left.
+func (p *Pool) resumeSessions(saved []Saved, quota func(tier string) *int) (added int, left []Saved) {
 	for _, s := range saved {
+		n := quota(s.Tier)
 		p.mu.Lock()
-		full := added >= n || p.room(s.Tier) == 0
+		full := n == nil || *n <= 0 || p.room(s.Tier) == 0
 		p.mu.Unlock()
 		if full {
 			left = append(left, s)
@@ -543,14 +567,11 @@ func (p *Pool) resumeSessions(saved []Saved, n int) (added int, left []Saved) {
 			continue
 		}
 		p.mu.Lock()
-		p.live[s.Tier]++
-		p.idle[s.Tier] = append(p.idle[s.Tier], id)
-		p.all[id] = struct{}{}
-		metrics.IdentityActive.WithLabelValues(s.Tier).Set(float64(p.live[s.Tier]))
-		p.cond.Broadcast()
+		p.add(id)
 		p.mu.Unlock()
 		metrics.Bootstraps.WithLabelValues("resumed", "ok").Inc()
 		added++
+		*n--
 	}
 	if dropped := len(saved) - added - len(left); dropped > 0 {
 		metrics.Bootstraps.WithLabelValues("resumed", "dropped").Add(float64(dropped))
@@ -576,6 +597,7 @@ func (p *Pool) wanted() int {
 // RunResume resumes, every interval, what crawlers that stopped after this
 // one started left behind: a rolling update starts the new pod first, and
 // a crawler that died frees its last checkpoint only when its lease ends.
+// With Share it also evens out the sessions at work.
 func (p *Pool) RunResume(ctx context.Context, interval time.Duration) error {
 	if p.cfg.Store == nil {
 		return nil
@@ -587,7 +609,11 @@ func (p *Pool) RunResume(ctx context.Context, interval time.Duration) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.C:
-			if n, err := p.Resume(ctx, p.wanted()); err != nil && ctx.Err() == nil {
+			if p.cfg.Share {
+				if err := p.share(ctx); err != nil && ctx.Err() == nil {
+					slog.Warn("session: sessions not shared with the other crawlers", "err", err)
+				}
+			} else if n, err := p.Resume(ctx, p.wanted()); err != nil && ctx.Err() == nil {
 				slog.Warn("session: saved sessions not resumed", "resumed", n, "err", err)
 			}
 		}
