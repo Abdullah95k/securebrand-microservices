@@ -113,6 +113,18 @@ func (e *Emitter) Post(ctx context.Context, b *kafka.Batch, src Source, p *fbv1.
 	return b.AddProto(ctx, topics.PostMetrics, key, m)
 }
 
+// PostStatus publishes that a stored post can't be read any more, or can
+// again: a Post with its keys, the status and since when, and nothing else.
+func (e *Emitter) PostStatus(ctx context.Context, b *kafka.Batch, src Source, p *fbv1.Post, status fbv1.PostStatus, since time.Time) error {
+	if e.PageErased(p.PageId) {
+		return nil
+	}
+	s := &fbv1.Post{PostId: p.PostId, PageId: p.PageId, CreatedAt: p.CreatedAt, Status: status, StatusOnly: true, StatusSince: timestamppb.New(since)}
+	key := strconv.FormatInt(p.PostId, 10)
+	e.stamp(src, "post-status:"+key, s, func(o *fbv1.Observation) { s.Obs = o })
+	return b.AddProto(ctx, topics.Post, key, s)
+}
+
 // Comment applies privacy rules and publishes a comment. It returns false
 // when the comment was redacted (its media must not be downloaded): a
 // comment of a page erased before D-098 is not published at all, as its

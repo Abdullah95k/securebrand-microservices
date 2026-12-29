@@ -40,6 +40,8 @@ func ScopeKey(t *taskv1.Task) string {
 		return "post:" + strconv.FormatInt(s.Post.PostId, 10)
 	case *taskv1.Task_Thread:
 		return "thread:" + strconv.FormatInt(s.Thread.CommentId, 10)
+	case *taskv1.Task_Missing:
+		return "missing:" + strconv.FormatInt(s.Missing.PageId, 10) + ":" + strconv.FormatInt(s.Missing.FromPost, 10)
 	case *taskv1.Task_Media:
 		return "media:" + s.Media.GetMedia().GetMediaId()
 	case *taskv1.Task_Search:
@@ -57,6 +59,8 @@ func ScopeKey(t *taskv1.Task) string {
 // GoesFirst reports whether t goes before the rest of the scheduled lane
 // (crawler.new_posts): the comments and replies of a new post, and those of
 // any post of a hot page, which would else wait behind every other page's.
+// Whether missing posts are gone (MissingScope) is asked there too: a few
+// requests, and only when posts are missing.
 func GoesFirst(t *taskv1.Task, c config.NewPosts, now time.Time) bool {
 	if !c.Enabled || c.MaxAge <= 0 || t.Lane != taskv1.Lane_LANE_P1 {
 		return false
@@ -67,6 +71,8 @@ func GoesFirst(t *taskv1.Task, c config.NewPosts, now time.Time) bool {
 		created = s.Post.PostCreatedAt
 	case *taskv1.Task_Thread:
 		created = s.Thread.PostCreatedAt
+	case *taskv1.Task_Missing:
+		return true
 	default:
 		return false
 	}
@@ -129,6 +135,8 @@ func cloneShallow(t *taskv1.Task) *taskv1.Task {
 		c.Scope = &taskv1.Task_Post{Post: proto.Clone(s.Post).(*taskv1.PostScope)}
 	case *taskv1.Task_Thread:
 		c.Scope = &taskv1.Task_Thread{Thread: proto.Clone(s.Thread).(*taskv1.ThreadScope)}
+	case *taskv1.Task_Missing:
+		c.Scope = &taskv1.Task_Missing{Missing: proto.Clone(s.Missing).(*taskv1.MissingScope)}
 	case *taskv1.Task_Media:
 		c.Scope = s
 	case *taskv1.Task_Search:
@@ -162,6 +170,15 @@ func NewPost(parent *taskv1.Task, mode fbv1.CrawlMode, s *taskv1.PostScope) *tas
 	return Finalize(&taskv1.Task{
 		JobId: parent.JobId, Lane: parent.Lane, Kind: taskv1.Kind_KIND_POST, Mode: mode, Limits: parent.Limits,
 		Scope: &taskv1.Task_Post{Post: s}, Trace: parent.Trace, Hot: parent.Hot,
+	})
+}
+
+// NewMissing creates the task that asks whether a page's missing posts are
+// gone, from the neighbours of post on (0 = none), in parent's job.
+func NewMissing(parent *taskv1.Task, page, post int64) *taskv1.Task {
+	return Finalize(&taskv1.Task{
+		JobId: parent.JobId, Lane: parent.Lane, Kind: taskv1.Kind_KIND_POST, Mode: parent.Mode, Limits: parent.Limits,
+		Scope: &taskv1.Task_Missing{Missing: &taskv1.MissingScope{PageId: page, FromPost: post}}, Trace: parent.Trace, Hot: parent.Hot,
 	})
 }
 

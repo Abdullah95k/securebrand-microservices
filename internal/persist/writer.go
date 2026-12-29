@@ -322,8 +322,103 @@ func timesOf[T postItem](xs []T, at func(T) **timestamppb.Timestamp) func() []ti
 }
 
 // Posts upserts posts, each under its one time (store.PostTimes), maintains
-// post_index and appends post_metrics rows when engagement changed.
+// post_index and appends post_metrics rows when engagement changed. Of a post
+// that only says a status (status_only), the status is all that is written.
 func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
+	var read, said []*fbv1.Post
+	for _, p := range posts {
+		if p.StatusOnly {
+			said = append(said, p)
+		} else {
+			read = append(read, p)
+		}
+	}
+	if err := w.readPosts(ctx, read); err != nil {
+		return err
+	}
+	return w.postStatuses(ctx, said, read)
+}
+
+// postStatuses marks stored posts unavailable, or visible again, since when
+// they said so, unless one was read after that (in this batch: read).
+// Nothing else of a post changes.
+func (w *Writer) postStatuses(ctx context.Context, said, read []*fbv1.Post) error {
+	said = latest(notAccounts("post_status", said), func(p *fbv1.Post) string { return strconv.FormatInt(p.PostId, 10) })
+	if len(said) == 0 {
+		return nil
+	}
+	seen := map[int64]time.Time{}
+	for _, p := range read {
+		if at := observed(p.Obs); at.After(seen[p.PostId]) {
+			seen[p.PostId] = at
+		}
+	}
+	if _, err := knownTimes(ctx, w.DB, said, postTime); err != nil {
+		return fmt.Errorf("persist: posts' status: their times: %w", err)
+	}
+	created := make([]time.Time, len(said))
+	ids := make([]int64, len(said))
+	gone := make([]bool, len(said))
+	since := make([]time.Time, len(said))
+	last := make([]*time.Time, len(said))
+	byID := map[int64]*fbv1.Post{}
+	for i, p := range said {
+		created[i], ids[i], gone[i], since[i] = p.CreatedAt.AsTime(), p.PostId, p.Status == fbv1.PostStatus_POST_STATUS_UNAVAILABLE, p.StatusSince.AsTime()
+		if at, ok := seen[p.PostId]; ok {
+			last[i] = &at
+		}
+		byID[p.PostId] = p
+	}
+	var changed, back []*fbv1.Post // gone, and visible again
+	err := pgx.BeginFunc(ctx, w.DB, func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `UPDATE posts p SET status = CASE WHEN d.gone THEN 'unavailable' ELSE 'visible' END,
+				unavailable_at = CASE WHEN d.gone THEN d.since END
+			FROM unnest($1::timestamptz[], $2::bigint[], $3::bool[], $4::timestamptz[], $5::timestamptz[]) AS d(created, id, gone, since, seen)
+			WHERE p.post_created_at = d.created AND p.post_id = d.id AND (p.status = 'visible') = d.gone
+			  AND d.since > GREATEST(CASE WHEN d.gone THEN p.last_seen_at ELSE p.unavailable_at END, d.seen)
+			RETURNING p.post_id, p.page_id`, created, ids, gone, since, last)
+		if err != nil {
+			return err
+		}
+		var id, page int64
+		var backAt []time.Time
+		var backIDs []int64
+		if _, err := pgx.ForEachRow(rows, []any{&id, &page}, func() error {
+			p := byID[id]
+			if p.Status == fbv1.PostStatus_POST_STATUS_VISIBLE {
+				backAt, backIDs = append(backAt, p.CreatedAt.AsTime()), append(backIDs, id)
+				return nil
+			}
+			p.PageId = page // an erased account's stand-in
+			changed = append(changed, p)
+			return nil
+		}); err != nil || len(backIDs) == 0 || w.Collect == nil {
+			return err
+		}
+		if back, err = contract.StoredPosts(ctx, tx, backAt, backIDs); err != nil {
+			return err
+		}
+		for _, p := range back {
+			p.Obs = byID[p.PostId].Obs
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("persist: posts' status: %w", err)
+	}
+	if w.Collect != nil {
+		w.Collect.Posts = append(w.Collect.Posts, changed...)
+		w.Collect.Returned = append(w.Collect.Returned, back...)
+	}
+	metrics.PersistRows.WithLabelValues("post_status", "written").Add(float64(len(changed) + len(back)))
+	metrics.PersistRows.WithLabelValues("post_status", "unchanged").Add(float64(len(said) - len(changed) - len(back)))
+	return nil
+}
+
+// staleRead: the upserted read is from before the post was last found gone.
+const staleRead = `(t.status = 'unavailable' AND t.unavailable_at >= EXCLUDED.last_seen_at)`
+
+func (w *Writer) readPosts(ctx context.Context, posts []*fbv1.Post) error {
 	posts = notAccounts("post", posts)
 	posts = latest(posts, func(p *fbv1.Post) string { return strconv.FormatInt(p.PostId, 10) })
 	if len(posts) == 0 {
@@ -402,10 +497,14 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 			if err := copyTemp(ctx, tx, "tmp_posts", "posts", postCols, rows); err != nil {
 				return err
 			}
-			set := make([]string, 0, len(postCols))
+			set := make([]string, 0, len(postCols)+1)
+			set = append(set, "unavailable_at = CASE WHEN "+staleRead+" THEN t.unavailable_at END")
 			for _, c := range postCols {
 				switch c {
 				case "post_created_at", "post_id", "first_seen_at":
+					continue
+				case "status":
+					set = append(set, "status = CASE WHEN "+staleRead+" THEN t.status ELSE EXCLUDED.status END")
 					continue
 				case "captions", "captions_state":
 					// Read once (D-056): a read without them keeps them.
@@ -421,6 +520,7 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 				ON CONFLICT (post_created_at, post_id) DO UPDATE SET ` + strings.Join(set, ", ") + `
 				WHERE t.content_hash IS DISTINCT FROM EXCLUDED.content_hash
 				   OR t.last_seen_at < EXCLUDED.last_seen_at - interval '1 day'
+				   OR (t.status <> EXCLUDED.status AND NOT ` + staleRead + `)
 				RETURNING new.post_id, new.page_id, new.last_seen_at, new.reaction_count, new.reactions,
 					new.comment_count_total, new.share_count, new.view_count,
 					(old.post_id IS NULL

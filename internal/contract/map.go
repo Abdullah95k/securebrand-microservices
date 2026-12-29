@@ -330,17 +330,27 @@ var postTypes = map[fbv1.PostType]struct {
 	fbv1.PostType_POST_TYPE_LIVE:   {contentv1.PostType_POST_TYPE_LIVE, ""},
 }
 
+// goneReason is all Facebook says of a post that isn't there: a null in its
+// place.
+const goneReason = "node_null"
+
 // Post maps a stored post: its content event and, if it has counts, its
 // counts event.
 func Post(p *fbv1.Post, m Meta) []Event {
 	id, native := PostID(p.PostId), strconv.FormatInt(p.PostId, 10)
 	account := m.pageAccount(p.PageId)
 	key := id
+	status := &contentv1.Status{Availability: contentv1.Availability_AVAILABILITY_VISIBLE}
+	if p.StatusSince != nil {
+		status.Since = p.StatusSince
+	}
 	if p.Status == fbv1.PostStatus_POST_STATUS_UNAVAILABLE {
-		// What fbs knows of a post it can no longer read is its status: a
-		// partial event (unset fields are unchanged, not empty).
-		cp := &contentv1.Post{AccountId: account, Status: &contentv1.Status{
-			Availability: contentv1.Availability_AVAILABILITY_UNAVAILABLE, Since: timestamppb.New(observedAt(p.Obs))}}
+		// Deleted, hidden and limited to some visitors look alike.
+		status.Availability, status.Reason = contentv1.Availability_AVAILABILITY_UNAVAILABLE, goneReason
+	}
+	if p.StatusOnly {
+		// A partial event: unset fields are unchanged, not empty.
+		cp := &contentv1.Post{AccountId: account, Status: status}
 		h := hashOf(cp)
 		cp.Envelope = envelope(m, "post", id, native, p.Obs, h, true)
 		return []Event{{Topic: TopicPost, Key: key, ID: id, Hash: h, Msg: cp}}
@@ -357,7 +367,7 @@ func Post(p *fbv1.Post, m Meta) []Event {
 		Hashtags:    p.Hashtags,
 		Mentions:    mentions,
 		Account:     &contentv1.AccountRef{Id: account, Platform: Platform, NativeId: pageNative(p.PageId)},
-		Status:      &contentv1.Status{Availability: contentv1.Availability_AVAILABILITY_VISIBLE},
+		Status:      status,
 	}
 	if cp.Type == contentv1.PostType_POST_TYPE_UNSPECIFIED {
 		cp.Type = contentv1.PostType_POST_TYPE_POST

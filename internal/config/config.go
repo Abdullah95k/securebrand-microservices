@@ -470,6 +470,9 @@ type Crawler struct {
 	// JoinQueuedPosts leaves a post's new comment count with the scheduled
 	// task that already waits to read it, instead of queueing it again.
 	JoinQueuedPosts bool `koanf:"join_queued_posts"`
+	// GonePosts asks after posts that are missing, and marks the ones that
+	// Facebook says aren't there as unavailable.
+	GonePosts bool `koanf:"gone_posts"`
 	// SessionWait is how long a task waits for a session before it goes to
 	// the back of its line (0, or under 30s: 30s).
 	SessionWait time.Duration `koanf:"session_wait"`

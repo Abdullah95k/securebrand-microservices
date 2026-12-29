@@ -134,6 +134,95 @@ func TestWriterUpsertsAndDedupes(t *testing.T) {
 	}
 }
 
+// A post that only says a status changes nothing else of the stored one, and
+// says it once. A read from before it was gone doesn't bring it back; a later
+// one does, also with the content it had.
+func TestPostStatusAlone(t *testing.T) {
+	db := testenv.Postgres(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := store.EnsurePartitions(ctx, db, now, store.PartitionWindow{MonthsBack: 2, MonthsAhead: 1, DaysBack: 1, DaysAhead: 1}); err != nil {
+		t.Fatal(err)
+	}
+	w := &Writer{DB: db, Collect: &contract.Batch{}}
+	created := timestamppb.New(now.Add(-72 * time.Hour))
+	cc := int64(10)
+	read := func(at time.Time) *fbv1.Post {
+		return &fbv1.Post{Obs: obs(at, "h"), PostId: 1, PageId: 9, CreatedAt: created, Type: fbv1.PostType_POST_TYPE_PHOTO, Text: "hello",
+			Reactions: &fbv1.Reactions{Total: 5}, CommentCount: &cc, MediaIds: []string{"m1"}, Status: fbv1.PostStatus_POST_STATUS_VISIBLE}
+	}
+	says := func(id int64, s fbv1.PostStatus, since time.Time) *fbv1.Post {
+		return &fbv1.Post{Obs: obs(since, "s"+since.String()), PostId: id, PageId: 9, CreatedAt: created, Status: s, StatusOnly: true, StatusSince: timestamppb.New(since)}
+	}
+	gone, visible := fbv1.PostStatus_POST_STATUS_UNAVAILABLE, fbv1.PostStatus_POST_STATUS_VISIBLE
+	// row is all of the stored post but its status, and the counts' history.
+	row := func() (rest, status string, since *time.Time) {
+		t.Helper()
+		if err := db.QueryRow(ctx, `SELECT (to_jsonb(p) - 'status' - 'unavailable_at' - 'last_seen_at')::text || (SELECT count(*) FROM post_metrics)::text, status, unavailable_at
+			FROM posts p WHERE post_id = 1`).Scan(&rest, &status, &since); err != nil {
+			t.Fatal(err)
+		}
+		return rest, status, since
+	}
+	t0 := now.Add(-10 * time.Hour)
+	hour := func(n int) time.Time { return t0.Add(time.Duration(n) * time.Hour) }
+	if err := w.Posts(ctx, []*fbv1.Post{read(t0)}); err != nil {
+		t.Fatal(err)
+	}
+	before, _, _ := row()
+	for _, c := range []struct {
+		name  string
+		batch []*fbv1.Post
+		since time.Time // zero = visible
+		news  int       // status events for the contract
+	}{
+		{"not stored", []*fbv1.Post{says(2, gone, hour(1))}, time.Time{}, 0},
+		{"gone before it was last read", []*fbv1.Post{says(1, gone, hour(-1))}, time.Time{}, 0},
+		{"read again later in the batch", []*fbv1.Post{says(1, gone, hour(1)), read(hour(2))}, time.Time{}, 0},
+		{"gone", []*fbv1.Post{says(1, gone, hour(3))}, hour(3), 1},
+		{"said again", []*fbv1.Post{says(1, gone, hour(4))}, hour(3), 0},
+		{"a read from before", []*fbv1.Post{read(hour(2))}, hour(3), 0},
+		{"an older visible", []*fbv1.Post{says(1, visible, hour(2))}, hour(3), 0},
+		{"read again", []*fbv1.Post{read(hour(5))}, time.Time{}, 0},
+		{"said visible too", []*fbv1.Post{says(1, visible, hour(5))}, time.Time{}, 0},
+		{"gone again", []*fbv1.Post{says(1, gone, hour(6))}, hour(6), 1},
+		{"visible", []*fbv1.Post{says(1, visible, hour(7))}, time.Time{}, 1},
+	} {
+		*w.Collect = contract.Batch{}
+		if err := w.Posts(ctx, c.batch); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		rest, status, since := row()
+		if rest != before {
+			t.Errorf("%s: more than the status changed:\n%s\n%s", c.name, before, rest)
+		}
+		want := "visible"
+		if !c.since.IsZero() {
+			want = "unavailable"
+		}
+		if status != want || (since == nil) != c.since.IsZero() || since != nil && !since.Equal(c.since) {
+			t.Errorf("%s: %s since %v, want %s since %v", c.name, status, since, want, c.since)
+		}
+		news := len(w.Collect.Returned)
+		for _, p := range w.Collect.Returned {
+			if p.StatusOnly || p.Text != "hello" || p.GetCommentCount() != 10 || p.Status != visible || !p.Obs.ObservedAt.AsTime().Equal(hour(7)) {
+				t.Errorf("%s: a post that is back goes out whole: %v", c.name, p)
+			}
+		}
+		for _, p := range w.Collect.Posts {
+			if p.StatusOnly {
+				news++
+			}
+		}
+		if news != c.news {
+			t.Errorf("%s: %d status events, want %d", c.name, news, c.news)
+		}
+		if c.name == "read again" && len(w.Collect.Posts) != 1 {
+			t.Errorf("a post read again after it was gone is news: %v", w.Collect.Posts)
+		}
+	}
+}
+
 // TestCommentEditsDeletionsAndRestores follows one comment through an edit,
 // a deletion (also replayed out of order) and a later sighting.
 func TestCommentEditsDeletionsAndRestores(t *testing.T) {

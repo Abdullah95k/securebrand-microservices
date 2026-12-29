@@ -20,6 +20,8 @@ The files are in `api/proto/securebrand/fb/v1/`. Generated Go is in `gen/go/secu
 
 ## Comment versions and deletions
 
+A record on `fb.post.v1` with `status_only` says only that the post can't be read any more (`POST_STATUS_UNAVAILABLE`), or can again, `status_since` when. Only `post_id`, `page_id`, `created_at`, `status`, `status_since` and `obs` are set, and nothing else about the post has changed: keep its text and counts.
+
 `fb.comment.v1` carries every observation of a comment, so a consumer sees each version:
 
 - **Edits:** a later record of the same `comment_id` with other `text` is an edit. The store counts them (`edit_count`, `edited_at` in the API).

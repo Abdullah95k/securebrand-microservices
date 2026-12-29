@@ -80,6 +80,42 @@ func (s *Store) Save(ctx context.Context, lineage string, seq uint32, st State) 
 	return s.r.Set(ctx, ckptKey(lineage, seq), b, 24*time.Hour).Err()
 }
 
+// Saw notes posts that a timeline scan gave, for its end (Seen), whatever
+// run or segment of it gets there. at is when they were asked for; the first
+// one is the scan's beginning.
+func (s *Store) Saw(ctx context.Context, lineage string, at time.Time, posts []int64) error {
+	k := "saw:" + lineage
+	_, err := s.r.TxPipelined(ctx, func(p redis.Pipeliner) error {
+		p.HSetNX(ctx, k, "began", at.UnixMilli())
+		for _, id := range posts {
+			p.HSet(ctx, k, strconv.FormatInt(id, 10), "")
+		}
+		p.Expire(ctx, k, 24*time.Hour)
+		return nil
+	})
+	return err
+}
+
+// Seen returns when a timeline scan began and the posts it gave; a zero time
+// when nothing is known of it.
+func (s *Store) Seen(ctx context.Context, lineage string) (began time.Time, posts []int64, err error) {
+	m, err := s.r.HGetAll(ctx, "saw:"+lineage).Result()
+	if err != nil {
+		return time.Time{}, nil, err
+	}
+	posts = []int64{} // none isn't the same as not known, to a database either
+	for k, v := range m {
+		if k == "began" {
+			if ms, err := strconv.ParseInt(v, 10, 64); err == nil {
+				began = time.UnixMilli(ms)
+			}
+		} else if id, err := strconv.ParseInt(k, 10, 64); err == nil {
+			posts = append(posts, id)
+		}
+	}
+	return began, posts, nil
+}
+
 // doneTTL is how long a task's completion, and the next segment it
 // announced, are remembered.
 const doneTTL = 7 * 24 * time.Hour

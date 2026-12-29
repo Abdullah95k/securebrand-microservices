@@ -63,7 +63,8 @@ func (d *Deps) lateCounts(ctx context.Context, t *taskv1.Task, sc *taskv1.PageSc
 	q, _ := d.GQL.Registry.Get("timeline")
 	src := emit.Source{JobID: t.JobId, Query: "timeline", DocID: q.DocID, ParserVersion: parse.TimelineVersion, Mode: t.Mode}
 
-	for finished := false; !finished; {
+	finished := false
+	for !finished {
 		if kafka.IsDraining(ctx) || st.Pages >= d.Cfg.Crawler.YieldPages || time.Since(started) > d.Cfg.Crawler.YieldAfter {
 			next := task.Continuation(t, st.Cursor)
 			next.GetPage().PostsSeen, next.GetPage().ConsecutiveOld = st.PostsSeen, st.ConsecutiveOld
@@ -73,12 +74,16 @@ func (d *Deps) lateCounts(ctx context.Context, t *taskv1.Task, sc *taskv1.PageSc
 		if d.Jobs.Cancelled(ctx, t.JobId) {
 			return done(map[string]int64{"cancelled": 1})
 		}
+		at := d.now()
 		tl, walled, stop := d.timelinePage(ctx, t, id, sc.PageId, &st, c)
 		if stop != nil {
 			return *stop
 		}
 		if walled || tl.NodeNull || tl.NoFeed {
 			break // the page's own scan reports a page that is gone
+		}
+		if err := d.saw(ctx, t, at, tl.Posts); err != nil {
+			return retry(t, st.Cursor, "30s", "checkpoint: "+err.Error(), c)
 		}
 		var asked []parse.PostBundle
 		for _, pb := range tl.Posts {
@@ -116,5 +121,7 @@ func (d *Deps) lateCounts(ctx context.Context, t *taskv1.Task, sc *taskv1.PageSc
 		}
 	}
 	metrics.LateCounts.WithLabelValues("missed").Add(float64(max(0, int64(len(sc.CountsOf))-st.PostsSeen)))
-	return done(c)
+	out := done(c)
+	out.FollowUps = d.timelineEnd(ctx, t, sc.PageId, sc.CountsFrom.AsTime(), finished)
+	return out
 }

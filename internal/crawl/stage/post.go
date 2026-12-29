@@ -36,6 +36,9 @@ const incrementalOlderStop = 5
 type PostStage struct{ D *Deps }
 
 func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
+	if t.GetMissing() != nil {
+		return s.D.missing(ctx, t)
+	}
 	out := s.read(ctx, t)
 	if out.Result == Retry {
 		s.D.waitAgain(ctx, out.Next)
@@ -163,9 +166,16 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 			return classOutcome(t, detect.SchemaDrift, fmt.Sprint(rep.Missing), st.Cursor, c)
 		}
 		metrics.ParseTotal.WithLabelValues(query, "1", "ok").Inc()
+		if len(res.Comments) > 0 {
+			id.GaveComments()
+		}
 		if res.NodeNull && st.Pages == 0 {
+			if err := d.readGone(ctx, t, id, src, c); err != nil {
+				return retry(t, st.Cursor, "30s", "missing posts: "+err.Error(), c)
+			}
 			_ = d.Jobs.UpdatePostState(ctx, t.JobId, sc.PostId, jobs.PostComplete)
-			return done(map[string]int64{"posts_unavailable": 1})
+			c["posts_unavailable"]++
+			return done(c)
 		}
 
 		b := d.Producer.NewBatch()
@@ -198,6 +208,9 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 		c["threads_spawned"] += int64(len(threads))
 		if first {
 			d.readBegan(ctx, t, asked, sc.PostId)
+			if err := d.readThere(ctx, t, src); err != nil {
+				slog.Warn("post: that it is there was not recorded", "job", t.JobId, "err", err)
+			}
 		}
 		st.Pages++
 		st.Walls, st.WallCursor = 0, ""

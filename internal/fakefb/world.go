@@ -7,7 +7,9 @@ package fakefb
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -489,6 +491,32 @@ func (w *World) AddComments(postID int64, n int) error {
 		}
 	}
 	return fmt.Errorf("fakefb: no post %d", postID)
+}
+
+// RemovePosts takes posts off a page, as if it deleted them: they leave its
+// timeline, and what asks for one gets a null. The returned function puts
+// them back.
+func (w *World) RemovePosts(ids ...int64) (restore func()) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	before := map[*Page][]*Post{}
+	posts := map[int64]*Post{}
+	for _, p := range w.pages {
+		before[p] = p.Posts
+		p.Posts = slices.DeleteFunc(slices.Clone(p.Posts), func(q *Post) bool { return slices.Contains(ids, q.ID) })
+	}
+	for _, id := range ids {
+		posts[id] = w.posts[id]
+		delete(w.posts, id)
+	}
+	return func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		for p, ps := range before {
+			p.Posts = ps
+		}
+		maps.Copy(w.posts, posts)
+	}
 }
 
 // AddShares adds n shares to every post of page pageID, as if people kept
