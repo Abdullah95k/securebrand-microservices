@@ -248,6 +248,7 @@ components:
       lag:
         - {group: fbs-crawler-page-p0, topic: fbs.task.page.p0, threshold: 20}
         - {group: fbs-crawler-page-p1, topic: fbs.task.page.p1, threshold: 200}
+        # - {group: fbs-crawler-page-new, topic: fbs.task.page.new, threshold: 20}  # with config.crawler.new_posts.hot_timelines
         - {group: fbs-crawler-page-p2, topic: fbs.task.page.p2, threshold: 500}
   crawler-post:
     enabled: true

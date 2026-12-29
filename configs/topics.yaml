@@ -10,6 +10,9 @@ topics:
   - {name: fbs.task.page.p0,   partitions: 24, retention: 24h}
   - {name: fbs.task.page.p1,   partitions: 24, retention: 24h}
   - {name: fbs.task.page.p2,   partitions: 24, retention: 24h}
+  # Hot pages' timelines on the scheduled lane (crawler.new_posts.hot_timelines;
+  # used only while it is on).
+  - {name: fbs.task.page.new,  partitions: 24, retention: 24h}
   - {name: fbs.task.post.p0,   partitions: 48, retention: 24h}
   - {name: fbs.task.post.p1,   partitions: 48, retention: 24h}
   - {name: fbs.task.post.p2,   partitions: 48, retention: 24h}

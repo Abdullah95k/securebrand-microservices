@@ -6,6 +6,7 @@ package scheduler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -390,7 +391,17 @@ const (
 	checkDone    = "checked"
 	checkPartial = "skipped_partial"  // the read returned fewer comments than Facebook counts
 	checkOver    = "skipped_over"     // it returned more
-	checkNoCount = "skipped_no_count" // Facebook gave no count
+	checkNoCount = "skipped_no_count" // Facebook gave no count, and none is stored from shortly before
+	checkUnsure  = "skipped_unsure"   // a stored count, but what was written since isn't known for certain
+)
+
+const (
+	// storedCountAge is how old a stored count may be and still stand in for
+	// the one a read didn't give.
+	storedCountAge = 7 * 24 * time.Hour
+	// countLag is how long after a comment is written Facebook's count may
+	// not have it yet.
+	countLag = 10 * time.Minute
 )
 
 // verdict tells whether a full read that returned covered comments and
@@ -474,8 +485,9 @@ func (f *Finalizer) deletions(ctx context.Context, job string, cancelled bool) (
 // missing returns the top-level comments of p's post stored before the pass
 // began and not returned by it, with their replies. Only a complete read
 // counts: the comments it returned, with the reply counts Facebook gave for
-// them, must add up to the post's comment count from the same read (within
-// Deletions.CountSlack). Otherwise Facebook may have answered partially and
+// them, must add up to the post's comment count from the same read, or else
+// to the last one stored before it (storedCount), within
+// Deletions.CountSlack. Otherwise Facebook may have answered partially and
 // the post is skipped; the metrics keep how far off it was, and how many of
 // its stored comments the read left out.
 func (f *Finalizer) missing(ctx context.Context, job string, p jobs.Pass) ([]*fbv1.Comment, error) {
@@ -487,13 +499,23 @@ func (f *Finalizer) missing(ctx context.Context, job string, p jobs.Pass) ([]*fb
 	for _, replies := range seen {
 		covered += 1 + replies
 	}
-	outcome := f.Deletions.verdict(covered, p.Reported)
 	times, err := store.PostTimes(ctx, f.DB, []int64{p.PostID})
 	if err != nil {
 		return nil, err
 	}
 	if t, ok := times[p.PostID]; ok {
 		p.PostCreated = t // not the read's own: its comments are stored under this one
+	}
+	outcome := ""
+	if p.Reported == 0 {
+		var since int64
+		if p.Reported, since, outcome, err = f.storedCount(ctx, p, seen); err != nil {
+			return nil, err
+		}
+		covered -= since
+	}
+	if outcome == "" {
+		outcome = f.Deletions.verdict(covered, p.Reported)
 	}
 	rows, err := f.DB.Query(ctx, `SELECT comment_id, page_id FROM comments
 		WHERE post_created_at = $1 AND post_id = $2 AND depth = 0 AND status = 'visible' AND NOT redacted
@@ -557,6 +579,53 @@ func (f *Finalizer) missing(ctx context.Context, job string, p jobs.Pass) ([]*fb
 			PostCreatedAt: timestamppb.New(p.PostCreated), Depth: int32(depth)})
 	}
 	return out, rows.Err()
+}
+
+// storedCount returns what stands in for the count a read didn't give:
+// Facebook's last count of p's post before the read, and how many of the
+// comments and replies the read returned (seen) were written since, which that
+// count doesn't have. outcome is empty, or why it can't be used.
+//
+// An unknown new comment would make up for one the read left out, and that one
+// would be taken for deleted. So each comment returned must be stored, with
+// its time, the post's reply threads read to their end, and none written so
+// shortly before the count that it may lack it. What is counted too much only
+// makes the read look partial.
+func (f *Finalizer) storedCount(ctx context.Context, p jobs.Pass, seen map[int64]int64) (count, since int64, outcome string, err error) {
+	var at time.Time
+	err = f.DB.QueryRow(ctx, `SELECT comment_count, captured_at FROM post_metrics
+		WHERE post_id = $1 AND captured_at >= $2 AND captured_at < $3 AND comment_count IS NOT NULL
+		ORDER BY captured_at DESC LIMIT 1`, p.PostID, p.Start.Add(-storedCountAge), p.Start).Scan(&count, &at)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && count <= 0 {
+		return 0, 0, checkNoCount, nil
+	}
+	if err != nil {
+		return 0, 0, "", err
+	}
+	if f.Marks == nil {
+		return 0, 0, checkUnsure, nil
+	}
+	cut, err := f.Marks.IncompleteAmong(ctx, []int64{p.PostID})
+	if err != nil {
+		return 0, 0, "", err
+	}
+	ids := make([]int64, 0, len(seen))
+	for id := range seen {
+		ids = append(ids, id)
+	}
+	var known, unclear int
+	if err := f.DB.QueryRow(ctx, `SELECT count(*) FILTER (WHERE depth = 0 AND comment_id = ANY($3)),
+			count(*) FILTER (WHERE created_at > $4 AND (depth = 0 AND comment_id = ANY($3)
+				OR depth > 0 AND root_comment_id = ANY($3) AND status = 'visible')),
+			count(*) FILTER (WHERE created_at IS NULL OR created_at > $5 AND created_at <= $4)
+		FROM comments WHERE post_created_at = $1 AND post_id = $2`,
+		p.PostCreated, p.PostID, ids, at, at.Add(-countLag)).Scan(&known, &since, &unclear); err != nil {
+		return 0, 0, "", err
+	}
+	if cut[p.PostID] || known < len(ids) || unclear > 0 {
+		return 0, 0, checkUnsure, nil
+	}
+	return count, since, "", nil
 }
 
 // storedPost is what the database holds of one of the job's posts.

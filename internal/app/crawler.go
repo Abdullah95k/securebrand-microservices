@@ -401,12 +401,12 @@ func sessionUses(cfg *config.Config, stages []string, search bool) int {
 }
 
 // newPosts names, among a stage's lanes, the part of p1 that new posts'
-// comments and replies wait in (crawler.new_posts).
+// comments and replies, and hot pages' timelines, wait in (crawler.new_posts).
 const newPosts = "new"
 
 // laneNames are the lanes a stage takes tasks from, highest priority first.
 func laneNames(c config.Crawler, stage string) []string {
-	if c.NewPosts.Enabled && (stage == "post" || stage == "thread") {
+	if c.NewPosts.Enabled && (stage == "post" || stage == "thread" || stage == "page" && c.NewPosts.HotTimelines) {
 		return []string{"p0", newPosts, "p1", "p2"}
 	}
 	return []string{"p0", "p1", "p2"}

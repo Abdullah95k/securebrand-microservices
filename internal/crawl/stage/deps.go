@@ -172,7 +172,7 @@ type Stage interface {
 
 // identity acquires an identity for a query class, on the tier tierFor
 // picks. On-demand work is the first in line for one, then, with
-// crawler.new_posts, the comments and replies of new posts and of hot pages.
+// crawler.new_posts, what waits before the rest of p1 (task.GoesFirst).
 // The task waits for one where it is (crawler.session_wait), without its
 // lease, unless the crawler stops.
 func (d *Deps) identity(ctx context.Context, class string, t *taskv1.Task) (*session.Identity, error) {

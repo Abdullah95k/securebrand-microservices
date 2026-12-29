@@ -143,6 +143,7 @@ func TestHotPageGoesFirst(t *testing.T) {
 		MaxComments: 40, ReplyProbability: 0.3, MaxReplies: 6},
 		Config: func(c *config.Config) {
 			c.Crawler.NewPosts.Enabled = true
+			c.Crawler.NewPosts.HotTimelines = true
 			c.Scheduler.HotPages.Enabled = true
 			c.Scheduler.OverlapRuns = true
 			c.Scheduler.FirstRunWindow = 0 // one job a run
@@ -213,6 +214,9 @@ func TestHotPageGoesFirst(t *testing.T) {
 		t.Fatalf("the first check: %+v", j)
 	}
 	late("checked", 0)
+	if first, rest := queued("page.new"), queued("page.p1"); first == 0 || rest != 0 {
+		t.Errorf("%d tasks for the timeline waited before the other pages' and %d with them, want all before", first, rest)
+	}
 	hoursOn()
 
 	// Over a day old and read at every check, and one only its refresh reads.

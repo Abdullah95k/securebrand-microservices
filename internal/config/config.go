@@ -500,6 +500,9 @@ type NewPosts struct {
 	// goes there at any age. 0 queues nothing more there, while what waits is
 	// still read.
 	MaxAge time.Duration `koanf:"max_age"`
+	// HotTimelines does the same for the timelines of the hot pages, which
+	// would else wait behind every other page's. Their topic must exist.
+	HotTimelines bool `koanf:"hot_timelines"`
 }
 
 type Limits struct {

@@ -33,6 +33,7 @@ type renderer struct {
 	driftReq   bool           // schema drift: rename creation_time -> created_v2
 	jsOnly     bool           // tokens are inserted by a script, not in the markup
 	noID       bool           // the page HTML names no page id
+	noCount    bool           // Faults.NoCommentCount
 	timeline   string         // timeline doc_id the page script requests ("" = no script)
 	bundle     string         // relay bundle path; it changes when doc_ids rotate
 	provided   map[string]any // the provided variables of the page's own requests

@@ -182,17 +182,19 @@ func (id *Identity) Wait(ctx context.Context) error {
 // answering, and a fresh identity gets another.
 const MaxTransportFailures = 3
 
+// rests is how long an identity rests after each rate limit in a row. A limit
+// mostly stays with the session, while its exit goes on answering 95% of what
+// it is sent; but a rest ends it in one of four or five cases (18% after a
+// minute, 26% after a quarter of an hour, 29 December), and a fresh identity
+// costs a page load, the scarcest thing fbs has. On 29 December limits closed
+// 78 identities an hour while page loads brought 40 to 70. The two long rests
+// at the end cost two requests in an hour and a half, one after the other.
+var rests = [...]time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour}
+
 // MaxRateLimits is how many rate limits in a row retire an identity as
-// "blocked". A limit mostly stays with the session: on 27 December one was
-// answered after 23 to 27% of its rests, whether of 1 minute or of 15, while
-// its exit went on answering 95% of what it was sent. So a longer rest gains
-// nothing, and a fresh identity would do better, but each costs a page load,
-// the scarcest thing fbs has. In between, the identity cools down for longer
-// each time (1, 2, 4, 8, then 15 minutes), and one Facebook keeps refusing
-// goes after about half an hour (11 Nov: two in a row retired 153 an hour).
-// More tries would give each session more answers and Facebook more requests
-// to refuse: past the block rate the fleet keeps to (fb.aimd).
-const MaxRateLimits = 6
+// "blocked": one more than it has rests, about two hours after the first.
+// (11 Nov: two in a row retired 153 an hour.)
+const MaxRateLimits = len(rests) + 1
 
 // Soft errors in a row (server errors, HTML instead of GraphQL, an error
 // payload without data): the second drops the identity's tokens, so its next
@@ -261,12 +263,10 @@ func (id *Identity) record(c detect.Class, pageLoad bool) (retire bool, reason s
 	case id.consecSoft >= MaxSoftErrors:
 		id.retired = "soft_errors"
 	case c == detect.RateLimited:
-		backoff := time.Duration(30<<min(id.consecBlocks, 5)) * time.Second
-		if backoff > 15*time.Minute {
-			backoff = 15 * time.Minute
-		}
-		id.cooldown = time.Now().Add(backoff)
-	case id.health < 0.5:
+		id.cooldown = time.Now().Add(rests[id.consecBlocks-1])
+	case id.health < 0.5 && c != detect.OK:
+		// Not on an answer: after a run of limits it is the first one that
+		// finds the health this low, and the identity works again.
 		id.retired = "unhealthy"
 	case id.maxRequests > 0 && id.requests >= id.maxRequests:
 		id.retired = "max_requests"

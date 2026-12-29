@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
+	"github.com/abdullah95k/securebrand-microservices/internal/crawl/checkpoint"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
 	"github.com/abdullah95k/securebrand-microservices/internal/persist"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
@@ -149,6 +151,139 @@ func TestDeletionCheckTellsListsFromCounts(t *testing.T) {
 			top := float64(c.returned + c.fresh)
 			near("ratio, all", n-nAll, sum-sumAll, 1, (top+float64(c.replies))/float64(c.reported))
 			near("ratio, top", n2-nTop, sum2-sumTop, 1, top/float64(c.reported))
+		})
+	}
+}
+
+// A read without a count is compared with the last one stored before it,
+// without what was written since; where that isn't known for certain the post
+// is skipped, since a new comment would hide one the read left out.
+func TestDeletionCheckWithTheStoredCount(t *testing.T) {
+	db := testenv.Postgres(t)
+	rdb := testenv.Redis(t)
+	tr, marks := jobs.New(rdb), checkpoint.New(rdb)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := store.EnsurePartitions(ctx, db, time.Now(), store.PartitionWindow{MonthsBack: 2, MonthsAhead: 1, DaysBack: 15, DaysAhead: 1})
+	must(err)
+	posted := time.Now().Add(-12 * 24 * time.Hour).UTC().Truncate(time.Second)
+	began := time.Now().Add(-time.Hour).UTC().Truncate(time.Millisecond)
+	counted := began.Add(-time.Hour)
+	type counts map[time.Duration]int64 // by how long before the read
+	const usual = time.Hour
+	// Stored before the read: comments 0 to 3 and a reply under 0, all old.
+	// The read returns what seen says.
+	for i, c := range []struct {
+		name    string
+		counts  counts
+		fresh   int           // comments written after the count, all returned
+		reply   bool          // and a reply under comment 0
+		lost    bool          // one of the fresh isn't stored
+		at      time.Duration // comment 3 was written so long before the count
+		seen    []int64       // old comments returned
+		cut     bool          // a reply thread was cut short
+		skips   bool          // the job doesn't read replies
+		noMarks bool          // nothing tells whether one was
+		want    string
+		gone    []int64
+	}{
+		{name: "all there", counts: counts{usual: 5}, seen: []int64{0, 1, 2, 3}, want: checkDone},
+		{name: "one gone before the count", counts: counts{usual: 4}, seen: []int64{0, 1, 2}, want: checkDone, gone: []int64{3}},
+		{name: "one gone, others written since", counts: counts{usual: 4}, fresh: 2, reply: true, seen: []int64{0, 1, 2}, want: checkDone, gone: []int64{3}},
+		{name: "one gone since the count", counts: counts{usual: 5}, seen: []int64{0, 1, 2}, want: checkPartial},
+		{name: "a new comment makes up for one left out", counts: counts{usual: 5}, fresh: 1, seen: []int64{0, 1, 2}, want: checkPartial},
+		{name: "a new reply does", counts: counts{usual: 5}, reply: true, seen: []int64{0, 1, 2}, want: checkPartial},
+		{name: "a new comment that isn't stored does", counts: counts{usual: 5}, fresh: 1, lost: true, seen: []int64{0, 1, 2}, want: checkUnsure},
+		{name: "a new reply might, a thread was cut short", counts: counts{usual: 4}, cut: true, seen: []int64{0, 1, 2}, want: checkUnsure},
+		{name: "nothing tells whether one was", counts: counts{usual: 4}, noMarks: true, seen: []int64{0, 1, 2}, want: checkUnsure},
+		{name: "the job leaves replies out", counts: counts{usual: 4}, skips: true, seen: []int64{0, 1, 2}, want: checkNoCount},
+		{name: "one written just before the count", counts: counts{usual: 5}, at: 5 * time.Minute, seen: []int64{0, 1, 3}, want: checkUnsure},
+		{name: "and long enough before it", counts: counts{usual: 4}, at: 11 * time.Minute, seen: []int64{0, 1, 3}, want: checkDone, gone: []int64{2}},
+		{name: "more than counted", counts: counts{usual: 3}, seen: []int64{0, 1, 2}, want: checkOver},
+		{name: "the last count is the one", counts: counts{30 * time.Hour: 9, usual: 4}, seen: []int64{0, 1, 2}, want: checkDone, gone: []int64{3}},
+		{name: "a count from after the read began", counts: counts{-time.Minute: 4}, seen: []int64{0, 1, 2}, want: checkNoCount},
+		{name: "a count that is too old", counts: counts{8 * 24 * time.Hour: 4}, seen: []int64{0, 1, 2}, want: checkNoCount},
+		{name: "a count of none", counts: counts{usual: 0}, seen: []int64{0}, want: checkNoCount},
+		{name: "never counted", seen: []int64{0, 1, 2}, want: checkNoCount},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			post, job := int64(8301+i), "deletions-stored-"+time.Now().Format("150405.000000000")
+			add := func(n int64, depth int, root int64, created time.Time) {
+				t.Helper()
+				_, err := db.Exec(ctx, `INSERT INTO comments (comment_id, post_id, post_created_at, page_id, depth, root_comment_id, created_at, content_hash, first_seen_at, last_seen_at)
+					VALUES ($1, $2, $3, 4006, $4, $5, $6, '\x01', $7, $7)`, post*10+n, post, posted, depth, post*10+root, created, began.Add(-time.Hour))
+				must(err)
+			}
+			for n := range int64(4) {
+				at := posted.Add(time.Hour)
+				if n == 3 && c.at > 0 {
+					at = counted.Add(-c.at)
+				}
+				add(n, 0, n, at)
+			}
+			add(4, 1, 0, posted.Add(2*time.Hour))
+			replies := int64(1)
+			if c.reply {
+				add(5, 1, 0, counted.Add(time.Minute))
+				replies++
+			}
+			var seen []jobs.SeenComment
+			for _, n := range c.seen {
+				s := jobs.SeenComment{ID: post*10 + n}
+				if n == 0 {
+					s.Replies = replies
+				}
+				seen = append(seen, s)
+			}
+			for n := range int64(c.fresh) {
+				seen = append(seen, jobs.SeenComment{ID: post*10 + 6 + n})
+				if !c.lost {
+					add(6+n, 0, 6+n, counted.Add(time.Minute))
+				}
+			}
+			for before, n := range c.counts {
+				_, err := db.Exec(ctx, `INSERT INTO post_metrics (post_id, captured_at, page_id, comment_count) VALUES ($1, $2, 4006, $3)`,
+					post, began.Add(-before), n)
+				must(err)
+			}
+			if c.cut {
+				must(marks.MarkIncomplete(ctx, post))
+			}
+			reported := int64(0)
+			if c.skips {
+				reported = jobs.RepliesUnread
+			}
+			must(tr.BeginPass(ctx, job, "l", post, began))
+			must(tr.AddSeen(ctx, job, post, seen))
+			must(tr.EndPass(ctx, job, "l", post, posted, reported))
+			passes, _, err := tr.Passes(ctx, job)
+			must(err)
+			if len(passes) != 1 {
+				t.Fatalf("passes: %+v", passes)
+			}
+			f := &Finalizer{DB: db, Jobs: tr, Deletions: Deletions{Enabled: true}, Marks: marks}
+			if c.noMarks {
+				f.Marks = nil
+			}
+			before := counterValue(metrics.DeletionChecks.WithLabelValues(c.want))
+			got, err := f.missing(ctx, job, passes[0])
+			must(err)
+			if counterValue(metrics.DeletionChecks.WithLabelValues(c.want)) != before+1 {
+				t.Errorf("not counted as %s", c.want)
+			}
+			var gone []int64
+			for _, d := range got {
+				gone = append(gone, d.CommentId-post*10)
+			}
+			if !slices.Equal(gone, c.gone) {
+				t.Errorf("found deleted: %v, want %v", gone, c.gone)
+			}
 		})
 	}
 }
