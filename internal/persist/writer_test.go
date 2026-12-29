@@ -152,7 +152,7 @@ func TestPostStatusAlone(t *testing.T) {
 			Reactions: &fbv1.Reactions{Total: 5}, CommentCount: &cc, MediaIds: []string{"m1"}, Status: fbv1.PostStatus_POST_STATUS_VISIBLE}
 	}
 	says := func(id int64, s fbv1.PostStatus, since time.Time) *fbv1.Post {
-		return &fbv1.Post{Obs: obs(since, "s"+since.String()), PostId: id, PageId: 9, CreatedAt: created, Status: s, StatusOnly: true, StatusSince: timestamppb.New(since)}
+		return &fbv1.Post{Obs: obs(since, "s"+since.String()), PostId: 9, PageId: 9, CreatedAt: created, Status: s, StatusOnly: true, StatusSince: timestamppb.New(since), StatusPostId: id}
 	}
 	gone, visible := fbv1.PostStatus_POST_STATUS_UNAVAILABLE, fbv1.PostStatus_POST_STATUS_VISIBLE
 	// row is all of the stored post but its status, and the counts' history.
@@ -170,6 +170,14 @@ func TestPostStatusAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _, _ := row()
+	// A version that doesn't know such records (readPosts is all it has)
+	// passes them over: it must not empty the post.
+	if err := w.readPosts(ctx, []*fbv1.Post{says(1, gone, hour(1))}); err != nil {
+		t.Fatal(err)
+	}
+	if rest, status, _ := row(); rest != before || status != "visible" {
+		t.Errorf("an older version made of a status: %s %s", status, rest)
+	}
 	for _, c := range []struct {
 		name  string
 		batch []*fbv1.Post

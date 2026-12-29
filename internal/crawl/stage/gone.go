@@ -277,8 +277,8 @@ func (d *Deps) readGone(ctx context.Context, t *taskv1.Task, id *session.Identit
 		return nil
 	}
 	h, ok, err := d.heldPost(ctx, `i.post_id = $1`, sc.PostId)
-	if err != nil || !ok || h.gone != nil {
-		return err
+	if err != nil || !ok || h.gone != nil && h.marked {
+		return err // reported gone and not stored so: it is reported again
 	}
 	now := d.now()
 	switch {

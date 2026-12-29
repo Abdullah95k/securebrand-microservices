@@ -98,11 +98,16 @@ message Post {
   bool refiled_from_page = 35;
   // Only the post's status is said here: a post stored before can't be read
   // any more (UNAVAILABLE), or can again (VISIBLE). Every other field except
-  // the ids and created_at is unset, and what was collected stays as it is.
+  // page_id, created_at and obs is unset, and what was collected stays as it
+  // is. The post is status_post_id, and post_id holds the page's ID: fbs
+  // passes over a post filed under its page's number, so a version that
+  // doesn't know this field can't take the record for the post itself and
+  // empty its text and counts.
   bool status_only = 36;
   // Since when the status is so: for UNAVAILABLE when the post was first
   // missing, for a status_only VISIBLE when it was read again.
   google.protobuf.Timestamp status_since = 37;
+  int64 status_post_id = 38;
 }
 
 // CaptionTrack is one language of a video's captions, as plain text.

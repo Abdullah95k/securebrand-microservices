@@ -213,6 +213,20 @@ func TestGoneTakesTwoReadings(t *testing.T) {
 		t.Errorf("missing since %v, want the first reading's %v", at, since)
 	}
 
+	// The report is lost: the next reading makes it again. Once it is stored,
+	// none does.
+	for _, want := range []int{1, 2, 2} {
+		if n := len(e.said()); n != want {
+			t.Errorf("reported %d times, want %d", n, want)
+		}
+		if want == 2 {
+			e.exec(`UPDATE posts SET status = 'unavailable' WHERE post_id = $1`, e.posts[8].ID)
+		}
+		e.now = e.now.Add(24 * time.Hour)
+		e.read(e.posts[8])
+	}
+	e.want("read again", "gone", 8)
+
 	// Or the page's next check asks again.
 	e.remove(3)
 	e.read(e.posts[3])
@@ -423,10 +437,10 @@ func (e *goneEnv) said() (out []string) {
 			if err := proto.Unmarshal(r.Value, p); err != nil {
 				e.t.Fatal(err)
 			}
-			if !p.StatusOnly || p.StatusSince == nil {
-				e.t.Errorf("not a status: %v", p)
+			if !p.StatusOnly || p.StatusSince == nil || p.PostId != p.PageId {
+				e.t.Errorf("not a status that an older version passes over: %v", p)
 			}
-			i := slices.IndexFunc(e.posts, func(q *fakefb.Post) bool { return q.ID == p.PostId })
+			i := slices.IndexFunc(e.posts, func(q *fakefb.Post) bool { return q.ID == p.StatusPostId })
 			out = append(out, fmt.Sprintf("%d %s", i, strings.ToLower(strings.TrimPrefix(p.Status.String(), "POST_STATUS_"))))
 		})
 	}

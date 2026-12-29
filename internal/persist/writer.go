@@ -328,6 +328,7 @@ func (w *Writer) Posts(ctx context.Context, posts []*fbv1.Post) error {
 	var read, said []*fbv1.Post
 	for _, p := range posts {
 		if p.StatusOnly {
+			p.PostId = p.StatusPostId
 			said = append(said, p)
 		} else {
 			read = append(read, p)
