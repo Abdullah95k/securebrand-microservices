@@ -229,6 +229,7 @@ var (
 	HotPagesLate         = gauge("hot_pages_late", "Of those, the ones whose check is over an hour overdue, counted from the last timeline read (or word that the page is gone).")
 	AccountRequests      = counterVec("account_requests_total", "registry.account_request.v1 records by outcome (hot, normal, unchanged, unknown_page, full, other_action, other_platform, invalid).", "outcome")
 	LateCounts           = counterVec("late_counts_total", "Counts of hot pages' posts at 7 and 30 days (scheduler.hot_pages.late_counts), by outcome: due (put on a check), read, missed (the scan ended without them; two tries for each age).", "outcome")
+	GonePosts            = counterVec("gone_posts_total", "Posts that disappear (crawler.gone_posts), by event: missing (a check read the timeline to the end without them), noted (Facebook says one isn't there; asked again later), unproven (it says so to a session that read no comments lately, which counts for nothing), there (asked, and it is), gone (marked unavailable), back (marked visible again).", "event")
 	PostRefreshes        = counterVec("post_refreshes_total", "Post comment refreshes dispatched, by kind (refresh, recrawl).", "kind")
 	PostsAlreadyRead     = counterVec("posts_already_read_total", "Comments tasks ended without a request because the post was read after they were queued (crawler.skip_read_posts), by lane.", "lane")
 	PostsUnfinished      = counterVec("posts_unfinished_total", "Comments tasks for what is new that read the post whole instead, because no whole read of it had ever ended, by lane.", "lane")

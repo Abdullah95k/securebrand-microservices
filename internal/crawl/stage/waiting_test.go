@@ -138,18 +138,12 @@ func TestWaitingTaskReadsForAll(t *testing.T) {
 	}
 }
 
-// waitingStage is a post stage with one session to share, and a task for a
-// post with comments.
-func waitingStage(t *testing.T) (*Worker, *Deps, *taskv1.Task) {
+// freshSession gives d one new session, on an exit nothing went wrong on.
+func freshSession(t *testing.T, d *Deps, env *fbtest.Env) {
 	t.Helper()
-	d, _ := workerDeps(t)
-	env := fbtest.New(t, fbtest.Options{Spec: fakefb.Spec{Seed: 5, Pages: 1, PostsPerPage: 2, MaxComments: 20}})
-	cfg, err := config.Load("")
-	if err != nil {
-		t.Fatal(err)
-	}
 	fpBytes, _ := configs.FS.ReadFile("fingerprints.yaml")
 	fps, _ := session.LoadFingerprints(fpBytes)
+	var err error
 	if d.Proxies, err = proxy.New(config.Proxy{}); err != nil {
 		t.Fatal(err)
 	}
@@ -158,8 +152,28 @@ func waitingStage(t *testing.T) (*Worker, *Deps, *taskv1.Task) {
 		func(transport.Options) (transport.Doer, error) { return transport.NewStd(10 * time.Second), nil }); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// stageOn is what a stage needs to read env's pages, with one session.
+func stageOn(t *testing.T, env *fbtest.Env) (*Deps, []string) {
+	t.Helper()
+	d, brokers := workerDeps(t)
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshSession(t, d, env)
 	d.Cfg, d.Loader, d.GQL = cfg, env.Loader, env.GQL
 	d.Emit = &emit.Emitter{Producer: d.Producer, HMACKey: []byte("k")}
+	return d, brokers
+}
+
+// waitingStage is a post stage with one session to share, and a task for a
+// post with comments.
+func waitingStage(t *testing.T) (*Worker, *Deps, *taskv1.Task) {
+	t.Helper()
+	env := fbtest.New(t, fbtest.Options{Spec: fakefb.Spec{Seed: 5, Pages: 1, PostsPerPage: 2, MaxComments: 20}})
+	d, _ := stageOn(t, env)
 	w := &Worker{D: d, LeaseTTL: time.Minute, MaxAttempts: 5, Stages: map[taskv1.Kind]Stage{taskv1.Kind_KIND_POST: &PostStage{D: d}}}
 	page := env.World.Pages()[0]
 	for _, p := range page.Posts {

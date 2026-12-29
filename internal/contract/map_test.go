@@ -8,6 +8,7 @@ import (
 	"time"
 
 	contentv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/content/v1"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
@@ -129,12 +130,52 @@ func TestPostTypes(t *testing.T) {
 			t.Errorf("%v: %v, want %v", in, got, want)
 		}
 	}
+}
+
+// That a post is gone, or back, is one partial event with nothing but that:
+// no count of it is a zero. From the database, a post that is gone goes out
+// whole, with its last counts.
+func TestPostStatusMapsToContract(t *testing.T) {
+	since := timestamppb.New(seen.Add(-time.Hour))
+	hashes := map[string]bool{}
+	for s, want := range map[fbv1.PostStatus]*contentv1.Status{
+		fbv1.PostStatus_POST_STATUS_UNAVAILABLE: {Availability: contentv1.Availability_AVAILABILITY_UNAVAILABLE, Reason: "node_null", Since: since},
+		fbv1.PostStatus_POST_STATUS_VISIBLE:     {Availability: contentv1.Availability_AVAILABILITY_VISIBLE, Since: since},
+	} {
+		evs := Post(&fbv1.Post{Obs: obs(), PostId: 900001, PageId: 100064000000001, CreatedAt: timestamppb.New(seen), Status: s, StatusOnly: true, StatusSince: since}, meta)
+		check(t, evs)
+		if len(evs) != 1 {
+			t.Fatalf("%v: %d events", s, len(evs))
+		}
+		got := proto.Clone(evs[0].Msg).(*contentv1.Post)
+		if !got.Envelope.Partial || got.Envelope.Id != PostID(900001) {
+			t.Errorf("%v: %v", s, got.Envelope)
+		}
+		got.Envelope = nil
+		if w := (&contentv1.Post{AccountId: got.AccountId, Status: want}); !proto.Equal(got, w) {
+			t.Errorf("%v: %v, want %v", s, got, w)
+		}
+		hashes[string(evs[0].Hash)] = true
+	}
 	p := samplePost()
-	p.Status = fbv1.PostStatus_POST_STATUS_UNAVAILABLE
+	visible := Post(p, meta)
+	p.Status, p.StatusSince = fbv1.PostStatus_POST_STATUS_UNAVAILABLE, since
 	evs := Post(p, meta)
 	check(t, evs)
-	if len(evs) != 1 || !evs[0].Msg.(*contentv1.Post).Envelope.Partial {
-		t.Fatalf("an unavailable post is one partial event: %+v", evs)
+	got := evs[0].Msg.(*contentv1.Post)
+	if got.Envelope.Partial || got.Text == nil || got.Status.Availability != contentv1.Availability_AVAILABILITY_UNAVAILABLE ||
+		!proto.Equal(got.Counts, visible[0].Msg.(*contentv1.Post).Counts) || len(evs) != len(visible) {
+		t.Errorf("a gone post from the database: %v", got)
+	}
+	// Back again, it goes out whole, but its counts are no new reading.
+	p.Status, p.StatusSince = fbv1.PostStatus_POST_STATUS_VISIBLE, nil
+	if back := events(Batch{Returned: []*fbv1.Post{p}}, meta); len(back) != 1 || !bytes.Equal(back[0].Hash, visible[0].Hash) || back[0].Topic != TopicPost {
+		t.Errorf("a post that is back: %v", back)
+	}
+	// Each is news after any other.
+	hashes[string(evs[0].Hash)], hashes[string(visible[0].Hash)] = true, true
+	if len(hashes) != 4 {
+		t.Errorf("%d hashes for 4 states", len(hashes))
 	}
 }
 

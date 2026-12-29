@@ -137,6 +137,31 @@ func TestTimelineWithoutFeed(t *testing.T) {
 	}
 }
 
+// Only a null in the place of a post says that it isn't there.
+func TestNodeNullIsExplicit(t *testing.T) {
+	for in, want := range map[string]bool{
+		`{"data":{"node":null},"extensions":{"is_final":true}}`:              true,
+		`{"data":{"node":null}}` + "\n" + `{"extensions":{"is_final":true}}`: true,
+		`{}`:                               false,
+		`{"data":null}`:                    false,
+		`{"data":{}}`:                      false,
+		`{"extensions":{"is_final":true}}`: false,
+		`{"data":{"node":{"__typename":"Feedback","id":"1"}}}`:                          false,
+		`{"data":{"node":null}}` + "\n" + `{"data":{"node":{"__typename":"Feedback"}}}`: false,
+	} {
+		var parts []gjson.Result
+		for _, line := range strings.Split(in, "\n") {
+			parts = append(parts, gjson.Parse(line))
+		}
+		if res, _ := Comments(parts, CommentContext{PostID: 1, PageID: 2}); res.NodeNull != want {
+			t.Errorf("%s: %v, want %v", in, res.NodeNull, want)
+		}
+	}
+	if res, _ := Comments(nil, CommentContext{}); res.NodeNull {
+		t.Error("no answer at all says so")
+	}
+}
+
 // A new-style page's profile names its older Page object, whose node may
 // hold fields the profile's does not.
 func TestPageReadsItsPageObject(t *testing.T) {

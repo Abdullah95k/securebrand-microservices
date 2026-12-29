@@ -49,6 +49,7 @@ type Identity struct {
 	retired     string
 
 	req       atomic.Uint64
+	gaveAt    atomic.Int64 // when it last read a post's comments (unix)
 	limiter   *rate.Limiter
 	sessionID string // __s
 	dpr       float64
@@ -83,6 +84,16 @@ func (id *Identity) holdsReservation() bool {
 	id.mu.Lock()
 	defer id.mu.Unlock()
 	return id.reserved && time.Since(id.born) < reservationTTL
+}
+
+// GaveComments notes that Facebook just gave id a post's comments.
+func (id *Identity) GaveComments() { id.gaveAt.Store(time.Now().Unix()) }
+
+// GivesComments reports whether it did within d. Only then does its answer
+// that a post isn't there say something about the post: a session Facebook
+// limits, or a query it changed, may get that answer for every post.
+func (id *Identity) GivesComments(d time.Duration) bool {
+	return time.Since(time.Unix(id.gaveAt.Load(), 0)) < d
 }
 
 // markRetired marks id for retirement when it is released.

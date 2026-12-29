@@ -47,9 +47,9 @@ func RetryReason(reason string) string {
 		return detect.SoftError.String()
 	case "page load":
 		return detect.Transport.String()
-	case "produce", "checkpoint", "bootstrap":
+	case "produce", "checkpoint", "bootstrap", "unproven":
 		return prefix
-	case "checked accounts", "check share", "check cap", "watermark", "full pass", "seen", "keyword":
+	case "checked accounts", "check share", "check cap", "watermark", "full pass", "seen", "keyword", "missing posts":
 		return "store"
 	}
 	for c := detect.OK; c.String() != "unknown"; c++ {

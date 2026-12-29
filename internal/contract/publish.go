@@ -56,6 +56,10 @@ type Batch struct {
 	Pages    []*fbv1.Page
 	Posts    []*fbv1.Post
 	Comments []*fbv1.Comment
+	// Returned are stored posts that are visible again, whole: a consumer that
+	// took one off when it was gone may not put it back for its status alone
+	// (analysis doesn't). Their counts are no new reading.
+	Returned []*fbv1.Post
 	// Refiled are the posts among Posts that were once filed under their
 	// page's own number.
 	Refiled []Refiled
@@ -85,6 +89,9 @@ func events(b Batch, m Meta) []Event {
 	for _, ps := range b.Posts {
 		evs = append(evs, Post(ps, m)...)
 	}
+	for _, ps := range b.Returned {
+		evs = append(evs, Post(ps, m)[0])
+	}
 	for _, c := range b.Comments {
 		evs = append(evs, Comment(c, m)...)
 	}
@@ -95,7 +102,7 @@ func events(b Batch, m Meta) []Event {
 // stand-in numbers (D-098) are the page of the batch's posts or comments.
 func (p *Publisher) withErased(ctx context.Context, b Batch, m Meta) Meta {
 	var ids []int64
-	for _, ps := range b.Posts {
+	for _, ps := range slices.Concat(b.Posts, b.Returned) {
 		if ps.PageId < 0 {
 			ids = append(ids, ps.PageId)
 		}

@@ -788,6 +788,42 @@ The timeline scan re-reads posts younger than `scheduler.incremental_overlap` (2
 
 **Cost:** the seen lists live in Redis, 12 bytes per top-level comment, until the job finalizes. A post whose comments were all deleted (Facebook counts none) is not read, so it is not checked.
 
+## Posts that disappear
+
+A stored post that can no longer be read is marked `unavailable` (D-168, `crawler.gone_posts`), with the time it was first missing. Everything collected about it stays: text, last counts, comments and media. Logged out, a deleted post, a hidden one and one limited to some visitors look alike, so fbs says "unavailable" and never "deleted".
+
+**What counts:** Facebook's explicit "there is no such post" (a `null` in its place, in an answer without errors) to the request that reads its comments. A login wall, a rate limit, an error or an empty answer never counts. Two signs from two readings are needed:
+
+1. **The timeline:** a check read its stretch of the page's timeline to the end (3 days; on hot pages the daily late-counts scan, about 30 days), and a stored post of that time isn't in it. The check then asks Facebook for each such post. If it says there is none, the post is marked at once.
+2. **The comments:** a reading of the post's comments got that answer. The post is noted, and the page's next check asks again, 30 minutes later at the least.
+
+The answer counts only from a session that Facebook gave comments within the last 15 minutes. One that wasn't asks for the newest stored post first.
+
+**Mass deletions:** once a post is found gone, the stored posts before and after it are asked for too, on each side until three in a row are still there, however old they are. A return is followed the same way.
+
+**How old a post may be:** up to 3 days, every check sees it (3 hours; hot pages 45 minutes). Up to 30 days, the re-readings of its comments do ([Comment refresh of older posts](#comment-refresh-of-older-posts)), and on hot pages the daily late-counts scan. An older post is noticed only as a neighbour of another. A post without stored comments is marked only when its page's timeline doesn't have it either.
+
+**When it is back** (in the timeline, or its comments are readable again), it is `visible` again.
+
+**On the topics:** `content.post.v1` gets one partial event with only the status: `AVAILABILITY_UNAVAILABLE`, reason `node_null`, `since`. A post that is back goes out whole, since analysis ignores a partial event that says "visible". In the database: `posts.status` and `unavailable_at`; `post_index.missing_since`, `missing_asked_at` and `gone_at` hold what is known between readings.
+
+**Cost:** one request for each missing post and about six for its neighbours, at the usual pace, first in line for sessions. No page loads of its own.
+
+**Signals:** `fbs_gone_posts_total{event}`:
+
+| Event | Meaning |
+|---|---|
+| `missing` | a stored post isn't in the timeline stretch; it is asked for |
+| `noted` | a comments reading was told it isn't there, for the first time |
+| `gone` | confirmed and marked |
+| `back` | visible again |
+| `there` | asked for, and there: the timeline had left it out |
+| `unproven` | the answer didn't count: the session is given no comments, or the post never had any stored |
+
+- **`unproven` rises and `gone` doesn't:** Facebook answers `null` for posts that are there, or gives sessions no comments. Look at `fbs_fb_requests_total{query="comments"}` and the registry.
+- **`gone` jumps on many pages at once:** don't believe it before looking at a few of the posts. A restored post comes back by itself at its next reading.
+- **Way back:** `crawler.gone_posts: false`. Nothing is asked, noted or marked any more; what is marked stays until its page's timeline shows it again.
+
 ## One creation time per post
 
 Facebook doesn't give a post the same `creation_time` in every read: two reads can be seconds or days apart. The keys of `posts` and `comments` begin with that time, so a post has one, the time it was first stored with, in `post_index`. The persister looks it up by `post_id` before it writes posts and comments, and registers a new post there first (whoever is first sets the time, post or comment). The refresh list, the deletion checks, the coverage, the captions and the erasure lookup take the time from there too, and so does the post's event on `content.post.v1`.

@@ -74,20 +74,21 @@ func hasFeed(parts []gjson.Result) bool {
 	return false
 }
 
+// allNodesNull reports that Facebook answered that what was asked for isn't
+// there: a null in its place. An answer without it says nothing.
 func allNodesNull(parts []gjson.Result) bool {
-	if len(parts) == 0 {
-		return false
-	}
+	null := false
 	for _, p := range parts {
-		if d := p.Get("data"); d.Exists() {
-			for _, k := range []string{"node", "user", "page"} {
-				if v := d.Get(k); v.Exists() && v.Type != gjson.Null {
+		for _, k := range []string{"node", "user", "page"} {
+			if v := p.Get("data").Get(k); v.Exists() {
+				if v.Type != gjson.Null {
 					return false
 				}
+				null = true
 			}
 		}
 	}
-	return true
+	return null
 }
 
 func story(n *Node, all []*Node, pageID int64, baseURL string) (PostBundle, Report) {

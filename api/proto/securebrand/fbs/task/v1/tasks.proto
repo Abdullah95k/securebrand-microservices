@@ -134,6 +134,16 @@ message CheckScope {
   google.protobuf.Timestamp queued_at = 3;
 }
 
+// MissingScope asks whether a page's posts noted as missing
+// (post_index.missing_since) are gone (crawler.gone_posts). Its kind is
+// KIND_POST: it asks with the request that reads a post's comments.
+message MissingScope {
+  int64 page_id = 1;
+  // A post just found gone, or back: its neighbours are asked first (0 =
+  // none).
+  int64 from_post = 2;
+}
+
 // SessionSnapshot carries a serialised identity when cursors turn out to be
 // bound to a session (decided in Phase 0).
 message SessionSnapshot {
@@ -161,6 +171,7 @@ message Task {
     MediaScope media = 13;
     SearchScope search = 21;
     CheckScope check = 22;
+    MissingScope missing = 24;
   }
   SessionSnapshot affinity = 14;
   uint32 attempt = 15;

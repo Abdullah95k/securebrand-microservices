@@ -24,6 +24,8 @@ func TestRetryReason(t *testing.T) {
 		"produce: kafka down":                                               "produce",
 		"checkpoint: timeout":                                               "checkpoint",
 		"check share: valkey down":                                          "store",
+		"missing posts: postgres down":                                      "store",
+		"unproven: the session is given no comments":                        "unproven",
 		"schema_drift: missing data.node":                                   "schema_drift",
 		"names nothing":                                                     "other",
 		"":                                                                  "other",

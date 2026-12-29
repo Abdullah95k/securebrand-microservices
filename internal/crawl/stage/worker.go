@@ -269,6 +269,9 @@ func scopePage(t *taskv1.Task) int64 {
 	case taskv1.Kind_KIND_PAGE:
 		return t.GetPage().GetPageId()
 	case taskv1.Kind_KIND_POST:
+		if m := t.GetMissing(); m != nil {
+			return m.PageId
+		}
 		return t.GetPost().GetPageId()
 	case taskv1.Kind_KIND_THREAD:
 		return t.GetThread().GetPageId()

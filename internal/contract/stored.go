@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -32,7 +33,12 @@ type cursor struct {
 // pilot's) may lack columns added since, which then read as NULL.
 type schema map[string]bool
 
-func readSchema(ctx context.Context, db *pgxpool.Pool) (schema, error) {
+// querier is a pool or a transaction.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func readSchema(ctx context.Context, db querier) (schema, error) {
 	rows, err := db.Query(ctx, `SELECT table_name || '.' || column_name FROM information_schema.columns
 		WHERE table_schema = current_schema() AND table_name IN ('pages', 'posts', 'comments')`)
 	if err != nil {
@@ -167,18 +173,28 @@ func readPosts(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, si
 }
 
 // postsByKey reads the given posts (by post_created_at and post_id).
-func postsByKey(ctx context.Context, db *pgxpool.Pool, s schema, created []time.Time, ids []int64) ([]*fbv1.Post, error) {
+func postsByKey(ctx context.Context, db querier, s schema, created []time.Time, ids []int64) ([]*fbv1.Post, error) {
 	out, _, err := queryPosts(ctx, db, s, cursor{}, `WHERE (post_created_at, post_id) IN
 		(SELECT * FROM unnest($1::timestamptz[], $2::bigint[]))`, created, ids)
 	return out, err
 }
 
-func queryPosts(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, where string, args ...any) ([]*fbv1.Post, cursor, error) {
+// StoredPosts reads the given posts as they are stored.
+func StoredPosts(ctx context.Context, db querier, created []time.Time, ids []int64) ([]*fbv1.Post, error) {
+	s, err := readSchema(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	return postsByKey(ctx, db, s, created, ids)
+}
+
+func queryPosts(ctx context.Context, db querier, s schema, after cursor, where string, args ...any) ([]*fbv1.Post, cursor, error) {
 	rows, err := db.Query(ctx, `SELECT post_created_at, post_id, page_id, story_id, permalink, post_type, text, text_ranges,
 		hashtags, links, shared_post_id, shared_post_url, is_pinned, is_paid_partnership, author_id, author_name,
 		reaction_count, reactions, reactions_complete, comment_count_total, share_count, view_count, feedback_id,
 		media_ids, status, last_seen_at, `+s.col("", "posts", "captions", "jsonb")+`, `+s.col("", "posts", "captions_state", "text")+`,
-		`+s.col("", "posts", "author_url", "text")+`, `+s.col("", "posts", "author_type", "text")+`, `+s.col("", "posts", "coauthors", "jsonb")+`
+		`+s.col("", "posts", "author_url", "text")+`, `+s.col("", "posts", "author_type", "text")+`, `+s.col("", "posts", "coauthors", "jsonb")+`,
+		`+s.col("", "posts", "unavailable_at", "timestamptz")+`
 		FROM posts `+where, args...)
 	if err != nil {
 		return nil, after, err
@@ -196,11 +212,12 @@ func queryPosts(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, w
 			coauthors                                               []byte
 			total                                                   *int64
 			complete                                                *bool
+			gone                                                    *time.Time
 		)
 		if err := rows.Scan(&created, &p.PostId, &p.PageId, &story, &permalink, &typ, &text, &ranges,
 			&p.Hashtags, &links, &p.SharedPostId, &sharedURL, &p.IsPinned, &p.IsPaidPartnership, &aID, &aName,
 			&total, &byType, &complete, &p.CommentCount, &p.ShareCount, &p.ViewCount, &fid,
-			&p.MediaIds, &status, &seen, &captions, &captionsState, &aURL, &aType, &coauthors); err != nil {
+			&p.MediaIds, &status, &seen, &captions, &captionsState, &aURL, &aType, &coauthors, &gone); err != nil {
 			return nil, after, err
 		}
 		p.Obs, p.CreatedAt = obsAt(seen), timestamppb.New(created)
@@ -216,7 +233,7 @@ func queryPosts(ctx context.Context, db *pgxpool.Pool, s schema, after cursor, w
 		p.CaptionsState = str(captionsState)
 		p.Status = fbv1.PostStatus_POST_STATUS_VISIBLE
 		if status == "unavailable" {
-			p.Status = fbv1.PostStatus_POST_STATUS_UNAVAILABLE
+			p.Status, p.StatusSince = fbv1.PostStatus_POST_STATUS_UNAVAILABLE, ts(gone)
 		}
 		out = append(out, &p)
 		after = cursor{T: created, A: p.PostId}

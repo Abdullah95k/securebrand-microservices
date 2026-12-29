@@ -151,6 +151,19 @@ func TestTopicOfNewPosts(t *testing.T) {
 			t.Errorf("%s: the page task waits in %s", name, got)
 		}
 	}
+	// So does asking whether missing posts are gone, but for a backfill.
+	_, _, page := build(taskv1.Lane_LANE_P1, 0, false)
+	missing := NewMissing(page, 7, 0)
+	if got := Topic(missing, on, now); got != "fbs.task.post.new" || missing.JobId != page.JobId || missing.Lane != page.Lane {
+		t.Errorf("missing posts are asked for in %s: %v", got, missing)
+	}
+	_, _, page = build(taskv1.Lane_LANE_P2, 0, false)
+	if got := Topic(NewMissing(page, 7, 0), on, now); got != "fbs.task.post.p2" {
+		t.Errorf("a backfill's missing posts are asked for in %s", got)
+	}
+	if NewMissing(page, 7, 0).TaskId == NewMissing(page, 7, 5).TaskId || NewMissing(page, 7, 0).TaskId == NewMissing(page, 8, 0).TaskId {
+		t.Error("two missing tasks share an id")
+	}
 	// A post whose time isn't known is not new, but a hot page's goes first.
 	for _, hot := range []bool{false, true} {
 		post, _, _ := build(taskv1.Lane_LANE_P1, 0, hot)

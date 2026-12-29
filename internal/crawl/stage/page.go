@@ -115,7 +115,9 @@ func (s *PageStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 				_ = d.emitUnavailable(ctx, t, sc)
 			}
 			c["pages_unavailable"]++
-			return done(c)
+			out := done(c)
+			out.FollowUps = d.pageGone(ctx, t, sc.PageId)
+			return out
 		default:
 			return classOutcome(t, pl.Class, pl.Reason, st.Cursor, c)
 		}
@@ -217,7 +219,9 @@ timeline:
 		if tl.NodeNull && st.Pages == 0 && st.Cursor == "" {
 			_ = d.emitUnavailable(ctx, t, sc)
 			c["pages_unavailable"]++
-			return done(c)
+			out := done(c)
+			out.FollowUps = d.pageGone(ctx, t, sc.PageId)
+			return out
 		}
 		if tl.NoFeed {
 			// The page id names something without a timeline (a new-style
@@ -228,6 +232,9 @@ timeline:
 			return done(c)
 		}
 
+		if err := d.saw(ctx, t, asked, tl.Posts); err != nil {
+			return retry(t, st.Cursor, "30s", "checkpoint: "+err.Error(), c)
+		}
 		cn := d.captions(ctx, id, tl.Posts)
 		c["captions_fetched"] += cn.fetched
 		c["captions_none"] += cn.none
@@ -322,7 +329,9 @@ timeline:
 			mode == fbv1.CrawlMode_CRAWL_MODE_FULL, brought(t, st)); err != nil {
 			return retry(t, st.Cursor, "30s", "watermark: "+err.Error(), c)
 		}
-		return done(c)
+		out := done(c)
+		out.FollowUps = d.timelineEnd(ctx, t, sc.PageId, stopBefore, finished && !capped && !stopBefore.IsZero())
+		return out
 	}
 	// Yield: continue the stream in a new segment.
 	next := task.Continuation(t, st.Cursor)

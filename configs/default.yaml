@@ -274,6 +274,16 @@ crawler:
   # whole post is due) or waits in the slower line (the page is hot now), and
   # when that task's job was closed. false: every run queues it.
   join_queued_posts: true
+  # A stored post that can't be read any more is marked unavailable, with the
+  # time, and kept with all that was collected; one that can be read again is
+  # marked visible. It takes two signs: the post is missing from a stretch of
+  # its page's timeline that a check read to the end, or Facebook answers that
+  # it isn't there; and Facebook answers so then, or half an hour later or
+  # more. Walls, errors and empty answers never count. Costs a request for
+  # each missing post and a few for its neighbours, at the usual pace and
+  # never a page load (fbs_gone_posts_total). false: nobody asks and nothing
+  # is marked.
+  gone_posts: true
   # How long a task waits for a session (all in use, and every exit pacing or
   # resting its page loads) before it goes to the back of its line. It holds
   # its slot meanwhile, and sessions are given in the order they were asked
