@@ -115,11 +115,14 @@ func (e *Emitter) Post(ctx context.Context, b *kafka.Batch, src Source, p *fbv1.
 
 // PostStatus publishes that a stored post can't be read any more, or can
 // again: a Post with its keys, the status and since when, and nothing else.
+// The post's own ID goes in status_post_id, so that a persister that doesn't
+// know such records passes them over (fb.v1.Post.status_only).
 func (e *Emitter) PostStatus(ctx context.Context, b *kafka.Batch, src Source, p *fbv1.Post, status fbv1.PostStatus, since time.Time) error {
 	if e.PageErased(p.PageId) {
 		return nil
 	}
-	s := &fbv1.Post{PostId: p.PostId, PageId: p.PageId, CreatedAt: p.CreatedAt, Status: status, StatusOnly: true, StatusSince: timestamppb.New(since)}
+	s := &fbv1.Post{PostId: p.PageId, PageId: p.PageId, CreatedAt: p.CreatedAt,
+		Status: status, StatusOnly: true, StatusSince: timestamppb.New(since), StatusPostId: p.PostId}
 	key := strconv.FormatInt(p.PostId, 10)
 	e.stamp(src, "post-status:"+key, s, func(o *fbv1.Observation) { s.Obs = o })
 	return b.AddProto(ctx, topics.Post, key, s)
