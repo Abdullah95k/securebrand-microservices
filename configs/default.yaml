@@ -258,9 +258,14 @@ crawler:
   # The topics must exist before this is switched on. To switch it off
   # without leaving tasks behind: max_age 0, wait until both are empty, then
   # enabled false.
+  # hot_timelines: a hot page's timeline too waits before the other pages'
+  # (fbs.task.page.new, which must exist first), and its task is among the
+  # first to get a session. To switch it off without leaving tasks behind:
+  # scheduler.hot_pages off, wait until the topic is empty, then this off.
   new_posts:
     enabled: false
     max_age: 24h
+    hot_timelines: false
   # A page's every run queues a post's comments again while they still wait
   # to be read. With this, a task ends without a session or a request when
   # its post was read after it was queued and the read left nothing out
@@ -387,7 +392,8 @@ scheduler:
     # Mark known top-level comments (and their replies) deleted when a full
     # read of their post no longer returns them. Only a complete read counts:
     # what it returned (comments plus their reply counts) must match the
-    # post's comment count, within deletion_count_slack (a share; 0 = exact).
+    # post's comment count, from the read or else the last one stored before
+    # it, within deletion_count_slack (a share; 0 = exact).
     detect_deletions: true
     deletion_count_slack: 0
   # Daily Facebook traffic budget, fleet-wide (0 = unlimited). Every interval

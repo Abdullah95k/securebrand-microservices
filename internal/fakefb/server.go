@@ -43,6 +43,10 @@ type Faults struct {
 	// Restricted serves every page as Facebook serves a page restricted to
 	// logged-in viewers: a shell with session tokens, naming nothing.
 	Restricted bool `json:"restricted"`
+	// NoCommentCount leaves the post's comment count out of its comment
+	// lists, as Facebook does for signed-out visitors (December 2026). The
+	// timeline still gives it.
+	NoCommentCount bool `json:"no_comment_count"`
 }
 
 // Options configures a Server.
@@ -182,7 +186,7 @@ func (s *Server) renderer(r *http.Request) *renderer {
 	}
 	return &renderer{base: scheme + "://" + r.Host, mediaKey: s.mediaKey, mediaTTL: s.opts.Faults.MediaTTL,
 		topN: s.opts.TopReactions, inlineRepl: s.opts.InlineReply, drift: s.opts.Faults.Drift, driftReq: s.opts.Faults.DriftRequired,
-		jsOnly: s.opts.Faults.JSOnlyTokens, noID: s.opts.Faults.NoPageID, timeline: first(s.opts.Docs["ProfileCometTimelineFeedRefetchQuery"]),
+		jsOnly: s.opts.Faults.JSOnlyTokens, noID: s.opts.Faults.NoPageID, noCount: s.opts.Faults.NoCommentCount, timeline: first(s.opts.Docs["ProfileCometTimelineFeedRefetchQuery"]),
 		bundle: s.bundlePath(), provided: s.provided()}
 }
 
@@ -597,13 +601,16 @@ func (s *Server) comments(rd *renderer, vars map[string]any) []byte {
 	if edges == nil {
 		edges = []any{}
 	}
+	comments := obj{
+		"edges":     edges,
+		"page_info": obj{"has_next_page": end < len(list), "end_cursor": cursor("c", post.ID, end)},
+	}
+	if !rd.noCount {
+		comments["total_count"] = countAll(post.Comments)
+	}
 	return ndjson(obj{"data": obj{"node": obj{
 		"__typename": "Feedback", "id": fid,
-		"comment_rendering_instance_for_feed_location": obj{"comments": obj{
-			"edges":       edges,
-			"page_info":   obj{"has_next_page": end < len(list), "end_cursor": cursor("c", post.ID, end)},
-			"total_count": countAll(post.Comments),
-		}},
+		"comment_rendering_instance_for_feed_location": obj{"comments": comments},
 	}}, "extensions": obj{"is_final": true}})
 }
 

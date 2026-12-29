@@ -151,6 +151,32 @@ func TestTopicOfNewPosts(t *testing.T) {
 			t.Errorf("%s: the page task waits in %s", name, got)
 		}
 	}
+	// A hot page's timeline does with hot_timelines, but not the scan for its
+	// older posts' counts.
+	timelines := on
+	timelines.HotTimelines = true
+	for name, c := range map[string]struct {
+		lane   taskv1.Lane
+		hot    bool
+		counts []int64
+		cfg    config.NewPosts
+		want   string
+	}{
+		"hot":           {taskv1.Lane_LANE_P1, true, nil, timelines, "new"},
+		"another page":  {taskv1.Lane_LANE_P1, false, nil, timelines, "p1"},
+		"on demand":     {taskv1.Lane_LANE_P0, true, nil, timelines, "p0"},
+		"backfill":      {taskv1.Lane_LANE_P2, true, nil, timelines, "p2"},
+		"older counts":  {taskv1.Lane_LANE_P1, true, []int64{5}, timelines, "p1"},
+		"new posts off": {taskv1.Lane_LANE_P1, true, nil, config.NewPosts{MaxAge: time.Hour, HotTimelines: true}, "p1"},
+	} {
+		_, _, page := build(c.lane, 0, c.hot)
+		page.GetPage().CountsOf = c.counts
+		for what, x := range map[string]*taskv1.Task{"queued": page, "queued again": Retry(page, ""), "going on": Continuation(page, "c")} {
+			if got := Topic(x, c.cfg, now); got != "fbs.task.page."+c.want {
+				t.Errorf("%s, %s: the timeline waits in %s, want %s", name, what, got, c.want)
+			}
+		}
+	}
 	// So does asking whether missing posts are gone, but for a backfill.
 	_, _, page := build(taskv1.Lane_LANE_P1, 0, false)
 	missing := NewMissing(page, 7, 0)

@@ -24,10 +24,11 @@ import (
 // fb.comment.v1) and counts the edit; a post that lost most of its comments
 // is marked too, since what is left matches Facebook's count. Posts whose
 // comments Facebook withholds (a partial or empty list under the full
-// count) are left alone.
+// count) are left alone. The comment lists carry no count, as Facebook's for
+// signed-out visitors: the timeline's, stored before the read, stands in.
 func TestCommentEditsAndDeletions(t *testing.T) {
 	s := Start(t, Options{Spec: fakefb.Spec{Seed: 23, Pages: 1, PostsPerPage: 8, PostSpacing: 20 * time.Hour,
-		MaxComments: 40, ReplyProbability: 0.3, MaxReplies: 3}})
+		MaxComments: 40, ReplyProbability: 0.3, MaxReplies: 3}, Faults: fakefb.Faults{NoCommentCount: true}})
 	ctx := context.Background()
 	key := s.Key(t, api.ScopeJobsWrite, api.ScopeDataRead)
 	page := s.Fake.World.Pages()[0]

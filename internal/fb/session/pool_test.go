@@ -113,8 +113,14 @@ func TestRateLimitsCoolAnIdentityDown(t *testing.T) {
 		}
 		last = wait
 	}
-	// An answer in between starts the count again.
-	id.Record(detect.OK)
+	if last < 59*time.Minute || last > time.Hour {
+		t.Errorf("the last rest is %s, want an hour", last)
+	}
+	// An answer in between starts the count again, however many limits came
+	// before it: the identity works.
+	if retire, reason := id.Record(detect.OK); retire {
+		t.Fatalf("retired as %s by an answer", reason)
+	}
 	for i := 1; i < MaxRateLimits; i++ {
 		if retire, _ := id.Record(detect.RateLimited); retire {
 			t.Fatalf("retired after an answer and %d rate limits", i)

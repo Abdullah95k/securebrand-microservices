@@ -233,6 +233,10 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 
 	if finished || truncated {
 		if pass && exhausted && !truncated {
+			reported := reported
+			if reported == 0 && !t.Limits.GetIncludeReplies() {
+				reported = jobs.RepliesUnread
+			}
 			if err := d.Jobs.EndPass(ctx, t.JobId, t.LineageId, sc.PostId, sc.PostCreatedAt.AsTime(), reported); err != nil {
 				return retry(t, st.Cursor, "30s", "full pass: "+err.Error(), c)
 			}

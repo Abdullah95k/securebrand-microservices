@@ -58,7 +58,9 @@ func ScopeKey(t *taskv1.Task) string {
 
 // GoesFirst reports whether t goes before the rest of the scheduled lane
 // (crawler.new_posts): the comments and replies of a new post, and those of
-// any post of a hot page, which would else wait behind every other page's.
+// any post of a hot page, which would else wait behind every other page's;
+// with hot_timelines a hot page's timeline too, but not the daily scan that
+// only looks at the counts of its older posts.
 // Whether missing posts are gone (MissingScope) is asked there too: a few
 // requests, and only when posts are missing.
 func GoesFirst(t *taskv1.Task, c config.NewPosts, now time.Time) bool {
@@ -67,6 +69,8 @@ func GoesFirst(t *taskv1.Task, c config.NewPosts, now time.Time) bool {
 	}
 	var created *timestamppb.Timestamp
 	switch s := t.Scope.(type) {
+	case *taskv1.Task_Page:
+		return c.HotTimelines && t.Hot && len(s.Page.CountsOf) == 0
 	case *taskv1.Task_Post:
 		created = s.Post.PostCreatedAt
 	case *taskv1.Task_Thread:

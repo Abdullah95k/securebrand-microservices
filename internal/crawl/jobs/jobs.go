@@ -469,8 +469,15 @@ type Pass struct {
 	PostID      int64
 	PostCreated time.Time
 	Start       time.Time
-	Reported    int64 // Facebook's comment count at the end of the pass (0 = unknown)
+	// Reported is Facebook's comment count at the end of the pass, 0 when it
+	// gave none, or RepliesUnread.
+	Reported int64
 }
+
+// RepliesUnread is the Pass.Reported of a read without a count whose job
+// leaves the replies out: how many are new isn't known, so no earlier count
+// can be compared with it.
+const RepliesUnread = -1
 
 // Passes returns the posts read in full, and every post with a seen list
 // (complete or not), so the caller can clear them all.
