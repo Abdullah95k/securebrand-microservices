@@ -475,7 +475,8 @@ func (p *Pool) Save(ctx context.Context) (int, error) {
 // of their sessions, which become idle identities with their tokens and
 // cookies, so the tasks they serve need no page load. Sessions there is no
 // room for (n, Uses, MaxPerTier) go back to the store, for this crawler
-// later or another now. Those it can't rebuild are dropped: an exit no
+// later or another now, and so do those that still rest after a rate limit,
+// until their rest ends. Those it can't rebuild are dropped: an exit no
 // longer configured or cooling down, or another fingerprint profile. It
 // returns how many sessions resumed.
 func (p *Pool) Resume(ctx context.Context, n int) (int, error) {
@@ -509,15 +510,20 @@ func (p *Pool) resume(ctx context.Context, snaps []Snapshot, quota func(tier str
 	return total, err
 }
 
-// putBack stores the sessions of snap that this crawler had no room for
-// under their old owner again, free to take. It is done even when ctx ends:
-// nobody else has them.
+// putBack stores the sessions of snap that this crawler didn't take under
+// their old owner again, free to take: at once, or, when all of them rest,
+// once the first one's rest ends. It is done even when ctx ends: nobody else
+// has them.
 func (p *Pool) putBack(ctx context.Context, snap Snapshot, left []Saved) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	snap.Sessions = left
-	if err := p.cfg.Store.Checkpoint(ctx, snap.Owner, snap, time.Minute); err != nil {
+	rested := slices.MinFunc(left, func(a, b Saved) int { return a.RestUntil.Compare(b.RestUntil) }).RestUntil
+	if err := p.cfg.Store.Checkpoint(ctx, snap.Owner, snap, max(time.Until(rested), time.Minute)); err != nil {
 		return fmt.Errorf("session: %d sessions not put back: %w", len(left), err)
+	}
+	if time.Now().Before(rested) {
+		return nil // the lease keeps them
 	}
 	return p.cfg.Store.Release(ctx, snap.Owner)
 }
@@ -562,12 +568,14 @@ func (p *Pool) room(tier string) int {
 }
 
 // resumeSessions adds the saved sessions to the pool, as many as quota (see
-// resume) and the room allow, and returns how many, and those left.
+// resume) and the room allow, and returns how many, and those left. One that
+// rests is left: it serves no task yet, and the crawler that needs one when
+// its rest ends may be another.
 func (p *Pool) resumeSessions(saved []Saved, quota func(tier string) *int) (added int, left []Saved) {
 	for _, s := range saved {
 		n := quota(s.Tier)
 		p.mu.Lock()
-		full := n == nil || *n <= 0 || p.room(s.Tier) == 0
+		full := n == nil || *n <= 0 || p.room(s.Tier) == 0 || s.resting()
 		p.mu.Unlock()
 		if full {
 			left = append(left, s)
@@ -652,6 +660,10 @@ func (p *Pool) rebuild(s Saved) *Identity {
 	id.tokens, id.bootstrapped = s.Tokens, s.Bootstrapped
 	id.sessionID, id.requests = s.SessionID, s.Requests
 	id.req.Store(s.Req)
+	id.consecBlocks, id.cooldown, id.maxBlocks = s.Limits, s.RestUntil, min(s.MaxLimits, MaxRateLimits)
+	if s.MaxLimits == 0 {
+		id.maxBlocks = maxUnknownBlocks
+	}
 	id.observe = p.observer(ep)
 	return id
 }

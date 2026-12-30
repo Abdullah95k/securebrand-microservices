@@ -36,6 +36,9 @@ type Identity struct {
 	bootstrapped time.Time
 	health       float64
 	consecBlocks int
+	// maxBlocks is how many rate limits in a row close it: MaxRateLimits, or
+	// fewer while its past isn't known (see Pool.rebuild).
+	maxBlocks int
 	// consecFails counts transport failures in a row: an exit that
 	// stopped answering.
 	consecFails int
@@ -108,7 +111,7 @@ func (id *Identity) markRetired(reason string) {
 func newIdentity(id string, ep proxy.Endpoint, fp Fingerprint, d transport.Doer, base *url.URL, rps float64, burst, maxReq int) *Identity {
 	return &Identity{
 		ID: id, Endpoint: ep, FP: fp, Doer: d, Base: base,
-		health: 1, maxRequests: maxReq, born: time.Now(),
+		health: 1, maxBlocks: MaxRateLimits, maxRequests: maxReq, born: time.Now(),
 		limiter:   rate.NewLimiter(rate.Limit(rps), burst),
 		sessionID: randAlnum(6) + ":" + randAlnum(6) + ":" + randAlnum(6),
 		dpr:       pickDPR(id, fp.DevicePixelRatios),
@@ -196,6 +199,12 @@ var rests = [...]time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 
 // (11 Nov: two in a row retired 153 an hour.)
 const MaxRateLimits = len(rests) + 1
 
+// maxUnknownBlocks closes a session sooner that an older version saved,
+// without its rate limits in a row: counted anew, one that Facebook limits
+// would be refused another eight times, as after every restart until
+// 30 December. Once it is answered, it is like any other.
+const maxUnknownBlocks = 2
+
 // Soft errors in a row (server errors, HTML instead of GraphQL, an error
 // payload without data): the second drops the identity's tokens, so its next
 // use loads a page for fresh ones (stale tokens fail every request alike),
@@ -229,7 +238,7 @@ func (id *Identity) record(c detect.Class, pageLoad bool) (retire bool, reason s
 	case c == detect.Transport:
 		score = 0.5
 	default:
-		id.consecBlocks = 0
+		id.consecBlocks, id.maxBlocks = 0, MaxRateLimits
 	}
 	id.health = 0.9*id.health + 0.1*score
 	if c == detect.Transport {
@@ -254,7 +263,7 @@ func (id *Identity) record(c detect.Class, pageLoad bool) (retire bool, reason s
 		id.retired = "checkpoint"
 	case c == detect.LoginWall:
 		id.retired = "login_wall"
-	case id.consecBlocks >= MaxRateLimits:
+	case id.consecBlocks >= id.maxBlocks:
 		id.retired = "blocked"
 	case id.consecFails >= MaxTransportFailures:
 		// Health alone never retires a dead exit: transport failures
@@ -296,6 +305,14 @@ func (id *Identity) coolingDown() bool {
 	return time.Now().Before(id.cooldown)
 }
 
+// AfterRest reports whether id's next answer is its first after a rest: it
+// says whether the limit is over, not how Facebook takes the pace.
+func (id *Identity) AfterRest() bool {
+	id.mu.Lock()
+	defer id.mu.Unlock()
+	return id.consecBlocks > 0
+}
+
 // works reports whether id can send a request now: it has tokens and isn't
 // resting after a rate limit.
 func (id *Identity) works() bool {
@@ -305,8 +322,8 @@ func (id *Identity) works() bool {
 }
 
 // canMove reports whether another crawler can go on with id: it works, and
-// its last request did too. A saved session doesn't say what went wrong
-// before, so the other crawler would start its rests and counts again.
+// its last request did too. A saved session says how many rate limits it had
+// in a row, but not its other failures, which would be counted anew there.
 func (id *Identity) canMove() bool {
 	if _, ok := id.saved(); !ok || !id.works() {
 		return false
@@ -328,6 +345,7 @@ func (id *Identity) saved() (Saved, bool) {
 		ID: id.ID, Tier: id.Endpoint.Tier, Exit: id.Endpoint.Exit, ExitTag: id.Endpoint.Tag, Profile: id.FP.Profile,
 		SessionID: id.sessionID, Req: id.req.Load(), Requests: id.requests, MaxRequests: id.maxRequests,
 		Tokens: id.tokens, Bootstrapped: id.bootstrapped, Cookies: id.Doer.Cookies(id.Base), SavedAt: time.Now(),
+		Limits: id.consecBlocks, MaxLimits: id.maxBlocks, RestUntil: id.cooldown,
 	}, true
 }
 

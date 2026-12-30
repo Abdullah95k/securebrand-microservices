@@ -66,7 +66,16 @@ type Saved struct {
 	Bootstrapped time.Time         `json:"bootstrapped"`
 	Cookies      map[string]string `json:"cookies"`
 	SavedAt      time.Time         `json:"saved_at"`
+	// Limits are its rate limits in a row, MaxLimits how many close it, and
+	// RestUntil is when its rest after the last one ends: a restart takes
+	// nothing off them. MaxLimits is 0 from a version that didn't save them.
+	Limits    int       `json:"limits,omitempty"`
+	MaxLimits int       `json:"max_limits,omitempty"`
+	RestUntil time.Time `json:"rest_until,omitzero"`
 }
+
+// resting reports whether s still rests after a rate limit.
+func (s Saved) resting() bool { return time.Now().Before(s.RestUntil) }
 
 // SavedSessionTTL is how long a saved session stays good to resume: past
 // it, its tokens have likely expired, and a page load is due anyway.

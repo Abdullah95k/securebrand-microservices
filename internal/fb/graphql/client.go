@@ -116,10 +116,11 @@ type Client struct {
 	Rand      func() float64
 	// Ceiling, when set, replaces GlobalRPS with the fleet ceiling AIMD
 	// publishes; Outcomes receives every response (class, lane, wire
-	// bytes) for AIMD and the traffic budget.
+	// bytes, whether it was a session's first after a rest) for AIMD and
+	// the traffic budget.
 	Ceiling  interface{ RPS() int }
 	Outcomes interface {
-		Observe(c detect.Class, lane string, wireBytes int64)
+		Observe(c detect.Class, lane string, wireBytes int64, afterRest bool)
 	}
 	// Breakers short-circuit a (query, doc_id) whose responses keep being
 	// rejected or failing to parse, so a Facebook change does not turn into
@@ -227,7 +228,7 @@ func (c *Client) do(ctx context.Context, id *session.Identity, q registry.Query,
 			session.Outcome(id, detect.Transport)
 		}
 		if c.Outcomes != nil {
-			c.Outcomes.Observe(detect.Transport, req.Lane, int64(len(body))) // the request went out
+			c.Outcomes.Observe(detect.Transport, req.Lane, int64(len(body)), false) // the request went out
 		}
 		metrics.FBRequests.WithLabelValues(q.Name, detect.Transport.String(), tier).Inc()
 		return nil, fmt.Errorf("%w: %w", ErrTransport, err)
@@ -244,9 +245,10 @@ func (c *Client) do(ctx context.Context, id *session.Identity, q registry.Query,
 	if cls == detect.OK && len(parts) == 0 {
 		cls, reason = detect.SoftError, "empty body"
 	}
+	afterRest := id.AfterRest()
 	session.Outcome(id, cls)
 	if c.Outcomes != nil {
-		c.Outcomes.Observe(cls, req.Lane, tr.BytesIn+tr.BytesOut)
+		c.Outcomes.Observe(cls, req.Lane, tr.BytesIn+tr.BytesOut, afterRest)
 	}
 	metrics.FBRequests.WithLabelValues(q.Name, cls.String(), tier).Inc()
 	if exit := id.Endpoint.Exit; exit != "" && c.ExitRPS > 0 { // the crawlers' requests, not registry-sync's checks

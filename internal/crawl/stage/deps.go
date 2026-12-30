@@ -290,9 +290,9 @@ func (d *Deps) observeLoad(pl *session.PageLoad, err error, lane taskv1.Lane) {
 	}
 	switch {
 	case pl != nil:
-		d.GQL.Outcomes.Observe(pl.Class, topics.LaneName(lane), pl.Bytes)
+		d.GQL.Outcomes.Observe(pl.Class, topics.LaneName(lane), pl.Bytes, false)
 	case err != nil:
-		d.GQL.Outcomes.Observe(detect.Transport, topics.LaneName(lane), 0)
+		d.GQL.Outcomes.Observe(detect.Transport, topics.LaneName(lane), 0, false)
 	}
 }
 

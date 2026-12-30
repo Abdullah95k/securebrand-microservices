@@ -311,10 +311,13 @@ type fixedCeiling int
 
 func (c fixedCeiling) RPS() int { return int(c) }
 
-type countingOutcomes struct{ n, blocked int }
+type countingOutcomes struct{ n, blocked, afterRest int }
 
-func (c *countingOutcomes) Observe(cls detect.Class, _ string, _ int64) {
+func (c *countingOutcomes) Observe(cls detect.Class, _ string, _ int64, afterRest bool) {
 	c.n++
+	if afterRest {
+		c.afterRest++
+	}
 	if cls.Blocking() {
 		c.blocked++
 	}
@@ -348,7 +351,17 @@ func TestGlobalLimitFollowsTheCeiling(t *testing.T) {
 	if _, err := env.GQL.Do(ctx, id, req); err != nil {
 		t.Fatal(err)
 	}
-	if lim.seen["global"] != 17 || out.n != 2 || out.blocked != 0 {
+	if lim.seen["global"] != 17 || out.n != 2 || out.blocked != 0 || out.afterRest != 0 {
 		t.Fatalf("ceiling %v, outcomes %+v", lim.seen, out)
+	}
+	// The first answer after a rate limit is marked, the next isn't.
+	session.Outcome(id, detect.RateLimited)
+	for range 2 {
+		if _, err := env.GQL.Do(ctx, id, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out.n != 4 || out.afterRest != 1 {
+		t.Fatalf("outcomes %+v, want one of four after a rest", out)
 	}
 }
