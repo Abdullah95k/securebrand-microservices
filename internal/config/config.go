@@ -470,6 +470,10 @@ type Crawler struct {
 	// JoinQueuedPosts leaves a post's new comment count with the scheduled
 	// task that already waits to read it, instead of queueing it again.
 	JoinQueuedPosts bool `koanf:"join_queued_posts"`
+	// OneReadingPerPost leaves a post whose comments are being read to that
+	// reading, however many segments it takes, instead of reading it again
+	// from the start beside it.
+	OneReadingPerPost bool `koanf:"one_reading_per_post"`
 	// GonePosts asks after posts that are missing, and marks the ones that
 	// Facebook says aren't there as unavailable.
 	GonePosts bool `koanf:"gone_posts"`
@@ -594,6 +598,10 @@ type PostRefresh struct {
 	// with Tiers only applies to pages in those tiers. Posts older than the
 	// last window are no longer refreshed.
 	Windows []RefreshWindow `koanf:"windows"`
+	// MinInterval is the least time between two refreshes of a post whose
+	// page is not hot, whatever its window says; hot pages (hot_pages) keep
+	// to the windows. 0 = every page keeps to them.
+	MinInterval time.Duration `koanf:"min_interval"`
 	// MaxPerJob caps the post refreshes added to one page job.
 	MaxPerJob int `koanf:"max_per_job"`
 	// MaxBackoff caps the doubling of the interval after refreshes that
@@ -801,6 +809,9 @@ func (c *Config) Validate() error {
 			errs = append(errs, errors.New("scheduler.post_refresh.windows need intervals and ascending max_age"))
 			break
 		}
+	}
+	if c.Scheduler.PostRefresh.MinInterval < 0 {
+		errs = append(errs, errors.New("scheduler.post_refresh.min_interval must be >= 0"))
 	}
 	switch c.Kafka.SASL.Mechanism {
 	case "", "plain", "scram-sha-256", "scram-sha-512":

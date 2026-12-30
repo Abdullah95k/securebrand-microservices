@@ -235,6 +235,7 @@ var (
 	PostsAlreadyRead     = counterVec("posts_already_read_total", "Comments tasks ended without a request because the post was read after they were queued (crawler.skip_read_posts), by lane.", "lane")
 	PostsUnfinished      = counterVec("posts_unfinished_total", "Comments tasks for what is new that read the post whole instead, because no whole read of it had ever ended, by lane.", "lane")
 	PostsJoined          = counterVec("posts_joined_total", "Posts not queued because a task that will read their comments already waits (crawler.join_queued_posts), by what asked: check (a page's run), refresh (a due refresh), recrawl (a whole read after one of what is new).", "by")
+	PostsBeingRead       = counterVec("posts_being_read_total", "Posts left to the reading of their comments that is under way (crawler.one_reading_per_post), by what asked: check, refresh, recrawl (as posts_joined_total), task (one queued before).", "by")
 	SessionWait          = histVec("session_wait_seconds", "How long tasks waited for a session, by stage, line (p0, new, p1, p2) and whether they got one (crawler.session_wait).", prometheus.ExponentialBuckets(1, 2, 13), "stage", "line", "got")
 	BreakerState         = gaugeVec("breaker_state", "Circuit breaker state (0 closed, 1 half-open, 2 open).", "name")
 	QueryShortCircuit    = counterVec("fb_query_short_circuit_total", "Requests not sent because the query's breaker is open.", "query")

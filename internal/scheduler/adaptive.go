@@ -158,23 +158,27 @@ type dueRefresh struct {
 	lastCount, collected, total *int64
 	feedbackID, permalink       *string
 	newestComment               *time.Time
-	read                        bool // its comments were read since the last refresh was sent
+	read                        bool       // its comments were read since the last refresh was sent
+	last                        *time.Time // when that was
 }
 
 // DueRefreshes plans up to PostRefresh.MaxPerJob due refreshes of pageID
-// (in tier). It changes nothing: commit, called once the job carrying the
-// refreshes was dispatched, records them and schedules the next ones, so a
-// failed dispatch leaves them due. Posts past every window are dropped by
-// commit too.
-func (a *Adaptive) DueRefreshes(ctx context.Context, pageID int64, tier string) (roots []dispatch.PostRoot, commit func(context.Context) error, err error) {
+// (in tier; hot when clients watch it). It changes nothing: commit, called
+// once the job carrying the refreshes was dispatched, records them and
+// schedules the next ones, so a failed dispatch leaves them due. Posts past
+// every window are dropped by commit too.
+func (a *Adaptive) DueRefreshes(ctx context.Context, pageID int64, tier string, hot bool) (roots []dispatch.PostRoot, commit func(context.Context) error, err error) {
 	pr := a.Cfg.Scheduler.PostRefresh
 	noop := func(context.Context) error { return nil }
 	if !pr.Enabled || pageID == 0 || pr.MaxPerJob <= 0 {
 		return nil, noop, nil
 	}
+	if hot {
+		pr.MinInterval = 0
+	}
 	now := a.now()
 	rows, err := a.DB.Query(ctx, `SELECT r.post_id, r.post_created_at, r.refreshes, r.unchanged, r.recrawls, r.last_comment_count,
-			p.comments_collected, p.comment_count_total, p.feedback_id, p.permalink, coalesce(p.comments_synced_at > r.last_refresh_at, false),
+			p.comments_collected, p.comment_count_total, p.feedback_id, p.permalink, coalesce(p.comments_synced_at > r.last_refresh_at, false), r.last_refresh_at,
 			(SELECT max(c.created_at) FROM comments c WHERE c.post_created_at = r.post_created_at AND c.post_id = r.post_id)
 		FROM post_refresh r JOIN posts p ON p.post_created_at = r.post_created_at AND p.post_id = r.post_id
 		WHERE r.page_id = $1 AND r.next_refresh_at <= $2
@@ -185,7 +189,7 @@ func (a *Adaptive) DueRefreshes(ctx context.Context, pageID int64, tier string) 
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (dueRefresh, error) {
 		d := dueRefresh{pageID: pageID}
 		return d, r.Scan(&d.postID, &d.created, &d.refreshes, &d.unchanged, &d.recrawls, &d.lastCount,
-			&d.collected, &d.total, &d.feedbackID, &d.permalink, &d.read, &d.newestComment)
+			&d.collected, &d.total, &d.feedbackID, &d.permalink, &d.read, &d.last, &d.newestComment)
 	})
 	if err != nil {
 		return nil, noop, err
@@ -274,14 +278,19 @@ func plan(pr config.PostRefresh, tier string, d dueRefresh, now time.Time) (act 
 	}
 	if win != nil {
 		backoff := math.Pow(2, float64(min(unchanged, max(pr.MaxBackoff, 0))))
-		next = now.Add(time.Duration(float64(win.Interval) * backoff))
+		next = now.Add(max(time.Duration(float64(win.Interval)*backoff), pr.MinInterval))
+	}
+	// Planned when its page was hot, or before min_interval was set.
+	early := !recrawl && win != nil && d.last != nil && d.last.Add(pr.MinInterval).After(now)
+	if early {
+		next = d.last.Add(pr.MinInterval)
 	}
 	if recrawls < len(pr.RecrawlAt) && busy {
 		if at := d.created.Add(pr.RecrawlAt[recrawls]); next.IsZero() || at.Before(next) {
 			next = at
 		}
 	}
-	if !recrawl && win == nil {
+	if early || !recrawl && win == nil {
 		if next.IsZero() {
 			return actDrop, root, next, unchanged, recrawls
 		}

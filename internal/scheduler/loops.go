@@ -195,7 +195,7 @@ func (p *Planner) Tick(ctx context.Context) error {
 		var posts []dispatch.PostRoot
 		commit := func(context.Context) error { return nil }
 		if p.Adaptive != nil && d.pageID != nil && lim.IncludeComments {
-			if posts, commit, err = p.Adaptive.DueRefreshes(ctx, *d.pageID, d.tier); err != nil {
+			if posts, commit, err = p.Adaptive.DueRefreshes(ctx, *d.pageID, d.tier, d.hot); err != nil {
 				slog.Warn("planner: post refreshes", "page", d.ref, "err", err)
 				posts, commit = nil, func(context.Context) error { return nil }
 			}

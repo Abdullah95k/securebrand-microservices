@@ -214,9 +214,11 @@ func TestCoverageRecords(t *testing.T) {
 	}
 	scheduled := func() string {
 		t.Helper()
-		// recrawls: none is due to be read whole.
+		// Days after the last refresh (post_refresh.min_interval). recrawls:
+		// none is due to be read whole.
 		if _, err := s.DB.Exec(ctx, `UPDATE post_refresh SET next_refresh_at = CASE WHEN post_created_at < now() - interval '9 days'
-			THEN now() - interval '1 second' ELSE now() + interval '1 day' END, recrawls = 99`); err != nil {
+			THEN now() - interval '1 second' ELSE now() + interval '1 day' END,
+			last_refresh_at = last_refresh_at - interval '4 days', recrawls = 99`); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := s.DB.Exec(ctx, `UPDATE page_schedule SET next_run_at = now() - interval '1 second'`); err != nil {

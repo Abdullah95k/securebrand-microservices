@@ -213,7 +213,7 @@ func Start(t *testing.T, o Options) *Stack {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Dispatch = &dispatch.Dispatcher{DB: db, Jobs: s.tracker, Producer: producer, BaseURL: cfg.FB.BaseURL, NewPosts: cfg.Crawler.NewPosts, JoinQueued: cfg.Crawler.JoinQueuedPosts}
+	s.Dispatch = &dispatch.Dispatcher{DB: db, Jobs: s.tracker, Producer: producer, BaseURL: cfg.FB.BaseURL, NewPosts: cfg.Crawler.NewPosts, JoinQueued: cfg.Crawler.JoinQueuedPosts, OneReading: cfg.Crawler.OneReadingPerPost}
 	s.Adaptive = &scheduler.Adaptive{DB: db, Cfg: cfg}
 	s.Planner = &scheduler.Planner{DB: db, Dispatch: s.Dispatch, Cfg: cfg, Adaptive: s.Adaptive}
 	// Both passes of a request in two ticks: no wait between them.

@@ -27,10 +27,14 @@ func (d *Deps) noted(t *taskv1.Task) bool {
 		t.Seq == 0 && t.Cursor == ""
 }
 
-// joinWaiting returns the job of the task that already waits to read child's
-// post, or "" when child is to be queued. by tells, for the metric, what
+// joinWaiting returns the job of the task that already reads child's post, or
+// waits to, or "" when child is to be queued. by tells, for the metric, what
 // asks for the post.
 func (d *Deps) joinWaiting(ctx context.Context, child *taskv1.Task, by string) string {
+	if cur := d.beingRead(ctx, child, checkpoint.State{}); cur != nil {
+		metrics.PostsBeingRead.WithLabelValues(by).Inc()
+		return cur.Job
+	}
 	if !d.noted(child) {
 		return ""
 	}

@@ -1,11 +1,18 @@
 package scheduler
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kgo"
+
+	contentv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/content/v1"
+	registryv1 "github.com/abdullah95k/securebrand-contracts/gen/go/securebrand/registry/v1"
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	"github.com/abdullah95k/securebrand-microservices/internal/config"
+	"github.com/abdullah95k/securebrand-microservices/internal/store"
+	"github.com/abdullah95k/securebrand-microservices/internal/testenv"
 )
 
 func testScheduler(t *testing.T) config.Scheduler {
@@ -71,6 +78,7 @@ func ptr[T any](v T) *T { return &v }
 
 func TestPlanRefresh(t *testing.T) {
 	pr := testScheduler(t).PostRefresh
+	pr.MinInterval = 0 // as for a hot page
 	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	newest := now.Add(-2 * time.Hour)
 	at := func(age time.Duration) time.Time { return now.Add(-age) }
@@ -165,4 +173,127 @@ func TestPlanRefresh(t *testing.T) {
 	if act, _, _, _, _ := plan(pr, "T1", d, now); act != actDrop {
 		t.Fatalf("after the last recrawl: %v", act)
 	}
+}
+
+// Posts of pages no client watches are read again every 72 hours at most,
+// also those whose refresh was planned with the shorter interval. The whole
+// reads at 7 and 30 days come when they are due.
+func TestPlanRefreshMinInterval(t *testing.T) {
+	pr := testScheduler(t).PostRefresh
+	if pr.MinInterval != 72*time.Hour {
+		t.Fatalf("min_interval %v", pr.MinInterval)
+	}
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	const day = 24 * time.Hour
+	for _, c := range []struct {
+		name         string
+		age          time.Duration
+		last         time.Duration // since its last refresh, 0 = none yet
+		unchanged    int           // refreshes that found nothing, with this one
+		comments     int64
+		recrawls     int
+		act          action
+		next         time.Duration
+		recrawlsNext int
+	}{
+		{name: "its first", age: 3 * day, next: 3 * day},
+		{name: "72 hours after its last", age: 5 * day, last: 3 * day, next: 3 * day},
+		{name: "quiet once", age: 5 * day, last: 3 * day, unchanged: 1, next: 3 * day},
+		{name: "quiet twice", age: 5 * day, last: 3 * day, unchanged: 2, next: 4 * day},
+		{name: "quiet for long", age: 6 * day, last: 3 * day, unchanged: 5, next: 8 * day},
+		{name: "planned a day after its last", age: 4 * day, last: day, act: actPostpone, next: 2 * day},
+		{name: "planned a day after its last, busy, almost a week old", age: 6 * day, last: day, comments: 40, act: actPostpone, next: day},
+		{name: "a busy post's whole read, a day after its last", age: 7*day + time.Hour, last: day, comments: 40, next: 3 * day, recrawlsNext: 1},
+		{name: "the second week", age: 10 * day, last: 3 * day, recrawls: 1, next: 3 * day, recrawlsNext: 1},
+		{name: "the third", age: 20 * day, last: 7 * day, recrawls: 1, next: 7 * day, recrawlsNext: 1},
+	} {
+		d := dueRefresh{postID: 1, pageID: 2, created: now.Add(-c.age), collected: ptr(c.comments), recrawls: c.recrawls}
+		if c.last > 0 {
+			d.last, d.refreshes = ptr(now.Add(-c.last)), 1
+		}
+		if c.unchanged > 0 {
+			d.unchanged, d.read, d.lastCount = c.unchanged-1, true, ptr(c.comments)
+		}
+		act, _, next, _, recrawls := plan(pr, "T1", d, now)
+		if act != c.act || !next.Equal(now.Add(c.next)) {
+			t.Errorf("%s: %v, next in %v; want %v, in %v", c.name, act, next.Sub(now), c.act, c.next)
+		}
+		if act == actRun && recrawls != c.recrawlsNext {
+			t.Errorf("%s: %d whole reads, want %d", c.name, recrawls, c.recrawlsNext)
+		}
+	}
+}
+
+// A hot page's posts keep to the 24 hours, also from when it becomes hot.
+func TestRefreshOfHotPages(t *testing.T) {
+	db := testenv.Postgres(t)
+	ctx := context.Background()
+	cfg := &config.Config{Scheduler: testScheduler(t)}
+	now := time.Now()
+	a := &Adaptive{DB: db, Cfg: cfg}
+	const young, older = 11, 12
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO pages (page_id, vanity) VALUES (1001, 'brand')`)
+	exec(`INSERT INTO page_schedule (page_ref, page_id, interval_seconds, next_run_at) VALUES ('id:1001', 1001, 10800, now())`)
+	for id, age := range map[int64]time.Duration{young: 80 * time.Hour, older: 10 * 24 * time.Hour} {
+		at := now.Add(-age)
+		if err := store.EnsurePartitionFor(ctx, db, "posts", at); err != nil {
+			t.Fatal(err)
+		}
+		exec(`INSERT INTO posts (post_created_at, post_id, page_id, post_type, text, content_hash, first_seen_at, last_seen_at, comments_collected)
+			VALUES ($1, $2, 1001, 'status', 'text', '\x01', $1, $1, 3)`, at, id)
+		exec(`INSERT INTO post_refresh (post_id, page_id, post_created_at, next_refresh_at) VALUES ($1, 1001, $2, now())`, id, at)
+	}
+	due := func(hot bool, want int) {
+		t.Helper()
+		roots, commit, err := a.DueRefreshes(ctx, 1001, "T1", hot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if len(roots) != want {
+			t.Errorf("hot %v: %d posts are read again, want %d", hot, len(roots), want)
+		}
+	}
+	next := func(when string, id int64, want time.Duration) {
+		t.Helper()
+		var h float64
+		if err := db.QueryRow(ctx, `SELECT extract(epoch FROM next_refresh_at - now())::float8 / 3600 FROM post_refresh WHERE post_id = $1`, id).Scan(&h); err != nil {
+			t.Fatal(err)
+		}
+		if h < want.Hours()-0.1 || h > want.Hours()+0.1 {
+			t.Errorf("%s: post %d is read again in %.1f h, want %v", when, id, h, want)
+		}
+	}
+	due(false, 2)
+	next("not hot", young, 72*time.Hour)
+	next("not hot", older, 72*time.Hour)
+	h := &AccountRequests{DB: db, Cfg: config.HotPages{Enabled: true, Interval: 45 * time.Minute, Max: 300}, Refresh: cfg.Scheduler.PostRefresh}
+	ask := func(tier registryv1.Tier) {
+		t.Helper()
+		if err := h.Handle(ctx, &kgo.Record{Value: accountRequest("fb", update, tier, &contentv1.AccountRef{Id: "fb:account:1001", NativeId: "1001"})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ask(hot)
+	next("it became hot", young, 24*time.Hour)
+	next("it became hot", older, 72*time.Hour)
+	exec(`UPDATE post_refresh SET next_refresh_at = now() + interval '48 hours' WHERE post_id = $1`, young)
+	ask(hot) // it is already: the plan stands
+	next("still hot", young, 48*time.Hour)
+	exec(`UPDATE post_refresh SET next_refresh_at = now(), last_refresh_at = now() - interval '24 hours'`)
+	due(true, 2)
+	next("hot", young, 24*time.Hour)
+	// No longer hot: what was planned waits out the longer interval.
+	ask(normal)
+	exec(`UPDATE post_refresh SET next_refresh_at = now(), last_refresh_at = now() - interval '24 hours'`)
+	due(false, 0)
+	next("no longer hot", young, 48*time.Hour)
 }
