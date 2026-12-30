@@ -57,7 +57,7 @@ func serve(ctx context.Context, cfg *config.Config) error {
 	}
 	defer producer.Close()
 	srv := &api.Server{Cfg: cfg, DB: db, ReadDB: read, Redis: rdb,
-		Dispatch: &dispatch.Dispatcher{DB: db, Jobs: jobs.New(rdb), Producer: producer, BaseURL: cfg.FB.BaseURL, NewPosts: cfg.Crawler.NewPosts, JoinQueued: cfg.Crawler.JoinQueuedPosts}}
+		Dispatch: &dispatch.Dispatcher{DB: db, Jobs: jobs.New(rdb), Producer: producer, BaseURL: cfg.FB.BaseURL, NewPosts: cfg.Crawler.NewPosts, JoinQueued: cfg.Crawler.JoinQueuedPosts, OneReading: cfg.Crawler.OneReadingPerPost}}
 	ops := httpserver.NewOps(cfg.HTTP.OpsAddr)
 	ops.AddCheck("postgres", db.Ping)
 	ops.AddCheck("redis", func(ctx context.Context) error { return rdb.Ping(ctx).Err() })

@@ -39,6 +39,9 @@ const hotLock = 4_200_203
 type AccountRequests struct {
 	DB  *pgxpool.Pool
 	Cfg config.HotPages
+	// Refresh is scheduler.post_refresh: a page that becomes hot is no longer
+	// held to its min_interval, nor are the refreshes planned before.
+	Refresh config.PostRefresh
 }
 
 // Handle takes one record: an error means it wasn't applied and the
@@ -121,9 +124,30 @@ func (a *AccountRequests) take(ctx context.Context, value []byte) (outcome strin
 				hot_since = CASE WHEN page_ref = $2 THEN now() END,
 				next_run_at = CASE WHEN page_ref = $2 THEN least(next_run_at, now() + make_interval(secs => $3)) ELSE next_run_at END
 			WHERE page_ref = ANY($1)`, refs, refs[0], a.Cfg.Interval.Seconds())
-		return err
+		if err != nil {
+			return err
+		}
+		return a.refreshSooner(ctx, tx, refs[0])
 	})
 	return outcome, err
+}
+
+// refreshSooner brings the refreshes of a page's posts that min_interval put
+// off to the interval of their window, counted from now.
+func (a *AccountRequests) refreshSooner(ctx context.Context, tx pgx.Tx, ref string) error {
+	younger := time.Duration(0)
+	for _, w := range a.Refresh.Windows {
+		if w.Interval < a.Refresh.MinInterval {
+			if _, err := tx.Exec(ctx, `UPDATE post_refresh SET next_refresh_at = now() + make_interval(secs => $2)
+				WHERE page_id = (SELECT page_id FROM page_schedule WHERE page_ref = $1) AND next_refresh_at > now() + make_interval(secs => $2)
+					AND post_created_at > now() - make_interval(secs => $3) AND post_created_at <= now() - make_interval(secs => $4)`,
+				ref, w.Interval.Seconds(), w.MaxAge.Seconds(), younger.Seconds()); err != nil {
+				return err
+			}
+		}
+		younger = w.MaxAge
+	}
+	return nil
 }
 
 // requestedPage is the page id and the username (lowercase) a request gives

@@ -101,6 +101,9 @@ type Dispatcher struct {
 	// JoinQueued is crawler.join_queued_posts: a scheduled job's refresh of a
 	// post whose comments already wait to be read is left to that task.
 	JoinQueued bool
+	// OneReading is crawler.one_reading_per_post: such a refresh is left to
+	// the reading of the post's comments that is under way.
+	OneReading bool
 }
 
 // ErrTooManyJobs is returned when a client exceeds its concurrent job cap.
@@ -249,7 +252,19 @@ func (d *Dispatcher) Create(ctx context.Context, r Request, maxRunning int) (*Jo
 	}
 	for _, p := range r.Posts {
 		pt, state := task.NewPost(root, p.Mode, p.Scope), jobs.PostPending
-		if d.JoinQueued && r.Lane == taskv1.Lane_LANE_P1 {
+		if d.OneReading && r.Lane != taskv1.Lane_LANE_P0 {
+			// Not while a task that brings the same reads it.
+			_, leave, err := d.Jobs.ReadBy(ctx, p.Scope.PostId, jobs.ReadingOf(pt, d.NewPosts, time.Now()))
+			if err != nil {
+				d.fail(ctx, id, err)
+				return nil, false, err
+			}
+			if leave {
+				state = jobs.PostSkipped
+				metrics.PostsBeingRead.WithLabelValues("refresh").Inc()
+			}
+		}
+		if state == jobs.PostPending && d.JoinQueued && r.Lane == taskv1.Lane_LANE_P1 {
 			// Not while a task that would read it waits for its turn.
 			by, err := d.Jobs.JoinWaiting(ctx, p.Scope.PostId, jobs.WaitingTask(pt, d.NewPosts, time.Now()))
 			if err != nil {

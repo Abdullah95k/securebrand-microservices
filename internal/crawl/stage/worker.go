@@ -99,6 +99,20 @@ func (w *Worker) Run(ctx context.Context, t *taskv1.Task) error {
 	} else if isDone {
 		return w.report(ctx, t, end)
 	}
+	// Another task is reading the post: this one ends, instead of coming back
+	// every 30 seconds until the post is free, only to read it all again.
+	if d.beingRead(ctx, t, checkpoint.State{}) != nil {
+		st, _, err := d.Ckpt.Load(ctx, t.LineageId, t.Seq)
+		if err != nil {
+			return err
+		}
+		if cur := d.beingRead(ctx, t, st); cur != nil {
+			metrics.Tasks.WithLabelValues(name, lane, "being_read").Inc()
+			c := map[string]int64{}
+			st.Resume(c)
+			return w.finish(ctx, t, d.leaveTo(ctx, t, cur, st, c))
+		}
+	}
 	// The owner is this run: another copy of the same task (a redelivery
 	// while this run still goes, a record produced twice) waits for it
 	// instead of running alongside it, where both would produce the next

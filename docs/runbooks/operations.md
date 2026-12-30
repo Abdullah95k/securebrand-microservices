@@ -246,6 +246,13 @@ Symptom: `fbs_parse_total{outcome="drift"}` (alert `FbsSchemaDrift`), or a field
   - **New posts first** (`crawler.new_posts`): the comments and replies of posts under `max_age` (24h) that a scheduled run queues wait in `fbs.task.post.new` and `fbs.task.thread.new`, between p0 and p1. Without it a new post waits behind p1's whole backlog, since a topic is read in the order it was filled. A [hot page's](#hot-pages) wait there too, whatever the post's age, with its refreshes; its backfills stay on p2. While sessions are short, these tasks and p0's get three of every four that come free (`fbs_lane_slots{lane="new"}`, `fbs_kafka_consumer_lag{topic="fbs.task.post.new"}`; `fbs_tasks_total` counts them as p1). With `hot_timelines` a hot page's timeline too waits first, in `fbs.task.page.new` (create that topic before switching it on). Create both topics before switching `new_posts` on. To switch it off, set `max_age: 0` first, and `enabled: false` once both are empty; what waits there otherwise stays until its retention ends.
   - **A page's runs overlap** (`scheduler.overlap_runs`): a run ends only when its last comment is read, and without this the page's next one skips its slot until then. A backlog of a day so keeps pages from being looked at for a day. With it, the next run starts once the last one has read the timeline. `fbs_schedule_slots_total{outcome}` counts the slots `started`, `overlapped` and `skipped`; many `skipped` while the backlog is long is the sign to switch it on, together with `crawler.new_posts`. The posts that still wait aren't queued again (next points).
   - **A post waits once** (`crawler.join_queued_posts`): while a scheduled task that will read a post's comments waits, the page's next runs and the post's refreshes don't queue the post again. They leave the count they saw with that task, which then reads everything asked for until it starts, and their own job ends without the post. `fbs_posts_joined_total{by}` counts them (`check`, `refresh`, `recrawl`). A post is still queued again when the waiting task would read only what is new and the whole post is due, when it waits in p1 and the page has become hot since, and when that task's job was closed or cancelled. On-demand and backfill tasks neither leave nor take counts. The notes are in Valkey (`jobs:waiting:<post id>`, 7 days); without them every run queues the post, as before.
+  - **One reading per post at a time** (`crawler.one_reading_per_post`): a post with many comments takes many turns in the line to read. Until its reading ends, nobody else reads it: the page's next runs and the post's refreshes don't queue it, and a task queued before ends at its turn. Without this every run began the post again at the first comment, so on busy pages the readings took each other's turns, tasks came back every 30 seconds because the post was in use (`fbs_tasks_total{stage="post",outcome="lease_busy"}`), and runs stayed open for days.
+    - *Figures:* `fbs_posts_being_read_total{by}` counts the posts left to a reading under way (`check`, `refresh`, `recrawl`; `task` for one queued before). `fbs_tasks_total{outcome="being_read"}` counts the tasks that ended without a session.
+    - *New comments* that come in meanwhile are read by the page's first run after the reading has ended.
+    - *Who still reads:* on-demand work always; a task that brings more (the whole post, or replies) or waits in a faster line, which then takes the post over. Of two alike, the one that is further goes on.
+    - *A reading that breaks off* holds nothing up: once its job was closed, cancelled or gave up, the next run reads the post. If its task was lost from the queue, that is when the reaper closes the job, or after 24 hours for the `new` and on-demand lines.
+    - *The job of a task that ended this way* says nothing about how the post was read; the reading that goes on does. The post is `skipped` in it.
+    - *Way back:* `one_reading_per_post: false`. The notes are in Valkey (`jobs:reading:<post id>`); without them every task reads, as before.
   - **A task keeps its place** (`crawler.session_wait`, 30m): a task that needs a session while all are in use waits for one where it is, and they are given in the order they were asked for: on-demand work, then new posts and hot pages (three of four while others wait too), then the rest. A waiting task doesn't hold its post or page: an on-demand request for the same one goes ahead of it. `fbs_session_wait_seconds{stage,line,got}` shows how long: `histogram_quantile(0.9, sum by (le, line) (rate(fbs_session_wait_seconds_bucket{stage="post"}[30m])))`. With a backlog, most of the slots hold a waiting task; that is normal, and more slots or pods only make the wait longer. `got="no"` counts those that gave up, went on to another try because every exit was behind its breaker, or were waiting as the crawler stopped (these keep their place too: `fbs_tasks_total{outcome="left"}`).
   - **A post already read** (`crawler.skip_read_posts`): the first of a post's tasks reads it; the others end without a request (`fbs_posts_already_read_total`), so a p1 backlog can fall much faster than requests are made. Since a post waits once, these are the exceptions above, and what was queued before that was built.
   - `fbs_lane_slots{state="waiting",lane="p0"}` above 0 for long means on-demand work is queuing behind tasks that are still finishing. Tasks yield after `crawler.yield_after`, so it clears within a minute; if it persists, add pods.
@@ -697,7 +704,7 @@ This is not the account-score tier called hot: that one only orders pages.
 |---|---|
 | up to 48h | at every check, new comments only |
 | over 48h | at most every 3h |
-| any age | daily refreshes and recrawls as for every page (next section) |
+| any age | refreshes and recrawls as for every page, but daily in the first 7 days (next section) |
 
 - **Replies to older comments** need the post read whole. On a hot page that is at most every 3 hours per post, about as often as on any other page. Until then the replies stay counted as unread, so none is forgotten.
 - **Cap:** `scheduler.hot_pages.max` (300; 0 = no cap). At the cap the next page keeps its usual schedule. Its daily request makes it hot once there is room.
@@ -744,13 +751,15 @@ The timeline scan re-reads posts younger than `scheduler.incremental_overlap` (2
 
 **How often:**
 
-| Post age | Interval |
-|---|---|
-| up to 7 days | 24h |
-| 7–14 days | 72h |
-| 14–30 days | 7d, T0/T1 pages only |
+| Post age | Interval | On hot pages |
+|---|---|---|
+| up to 7 days | 72h | 24h |
+| 7–14 days | 72h | 72h |
+| 14–30 days | 7d, T0/T1 pages only | the same |
 
-- **Backoff:** each refresh that read the post and found nothing new doubles its interval, up to 2^`max_backoff`. One that still waits in the backlog, or was lost there, leaves the interval as it is.
+- **Pages no client watches** wait at least `post_refresh.min_interval` (72h) between two refreshes of a post; [hot pages](#hot-pages) keep to `post_refresh.windows`. A page that becomes hot has its young posts read again within 24 hours. One that no longer is, and refreshes planned before the setting, wait until the 72 hours since the last refresh are over. Way back: `min_interval: 0s`; what was put off by then stays put off, up to 72 hours.
+
+- **Backoff:** each refresh that read the post and found nothing new doubles the window's interval (24h, 72h, 7d), up to 2^`max_backoff`. One that still waits in the backlog, or was lost there, leaves the interval as it is.
 - **Recrawls:** posts with at least `recrawl_min_comments` (20) comments get a full recrawl at 7 and 30 days, to pick up edits and deletions (next section).
 - **Missed replies:** an incremental read takes a post's newest comments and stops at older ones, so it can't see replies added to an old comment. When the post's count grew more than the new comments it found, it spawns a recrawl (`recrawls_spawned`). A post one of whose reply threads was cut short by walls or dead-lettered is read whole on its next pass.
 - **Half-read posts:** when the rest of a post's first read is lost in a queue (its tasks outlived the topic's retention), some of its comments are stored and the older ones are missing. Refreshes that take only what is new would never bring those, so a post no whole read of which ever ended is read whole at its next scheduled or backfill read, also when its count hasn't changed. `fbs_posts_unfinished_total{lane}` counts the refreshes this turned into whole reads (`posts_unfinished` on the job). A whole read counts as ended at the last comment, at a login wall, or at a scheduled job's own cap, but not at the cap of an on-demand job.

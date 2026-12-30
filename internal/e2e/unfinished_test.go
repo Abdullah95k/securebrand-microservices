@@ -34,7 +34,8 @@ func TestHalfReadPostsAreReadToTheEnd(t *testing.T) {
 	run := func() jobView {
 		t.Helper()
 		exec(`UPDATE post_refresh SET next_refresh_at = CASE WHEN post_created_at < now() - interval '80 hours'
-			THEN now() - interval '1 second' ELSE now() + interval '1 day' END`)
+			THEN now() - interval '1 second' ELSE now() + interval '1 day' END,
+			last_refresh_at = last_refresh_at - interval '4 days'`) // past post_refresh.min_interval
 		exec(`UPDATE page_schedule SET next_run_at = now() - interval '1 second'`)
 		if err := s.Planner.Tick(ctx); err != nil {
 			t.Fatal(err)
@@ -91,7 +92,7 @@ func TestHalfReadPostsAreReadToTheEnd(t *testing.T) {
 	}
 	second := run()
 	t.Logf("comment pages: %d, then %d", first.Counters["comment_pages"], second.Counters["comment_pages"])
-	if second.Counters["posts_unfinished"] != 0 || second.Counters["comment_pages"] > int64(len(page.Posts)) {
-		t.Errorf("the next run read posts whole again: %v", second.Counters)
+	if n := second.Counters["comment_pages"]; second.Counters["posts_unfinished"] != 0 || n < older || n > int64(len(page.Posts)) {
+		t.Errorf("the next run read posts whole again, or none: %v", second.Counters)
 	}
 }

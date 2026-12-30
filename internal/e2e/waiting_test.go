@@ -169,3 +169,106 @@ func TestWaitingPostIsQueuedOnce(t *testing.T) {
 		}
 	}
 }
+
+// A post whose comments take many turns to read is read once, though its
+// page is run again and again meanwhile and its refresh comes due: the runs
+// leave it to the reading under way and end without waiting for it. When that
+// reading breaks off, the next run reads the post.
+func TestBigPostIsReadOnce(t *testing.T) {
+	s := Start(t, Options{Spec: fakefb.Spec{Seed: 43, Pages: 1, PostsPerPage: 3, PostSpacing: 30 * time.Hour, MaxComments: 3},
+		Faults: fakefb.Faults{Latency: 100 * time.Millisecond},
+		Config: func(c *config.Config) {
+			c.Crawler.NewPosts.Enabled = true
+			c.Crawler.YieldPages, c.Crawler.CommentsPageSize = 1, 10
+			c.Scheduler.OverlapRuns = true
+			c.Scheduler.FirstRunWindow = 0
+		}})
+	ctx := context.Background()
+	key := s.Key(t, api.ScopeAdmin)
+	page := s.Fake.World.Pages()[0]
+	big := page.Posts[0]
+	for _, p := range page.Posts {
+		if p.CreatedAt.After(big.CreatedAt) {
+			big = p
+		}
+	}
+	if err := s.Fake.World.AddComments(big.ID, 1200); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.DB.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO page_schedule (page_ref, page_id, interval_seconds, next_run_at) VALUES ($1, $2, 10800, now())`, "v:"+page.Vanity, page.ID)
+	run := func() string {
+		t.Helper()
+		exec(`UPDATE page_schedule SET next_run_at = now() - interval '1 second' WHERE page_id = $1`, page.ID)
+		if err := s.Planner.Tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var id string
+		if err := s.DB.QueryRow(ctx, `SELECT last_job_id::text FROM page_schedule WHERE page_id = $1`, page.ID).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	job := func(id string) jobView {
+		return decodeBody[jobView](t, s.Do(t, key, "GET", "/v1/jobs/"+id, nil), 200)
+	}
+	reader := func() (string, uint32) {
+		t.Helper()
+		r, ok, err := s.tracker.ReadingUnderWay(ctx, big.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			return "", 0
+		}
+		return r.Job, r.Seq
+	}
+	begins := func(id string) {
+		t.Helper()
+		waitFor(t, "its reading is under way", time.Minute, func() bool { j, seq := reader(); return j == id && seq >= 2 })
+	}
+
+	// A reading that breaks off: its job is cancelled.
+	broken := run()
+	begins(broken)
+	if err := s.tracker.Cancel(ctx, broken); err != nil {
+		t.Fatal(err)
+	}
+	first := run()
+	begins(first)
+	others := 0
+	for ; others < 3; others++ {
+		id := run()
+		if j := s.waitJob(t, key, id, time.Minute); j.Status != "completed" || j.Counters["comment_pages"] > 4 {
+			t.Errorf("a run while the post is read: %+v", j)
+		}
+		if by, _ := reader(); by != first {
+			break // it has ended
+		}
+	}
+	if others < 2 {
+		t.Fatalf("the post was read before two more runs of its page had ended: the test shows nothing")
+	}
+	j := s.waitJob(t, key, first, 2*time.Minute)
+	if j.Status != "completed" || j.Counters["comments"] < 1200 {
+		t.Errorf("the run that read it: %+v", j)
+	}
+	truth, _ := s.Fake.World.TruthFor(page.ID, time.Time{})
+	for _, p := range truth.Posts {
+		if got := s.comments(t, p.PostID); got != p.TotalComments {
+			t.Errorf("a post from %s: %d comments stored, want %d", p.CreatedAt.Format(time.DateTime), got, p.TotalComments)
+		}
+	}
+	// It has ended, so what comes next is read as before.
+	if err := s.Fake.World.AddComments(big.ID, 4); err != nil {
+		t.Fatal(err)
+	}
+	if j := job(s.waitJob(t, key, run(), time.Minute).ID); j.Counters["comments"] < 4 {
+		t.Errorf("the run after it: %+v", j)
+	}
+}

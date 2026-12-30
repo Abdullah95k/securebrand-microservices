@@ -40,8 +40,13 @@ func (s *PostStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 		return s.D.missing(ctx, t)
 	}
 	out := s.read(ctx, t)
-	if out.Result == Retry {
+	switch out.Result {
+	case Retry:
 		s.D.waitAgain(ctx, out.Next)
+	case Continue:
+		s.D.readingGoesOn(ctx, out.Next)
+	case Done, Fail:
+		s.D.readingEnds(ctx, t)
 	}
 	return out
 }
@@ -95,6 +100,9 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 		st.Cursor = t.Cursor
 	}
 
+	if cur := d.startReading(ctx, t, st); cur != nil {
+		return done(d.leaveTo(ctx, t, cur, st, c)) // it began while this one waited
+	}
 	d.stopWaiting(ctx, t, sc, st)
 
 	query := "comments"

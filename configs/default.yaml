@@ -279,6 +279,15 @@ crawler:
   # whole post is due) or waits in the slower line (the page is hot now), and
   # when that task's job was closed. false: every run queues it.
   join_queued_posts: true
+  # And while a post's comments are being read, which on a big post takes many
+  # turns in the line, no other task reads them: the page's next runs, due
+  # refreshes and tasks queued before leave the post to that reading and end
+  # (fbs_posts_being_read_total). What came in since it began is growth to the
+  # page's next run. A task reads all the same when it brings more or waits in
+  # a faster line (the reading it overtakes then ends), when it is on demand,
+  # and when the reading's job was closed, cancelled or gave up. false: every
+  # run begins the post again until one whole read of it has ended.
+  one_reading_per_post: true
   # A stored post that can't be read any more is marked unavailable, with the
   # time, and kept with all that was collected; one that can be read again is
   # marked visible. It takes two signs: the post is missing from a stretch of
@@ -376,13 +385,16 @@ scheduler:
   # Comments on posts older than incremental_overlap are refreshed on the
   # page's scheduled jobs (up to max_per_job posts each): a newest-first read
   # that stops at the first comment already stored, so an unchanged post
-  # costs one request. Each refresh that read and found nothing new doubles that
-  # post's interval (up to 2^max_backoff). Busy posts get a full recrawl at
+  # costs one request. Each refresh that read and found nothing new doubles
+  # its window's interval for that post (up to 2^max_backoff). Busy posts get a full recrawl at
   # each recrawl_at age to pick up edits and deletions.
   post_refresh:
     enabled: true
     max_per_job: 50
     max_backoff: 3
+    # At least this long between two refreshes of a post, except on hot pages
+    # (hot_pages), which keep to the windows below. 0s: every page does.
+    min_interval: 72h
     windows:
       - {max_age: 168h, interval: 24h}                   # up to 7 days old
       - {max_age: 336h, interval: 72h}                   # 7-14 days
