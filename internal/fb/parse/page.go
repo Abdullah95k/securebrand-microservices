@@ -12,7 +12,7 @@ import (
 )
 
 // PageVersion is recorded in Observation.parser_version.
-const PageVersion = 1
+const PageVersion = 2
 
 var (
 	titleRe   = regexp.MustCompile(`(?s)<title[^>]*>(.*?)</title>`)
@@ -22,6 +22,10 @@ var (
 	// fb://profile/): only the document's own counts, as other pages'
 	// links may appear on anyone's.
 	pageAppURLRe = regexp.MustCompile(`<meta property="al:(?:android|ios):url" content="fb://page/\??(?:id=)?(\d+)`)
+	// A line that is a count and nothing else ("1.4M followers", "980
+	// people like this"), in lower case.
+	followersRe = regexp.MustCompile(`^\W*[\d][\d.,]*\s*[kmb]?\s+(people )?follow(ers?| this)\W*$`)
+	likesRe     = regexp.MustCompile(`^\W*[\d][\d.,]*\s*[kmb]?\s+(people )?likes?( this)?\W*$`)
 )
 
 // The account kinds a page profile reads as (mentions uses the same).
@@ -122,17 +126,23 @@ func Page(html []byte, pageID, requested int64) (*fbv1.Page, Report) {
 		}
 		// Social context lines such as "1.2M followers" / "980K likes", and
 		// a page's "Page · Category" intro line.
+		// A line's "text" may be an object with the line inside and the
+		// places it is formatted at ("length":4 for a bold "1.4M"): only the
+		// line itself, which is among them too, is read.
 		for _, t := range FindAll(m, "text") {
+			if t.Type != gjson.String {
+				continue
+			}
 			if c, ok := strings.CutPrefix(t.String(), introCategory); ok && strings.TrimSpace(c) != "" {
 				p.Categories = appendUnique(p.Categories, strings.TrimSpace(c))
 			}
 			s := strings.ToLower(t.String())
 			switch {
-			case strings.Contains(s, "follower") && p.FollowersCount == nil:
+			case followersRe.MatchString(s) && p.FollowersCount == nil:
 				if v, ok := ParseCount(s); ok {
 					p.FollowersCount = &v
 				}
-			case strings.Contains(s, "like") && !strings.Contains(s, "talking") && p.LikesCount == nil:
+			case likesRe.MatchString(s) && p.LikesCount == nil:
 				if v, ok := ParseCount(s); ok {
 					p.LikesCount = &v
 				}

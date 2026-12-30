@@ -368,8 +368,8 @@ func (r *renderer) pageHTML(p *Page, lsd, datr string, consent bool) []byte {
 		"profilePicLarge": obj{"uri": r.base + "/media/profile_" + strconv.FormatInt(p.ID, 10) + ".jpg"},
 		"cover_photo":     obj{"photo": obj{"image": obj{"uri": r.base + "/media/cover_" + strconv.FormatInt(p.ID, 10) + ".jpg"}}},
 		"profile_social_context": obj{"content": []any{
-			obj{"text": obj{"text": humanCount(p.Likes) + " likes"}},
-			obj{"text": obj{"text": humanCount(p.Followers) + " followers"}},
+			countLine(p.Likes, "likes"),
+			countLine(p.Followers, "followers"),
 		}},
 		"profile_intro_card": obj{"bio": obj{"text": p.Intro}},
 	}
@@ -386,7 +386,7 @@ func (r *renderer) pageHTML(p *Page, lsd, datr string, consent bool) []byte {
 	switch {
 	case p.Profile:
 		// A person: followers, no likes, and no Page object.
-		user["profile_social_context"] = obj{"content": []any{obj{"text": obj{"text": humanCount(p.Followers) + " followers"}}}}
+		user["profile_social_context"] = obj{"content": []any{countLine(p.Followers, "followers")}}
 		user["delegate_page"] = nil
 	case !r.noID:
 		user["delegate_page"] = obj{"id": strconv.FormatInt(p.delegate(), 10), "category_name": p.Category}
@@ -460,6 +460,18 @@ func (r *renderer) pageHTML(p *Page, lsd, datr string, consent bool) []byte {
 	}
 	b.WriteString("</body></html>")
 	return []byte(b.String())
+}
+
+// countLine is a line of the profile header ("1.4M followers"), its number in
+// bold: Facebook puts the ranges of a text's formatting before the text.
+func countLine(n int64, word string) obj {
+	c := humanCount(n)
+	return obj{"text": obj{
+		"aggregated_ranges": []any{}, "color_ranges": []any{}, "delight_ranges": []any{}, "image_ranges": []any{},
+		"inline_style_ranges": []any{obj{"inline_style": "BOLD", "length": len(c), "offset": 0}},
+		"ranges":              []any{},
+		"text":                c + " " + word,
+	}}
 }
 
 func humanCount(n int64) string {
