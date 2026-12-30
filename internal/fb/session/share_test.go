@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -190,6 +191,36 @@ func TestSavedSessionsAreShared(t *testing.T) {
 	look(t, 1, thread)
 	if thread.has() != 10 {
 		t.Fatalf("thread took %d, want the other 10", thread.has())
+	}
+}
+
+// Saved sessions that still rest are nobody's: they count toward no part, and
+// no crawler takes them before their rest ends.
+func TestSavedSessionsThatRestWait(t *testing.T) {
+	mr := miniredis.RunT(t)
+	store := &RedisStore{R: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
+	ctx := context.Background()
+	post, thread := newSharer(t, store, 50, 2), newSharer(t, store, 50, 1)
+	look(t, 1, post, thread)
+	spare(t, store, 30, time.Now())
+	snaps, err := store.TakeOrphans(ctx, "")
+	if err != nil || len(snaps) != 1 {
+		t.Fatal(len(snaps), err)
+	}
+	for i := range 18 {
+		snaps[0].Sessions[i].RestUntil = time.Now().Add(10 * time.Minute)
+	}
+	leave(t, store, "old", snaps[0])
+	look(t, 1, post)
+	if post.has() != 8 {
+		t.Fatalf("post took %d of the 12 that work, want its 8", post.has())
+	}
+	look(t, 3, thread, post)
+	if post.has() != 8 || thread.has() != 4 {
+		t.Fatalf("post %d, thread %d, want 8 and 4", post.has(), thread.has())
+	}
+	if raw, _ := mr.Get(store.snapKey("old")); strings.Count(raw, `"rest_until"`) != 18 || !mr.Exists(store.leaseKey("old")) {
+		t.Fatalf("%d of 18 resting sessions kept", strings.Count(raw, `"rest_until"`))
 	}
 }
 

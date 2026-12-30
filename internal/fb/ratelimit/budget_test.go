@@ -20,7 +20,7 @@ func fill(t *testing.T, rep *Reporter, clk *clock, now time.Time, lanes map[stri
 		clk.t = now.Add(-time.Duration(i) * BudgetSlice).Add(time.Second)
 		for lane, n := range lanes {
 			for range n {
-				rep.Observe(detect.OK, lane, 1000)
+				rep.Observe(detect.OK, lane, 1000, false)
 			}
 		}
 		if err := rep.Flush(context.Background()); err != nil {

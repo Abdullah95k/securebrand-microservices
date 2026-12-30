@@ -396,3 +396,125 @@ func TestResumeByNeed(t *testing.T) {
 		t.Fatalf("left %+v: %v", left, err)
 	}
 }
+
+// A restart takes nothing off a session's rate limits in a row, nor off its
+// rest: until it ends the session waits in the store, for the crawler that
+// needs one then. The next limit goes on where the last one was.
+func TestRestsOutliveARestart(t *testing.T) {
+	mr := miniredis.RunT(t)
+	store := &RedisStore{R: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
+	ctx := context.Background()
+	before, _ := storePool(t, store, storeExits...)
+	limited, _ := before.Acquire(ctx, "isp")
+	works, err := before.Acquire(ctx, "isp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []*Identity{limited, works} {
+		id.SetTokens(htmlx.Tokens{LSD: "lsd-" + id.ID})
+	}
+	for range 4 {
+		Outcome(limited, detect.RateLimited)
+	}
+	limited.cooldown = time.Now().Add(3 * time.Minute) // of its 8
+	Outcome(works, detect.RateLimited)
+	Outcome(works, detect.OK)
+	works.cooldown = time.Time{}
+	if n, err := before.Save(ctx); err != nil || n != 2 {
+		t.Fatalf("saved %d: %v", n, err)
+	}
+
+	after, _ := storePool(t, store, storeExits...)
+	if n, err := after.Resume(ctx, 100); err != nil || n != 1 || idleByID(after, "isp", works.ID) == nil {
+		t.Fatalf("resumed %d (%v), want the one that works", n, err)
+	}
+	if got := idleByID(after, "isp", works.ID); got.AfterRest() || got.maxBlocks != MaxRateLimits {
+		t.Fatalf("the one that works has %d limits, of %d", got.consecBlocks, got.maxBlocks)
+	}
+	// Nobody takes the other out of the store, and puts it back, meanwhile.
+	if ttl := mr.TTL(store.leaseKey(before.owner)); ttl < 2*time.Minute || ttl > 3*time.Minute {
+		t.Fatalf("the resting session is kept for %s, want the 3 minutes its rest takes", ttl)
+	}
+	if n, err := after.Resume(ctx, 100); err != nil || n != 0 {
+		t.Fatalf("%d taken before the rest ended: %v", n, err)
+	}
+
+	// Its rest ends: the snapshot as it would be read then.
+	snap := Snapshot{SavedAt: time.Now()}
+	s, _ := limited.saved()
+	s.RestUntil = time.Now().Add(-time.Second)
+	snap.Sessions = []Saved{s}
+	mr.Del(store.leaseKey(before.owner))
+	leave(t, store, before.owner, snap)
+	if n, err := after.Resume(ctx, 100); err != nil || n != 1 {
+		t.Fatalf("resumed %d after the rest: %v", n, err)
+	}
+	got := idleByID(after, "isp", limited.ID)
+	if !got.works() || !got.AfterRest() {
+		t.Fatal("the session doesn't work after its rest, or forgot why it rested")
+	}
+	Outcome(got, detect.RateLimited)
+	if wait := time.Until(got.cooldown); wait < 14*time.Minute || wait > 15*time.Minute {
+		t.Fatalf("the fifth limit in a row rests %s, want 15m", wait)
+	}
+	for range 3 {
+		if got.RetireReason() != "" {
+			t.Fatal("closed early")
+		}
+		Outcome(got, detect.RateLimited)
+	}
+	if got.RetireReason() != "blocked" {
+		t.Fatal("the eighth limit in a row, counted across the restart, doesn't close it")
+	}
+}
+
+// What a crawler of before 30 December saved doesn't say how many rate limits
+// a session had: the second in a row closes it, also after another restart.
+// An answer makes it like any other.
+func TestSessionsOfUnknownPastCloseSooner(t *testing.T) {
+	mr := miniredis.RunT(t)
+	store := &RedisStore{R: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
+	ctx := context.Background()
+	spare(t, store, 3, time.Now())
+	if raw, err := mr.Get(store.snapKey("old")); err != nil || strings.Contains(raw, "limits") || strings.Contains(raw, "rest_until") {
+		t.Fatalf("the snapshot isn't an old one: %v %s", err, raw)
+	}
+	pool, _ := storePool(t, store, storeExits...)
+	if n, err := pool.Resume(ctx, 3); err != nil || n != 3 {
+		t.Fatal(n, err)
+	}
+	ids := pool.idle["isp"]
+	refused, answered, untried := ids[0], ids[1], ids[2]
+	Outcome(refused, detect.RateLimited)
+	if wait := time.Until(refused.cooldown); refused.RetireReason() != "" || wait > time.Minute || wait < 50*time.Second {
+		t.Fatalf("after one limit: %q, rests %s", refused.RetireReason(), wait)
+	}
+	Outcome(answered, detect.OK)
+	for range MaxRateLimits - 1 {
+		Outcome(answered, detect.RateLimited)
+	}
+	if answered.RetireReason() != "" {
+		t.Fatal("one that answered closes early")
+	}
+	refused.cooldown, answered.cooldown = time.Time{}, time.Time{}
+	if n, err := pool.Save(ctx); err != nil || n != 3 {
+		t.Fatal(n, err)
+	}
+
+	next, _ := storePool(t, store, storeExits...)
+	if n, err := next.Resume(ctx, 3); err != nil || n != 3 {
+		t.Fatal(n, err)
+	}
+	for id, more := range map[string]int{refused.ID: 1, answered.ID: 1, untried.ID: 2} {
+		got := idleByID(next, "isp", id)
+		for i := range more {
+			if got.RetireReason() != "" {
+				t.Fatalf("closed after %d more limits, want %d", i, more)
+			}
+			Outcome(got, detect.RateLimited)
+		}
+		if got.RetireReason() != "blocked" {
+			t.Fatalf("not closed after %d more limits", more)
+		}
+	}
+}

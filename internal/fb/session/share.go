@@ -112,7 +112,9 @@ func (p *Pool) share(ctx context.Context) error {
 	orphans := map[string]int{}
 	for _, snap := range left {
 		for _, s := range snap.Sessions {
-			orphans[s.Tier]++
+			if !s.resting() {
+				orphans[s.Tier]++
+			}
 		}
 	}
 	want, lack := map[string]*int{}, map[string]int{}

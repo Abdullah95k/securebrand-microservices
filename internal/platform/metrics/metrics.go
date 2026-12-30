@@ -46,7 +46,7 @@ func ResetLeaderGauges() {
 		v.Reset()
 	}
 	for _, g := range []prometheus.Gauge{MentionChecksUsed, MentionInFlight, MentionEvents, AIMDCeiling, FleetRPS,
-		BudgetBackfillPaused, BudgetStretch, FleetBlockRate, HotPages, HotPagesMax,
+		BudgetBackfillPaused, BudgetStretch, FleetBlockRate, AIMDBlockRate, HotPages, HotPagesMax,
 		HotPagesScheduled, HotPagesLate, ErasureUnanswered} {
 		g.Set(0)
 	}
@@ -249,6 +249,7 @@ var (
 	BudgetBackfillPaused = gauge("budget_backfill_paused", "1 while the budget holds backfill (p2) back.")
 	BudgetStretch        = gauge("budget_stretch", "Interval factor the budget applies to the slow tiers (1 = none).")
 	FleetBlockRate       = gauge("fleet_block_rate", "Share of fleet GraphQL responses that were blocks (last AIMD window).")
+	AIMDBlockRate        = gauge("aimd_block_rate", "The same without sessions' first answers after a rest: what AIMD goes by.")
 	LaneSlots            = gaugeVec("lane_slots", "Shared crawl slots per stage and lane: used, or tasks waiting for one.", "stage", "lane", "state")
 	APIRequests          = counterVec("api_requests_total", "API requests.", "route", "code")
 	KafkaProduce         = counterVec("kafka_produce_total", "Produced records.", "topic", "outcome")
