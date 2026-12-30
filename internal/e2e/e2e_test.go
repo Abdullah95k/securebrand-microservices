@@ -142,8 +142,11 @@ func TestEndToEnd(t *testing.T) {
 			t.Fatalf("load report %+v, job counters %v", rep, j.Counters)
 		}
 	}
-	if n := count(t, s, `SELECT count(*) FROM pages WHERE page_id = $1 AND name = $2 AND followers_count > 0 AND kind = 'page'`, page.ID, page.Name); n != 1 {
-		t.Fatal("page profile (a page) not stored")
+	// Its followers and likes as the header rounds them ("1.4M").
+	if n := count(t, s, `SELECT count(*) FROM pages WHERE page_id = $1 AND name = $2 AND kind = 'page'
+		AND abs(followers_count - $3::bigint) * 10 <= $3 AND abs(likes_count - $4::bigint) * 10 <= $4`,
+		page.ID, page.Name, page.Followers, page.Likes); n != 1 {
+		t.Fatal("page profile (a page, its followers and likes) not stored")
 	}
 	// The unified contract's topics carry what was stored, every event
 	// passing the contract's production checks (contractIDs).
