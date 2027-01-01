@@ -474,6 +474,15 @@ type Crawler struct {
 	// reading, however many segments it takes, instead of reading it again
 	// from the start beside it.
 	OneReadingPerPost bool `koanf:"one_reading_per_post"`
+	// FullLookEvery is how often a scheduled check of a page reads its
+	// timeline back through the last three days; the checks in between stop
+	// at the posts already known, and leave those posts' new comments to the
+	// next one that goes back. Hot pages' checks always go back. 0: so do all.
+	FullLookEvery time.Duration `koanf:"full_look_every"`
+	// SkipReadThreads leaves a reply thread out of a whole re-reading of its
+	// post too, not only of a reading of what is new, when Facebook counts no
+	// more replies in it than when it was last read.
+	SkipReadThreads bool `koanf:"skip_read_threads"`
 	// GonePosts asks after posts that are missing, and marks the ones that
 	// Facebook says aren't there as unavailable.
 	GonePosts bool `koanf:"gone_posts"`
@@ -745,6 +754,9 @@ func (c *Config) Validate() error {
 		if (stage != "page" && stage != "post" && stage != "thread") || w < 1 || w > 100 {
 			errs = append(errs, fmt.Errorf("crawler.session_weights: %s: %d must be page, post or thread with 1 to 100", stage, w))
 		}
+	}
+	if d := c.Crawler.FullLookEvery; d < 0 || d > 48*time.Hour {
+		errs = append(errs, errors.New("crawler.full_look_every must be 0 to 48h (a look goes back three days)"))
 	}
 	if d := c.Scheduler.ReaperMaxAgeBackfill; d < 0 || d > 7*24*time.Hour {
 		errs = append(errs, errors.New("scheduler.reaper_max_age_backfill must be 0 to 168h (a job's state is kept that long)"))

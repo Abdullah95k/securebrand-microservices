@@ -12,6 +12,7 @@ import (
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	taskv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fbs/task/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/config"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/checkpoint"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/task"
@@ -98,7 +99,7 @@ func TestLostThreadMarksThePost(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer prod.Close()
-	d := &Deps{Producer: prod, Jobs: jobs.New(rdb), Ckpt: checkpoint.New(rdb)}
+	d := &Deps{Cfg: &config.Config{}, Producer: prod, Jobs: jobs.New(rdb), Ckpt: checkpoint.New(rdb)}
 	ps := &PageStage{D: d}
 	page := task.NewPage("job1", taskv1.Lane_LANE_P1, fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL, "v:brand", 9, "", &taskv1.Limits{IncludeComments: true})
 	n := int64(5)
@@ -107,7 +108,7 @@ func TestLostThreadMarksThePost(t *testing.T) {
 		t.Fatal(err)
 	}
 	skipped := func() bool {
-		pt, state := ps.commentsTask(ctx, page, fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL, post)
+		pt, state := ps.commentsTask(ctx, page, fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL, post, false)
 		return pt == nil && state == jobs.PostSkipped
 	}
 	if !skipped() {

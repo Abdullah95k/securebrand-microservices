@@ -39,6 +39,47 @@ type PageStage struct{ D *Deps }
 // re-read so their counts stay fresh.
 const refreshHorizon = 72 * time.Hour
 
+// knownStop is how many posts in a row a short look must already know to end.
+// An answer holds about three posts.
+const knownStop = 2
+
+// looksApart reports whether the scheduled checks of t's page look back only
+// every crawler.full_look_every.
+func (d *Deps) looksApart(t *taskv1.Task) bool {
+	return d.Cfg.Crawler.FullLookEvery > 0 && !t.Hot && t.Lane == taskv1.Lane_LANE_P1
+}
+
+// shortLook reports whether a scheduled check of the page only looks for new
+// posts, because one that read the timeline back to refreshHorizon ended less
+// than crawler.full_look_every ago. Checks don't come on the minute, so one
+// that comes up to an eighth of it early goes back too. Hot pages' always do.
+func (d *Deps) shortLook(ctx context.Context, t *taskv1.Task, page int64, now time.Time) bool {
+	if !d.looksApart(t) {
+		return false
+	}
+	every := d.Cfg.Crawler.FullLookEvery
+	last := d.Ckpt.LookedBack(ctx, page)
+	return !last.IsZero() && now.Sub(last) < every-every/8
+}
+
+// lookEnded records that a check's look at the page's timeline ended.
+func (d *Deps) lookEnded(ctx context.Context, t *taskv1.Task, page int64, short bool) {
+	if t.Lane != taskv1.Lane_LANE_P1 {
+		return
+	}
+	if short {
+		metrics.TimelineLooks.WithLabelValues("short").Inc()
+		return
+	}
+	metrics.TimelineLooks.WithLabelValues("full").Inc()
+	if d.Cfg.Crawler.FullLookEvery <= 0 {
+		return
+	}
+	if err := d.Ckpt.SetLookedBack(ctx, page, d.now()); err != nil {
+		slog.Warn("page: its look back was not recorded; the next check goes back again", "job", t.JobId, "err", err)
+	}
+}
+
 func (s *PageStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	d := s.D
 	sc := t.GetPage()
@@ -172,6 +213,7 @@ timeline:
 	cutoff := task.MaxAgeCutoff(t.Limits, now)
 	mode := t.Mode
 	var stopBefore time.Time // incremental boundary
+	var known time.Time      // the newest post known, for a check that ends there (shortLook)
 	if mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
 		wm := sc.Watermark.AsTime()
 		if sc.Watermark == nil {
@@ -191,10 +233,17 @@ timeline:
 			if h := now.Add(-refreshHorizon); h.Before(stopBefore) {
 				stopBefore = h
 			}
+			if d.shortLook(ctx, t, sc.PageId, now) {
+				known = wm.Add(d.Cfg.Scheduler.IncrementalOverlap)
+			}
 		}
 	}
 
 	stopOld := int32(d.Cfg.Crawler.ConsecutiveOldStop)
+	short := !known.IsZero()
+	if short {
+		stopOld = min(stopOld, knownStop)
+	}
 	q, _ := d.GQL.Registry.Get("timeline")
 	src := emit.Source{JobID: t.JobId, Query: "timeline", DocID: q.DocID, ParserVersion: parse.TimelineVersion, Mode: mode}
 	var oldest time.Time
@@ -252,7 +301,11 @@ timeline:
 				}
 				continue
 			}
-			st.ConsecutiveOld = 0
+			if !short || created.After(known) {
+				st.ConsecutiveOld = 0
+			} else if !pinned {
+				st.ConsecutiveOld++ // its counts came with the answer all the same
+			}
 			if t.Limits.GetMaxPosts() > 0 && st.PostsSeen >= t.Limits.MaxPosts {
 				finished, capped, read = true, true, i
 				break
@@ -273,7 +326,7 @@ timeline:
 			}
 			c["posts"]++
 			c["media_queued"] += n
-			if child, state := s.commentsTask(ctx, t, mode, p); child != nil {
+			if child, state := s.commentsTask(ctx, t, mode, p, short); child != nil {
 				// Not again when this job already collected the post (a
 				// refresh riding on the job), nor while a task that would
 				// read it waits for its turn.
@@ -329,8 +382,11 @@ timeline:
 			mode == fbv1.CrawlMode_CRAWL_MODE_FULL, brought(t, st)); err != nil {
 			return retry(t, st.Cursor, "30s", "watermark: "+err.Error(), c)
 		}
+		if finished && !stopBefore.IsZero() {
+			d.lookEnded(ctx, t, sc.PageId, short)
+		}
 		out := done(c)
-		out.FollowUps = d.timelineEnd(ctx, t, sc.PageId, stopBefore, finished && !capped && !stopBefore.IsZero())
+		out.FollowUps = d.timelineEnd(ctx, t, sc.PageId, stopBefore, finished && !capped && !stopBefore.IsZero() && !short)
 		return out
 	}
 	// Yield: continue the stream in a new segment.
@@ -407,8 +463,10 @@ func (d *Deps) looked(ctx context.Context, t *taskv1.Task, posts []parse.PostBun
 	}
 }
 
-// commentsTask decides whether a post's comments must be (re)collected.
-func (s *PageStage) commentsTask(ctx context.Context, t *taskv1.Task, mode fbv1.CrawlMode, p *fbv1.Post) (*taskv1.Task, string) {
+// commentsTask decides whether a post's comments must be (re)collected. A
+// short look leaves those of a post read before to the next one that goes
+// back (shortLook).
+func (s *PageStage) commentsTask(ctx context.Context, t *taskv1.Task, mode fbv1.CrawlMode, p *fbv1.Post, short bool) (*taskv1.Task, string) {
 	lim := t.Limits
 	reported := p.GetCommentCount()
 	if !lim.GetIncludeComments() {
@@ -432,6 +490,10 @@ func (s *PageStage) commentsTask(ctx context.Context, t *taskv1.Task, mode fbv1.
 			if reported <= prev.Reported && prev.ThreadsComplete && s.D.Ckpt.Incomplete(ctx, p.PostId) == "" {
 				return nil, jobs.PostSkipped
 			}
+			if short && !s.D.waits(ctx, p.PostId) {
+				metrics.LeftOut.WithLabelValues("posts_until_look").Inc()
+				return nil, jobs.PostSkipped
+			}
 			if t.Hot && s.D.now().Sub(p.CreatedAt.AsTime()) >= s.D.Cfg.Scheduler.HotPages.CommentsFresh && s.D.hotRest(t, prev.ReadAt) {
 				return nil, jobs.PostSkipped // a later check reads it
 			}
@@ -439,10 +501,23 @@ func (s *PageStage) commentsTask(ctx context.Context, t *taskv1.Task, mode fbv1.
 			if prev.NewestComment > 0 {
 				scope.CommentsWatermark = timestamppb.New(time.Unix(prev.NewestComment, 0))
 			}
-			scope.CommentsSeen = prev.Reported
+			scope.CommentsSeen = s.D.accounted(t, prev)
 		}
 	}
 	return task.NewPost(t, cmode, scope), ""
+}
+
+// accounted is how many of a post's comments its last reading accounts for, to
+// tell what its count has grown by since. That is the count the reading was
+// queued with. Where looks back are hours apart, a post that waits long gets
+// comments its count doesn't have yet, and the reading brings them: without
+// them in the sum, the next look would take them for replies nobody found,
+// and have the whole post read again.
+func (d *Deps) accounted(t *taskv1.Task, pc checkpoint.PostCache) int64 {
+	if !d.looksApart(t) {
+		return pc.Reported
+	}
+	return pc.Reported + pc.Late
 }
 
 // hotRest reports whether a hot page's check is too soon after last (unix)

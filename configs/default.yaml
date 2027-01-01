@@ -290,6 +290,21 @@ crawler:
   # and when the reading's job was closed, cancelled or gave up. false: every
   # run begins the post again until one whole read of it has ended.
   one_reading_per_post: true
+  # A page's check reads its timeline back through the last three days, for
+  # the new comments and counts of those posts and to notice deleted ones.
+  # With this, only one check every full_look_every does (e.g. 12h); the
+  # others stop at the posts already known, so new posts are found as soon as
+  # before and the rest up to full_look_every later. Hot pages (scheduler.
+  # hot_pages) and on-demand jobs always go back. fbs_timeline_looks_total
+  # counts both kinds. 0: every check goes back.
+  full_look_every: 0
+  # A whole re-reading of a post asks for every reply thread again. With this
+  # it leaves out the threads whose reply count hasn't grown since they were
+  # read, as readings of what is new always do (fbs_left_out_total
+  # {what="threads_unchanged"}). What it no longer notices: a reply that was
+  # edited, and one deleted while another was added. On-demand jobs still
+  # read every thread.
+  skip_read_threads: false
   # A stored post that can't be read any more is marked unavailable, with the
   # time, and kept with all that was collected; one that can be read again is
   # marked visible. It takes two signs: the post is missing from a stretch of

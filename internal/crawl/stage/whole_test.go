@@ -10,6 +10,7 @@ import (
 
 	fbv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fb/v1"
 	taskv1 "github.com/abdullah95k/securebrand-microservices/gen/go/securebrand/fbs/task/v1"
+	"github.com/abdullah95k/securebrand-microservices/internal/config"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/checkpoint"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/jobs"
 	"github.com/abdullah95k/securebrand-microservices/internal/crawl/task"
@@ -111,14 +112,14 @@ func TestHalfReadPostIsReadWhole(t *testing.T) {
 // also when Facebook's count hasn't moved since a read of what is new. An
 // on-demand run goes by the last read, whatever that was.
 func TestRunAsksForTheWholeOfAHalfReadPost(t *testing.T) {
-	d := &Deps{Ckpt: checkpoint.New(testenv.Redis(t))}
+	d := &Deps{Cfg: &config.Config{}, Ckpt: checkpoint.New(testenv.Redis(t))}
 	ctx := context.Background()
 	ps := &PageStage{D: d}
 	n := int64(9)
 	post := &fbv1.Post{PostId: 300, PageId: 9, CommentCount: &n, CreatedAt: timestamppb.Now()}
 	asks := func(lane taskv1.Lane) (fbv1.CrawlMode, string) {
 		page := task.NewPage("job", lane, incremental, "v:x", 9, "", &taskv1.Limits{IncludeComments: true})
-		pt, state := ps.commentsTask(ctx, page, incremental, post)
+		pt, state := ps.commentsTask(ctx, page, incremental, post, false)
 		return pt.GetMode(), state
 	}
 	set := func(pc checkpoint.PostCache) {

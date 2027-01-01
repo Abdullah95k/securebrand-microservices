@@ -689,6 +689,33 @@ Pages registered without `schedule.interval_hours` are scheduled adaptively. Eve
 - **Low relevance is kept, crawled last:** nothing is skipped for it. It lowers the account score above, and in the mentions queue an account's highest relevance seen adds half its value to its priority.
 - **Commenters on Iraqi posts:** a comment's mention events (its author, and whom it names) take its post's relevance when that is higher (`post_index.relevance`), so the people who comment on Iraqi posts are checked first, whatever the comment says. An edit to the post changes it for the comments read after.
 
+## Reading less often
+
+More pages on the same addresses at the same pace means fewer requests for each page (the owner, 2 Jan; the platform's D-220). Each part has its own switch, off in the image; switched off again, everything is as before at once, and nothing stored is touched.
+
+**One look back every 12 hours** (`crawler.full_look_every: 12h`). Every check used to read the page's timeline back through the last three days. With this, only the first check after 12 hours does; the others end after two posts in a row that are already known.
+
+| | At the latest |
+|---|---|
+| A new post and its first comments | at the next check, as before |
+| New comments of a known post; a deleted post | 12 hours later |
+| Likes, shares and comment counts | 12 hours later; the newest two or three posts at every check, since they come with the answer |
+
+- [Hot pages'](#hot-pages) checks, on-demand jobs and backfills always go back.
+- A post that no whole reading has ended for yet is still queued by every check, unless it waits already.
+- A check counts as due from 10.5 hours on (an eighth early), since checks don't come on the minute. A look back that broke off at a wall isn't one: the next check goes back again.
+- A post whose count grew by more than the new comments found is read whole, for the replies to old comments. With looks hours apart, comments also arrive while a post waits in its line, before its count shows them; they are told from replies by their time, so they ask for no whole reading. `fbs_growth_recrawls_total` counts the whole readings asked for: it should fall, not rise.
+- When a page was last looked back at is in Valkey (`pl:<page id>`, 7 days); without it, the next check goes back.
+- *Figures:* `fbs_timeline_looks_total{look="full"|"short"}`: with checks every 3 hours about one in four is full. `fbs_left_out_total{what="posts_until_look"}` counts the posts with new comments that a check left for the next look back (the same post again at every check until then).
+- *Way back:* `full_look_every: 0`.
+
+**Unchanged reply threads** (`crawler.skip_read_threads: true`). A whole re-reading of a post (its comment count grew by more than the new comments found, a recrawl at 7 or 30 days, a lost thread) asked for every reply thread again. With this it leaves out those in which Facebook counts no more replies than when they were last read. All pages, hot ones too; on-demand jobs still read every thread.
+
+- *What is no longer noticed:* a reply edited later, its new likes, and a reply deleted while another was added. The check for deleted comments isn't affected: it goes by the comments and their reply counts.
+- What was read of a thread is in Valkey (`tc:<comment id>`, 45 days); without it the thread is read.
+- *Figures:* `fbs_left_out_total{what="threads_unchanged"}`.
+- *Way back:* `skip_read_threads: false`. To read a post's threads again in any case, use an on-demand job.
+
 ## Hot pages
 
 The pages clients watch (D-088) are checked every 45 minutes instead of every 3 hours. The platform names them on `registry.account_request.v1`; fbs reads it with group `fbs-account-requests`. **Switch:** `scheduler.hot_pages.enabled`, off until the platform turns it on. Off again, every page is back on its usual schedule at once, and the marks are kept for the next time.
@@ -812,7 +839,7 @@ The answer counts only from a session that Facebook gave comments within the las
 
 **Mass deletions:** once a post is found gone, the stored posts before and after it are asked for too, on each side until three in a row are still there, however old they are. A return is followed the same way.
 
-**How old a post may be:** up to 3 days, every check sees it (3 hours; hot pages 45 minutes). Up to 30 days, the re-readings of its comments do ([Comment refresh of older posts](#comment-refresh-of-older-posts)), and on hot pages the daily late-counts scan. An older post is noticed only as a neighbour of another. A post without stored comments is marked only when its page's timeline doesn't have it either.
+**How old a post may be:** up to 3 days, every check that looks back sees it (3 hours, or [`crawler.full_look_every`](#reading-less-often); hot pages 45 minutes). Up to 30 days, the re-readings of its comments do ([Comment refresh of older posts](#comment-refresh-of-older-posts)), and on hot pages the daily late-counts scan. An older post is noticed only as a neighbour of another. A post without stored comments is marked only when its page's timeline doesn't have it either.
 
 **When it is back** (in the timeline, or its comments are readable again), it is `visible` again.
 
