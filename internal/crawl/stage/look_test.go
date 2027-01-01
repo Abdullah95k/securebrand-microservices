@@ -219,7 +219,8 @@ func TestWholeReadingLeavesUnchangedThreadsOut(t *testing.T) {
 		{CommentID: 3, ReplyCount: 4, FeedbackID: "c"}, {CommentID: 4, ReplyCount: 1, FeedbackID: "d"}}
 	asked := func(lane taskv1.Lane, refs []parse.ThreadRef) (ids []int64) {
 		page := task.NewPage("j", lane, recrawl, "v:x", 9, "", &taskv1.Limits{IncludeComments: true, IncludeReplies: true})
-		for _, tt := range threadTasks(ctx, d, task.NewPost(page, recrawl, &taskv1.PostScope{PostId: 7}), refs, 7, 9, timestamppb.Now()) {
+		tasks, _ := threadTasks(ctx, d, task.NewPost(page, recrawl, &taskv1.PostScope{PostId: 7}), refs, 7, 9, timestamppb.Now())
+		for _, tt := range tasks {
 			ids = append(ids, tt.GetThread().CommentId)
 		}
 		return ids

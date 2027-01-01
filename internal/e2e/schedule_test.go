@@ -107,6 +107,33 @@ func TestAdaptiveScheduleAndPostRefresh(t *testing.T) {
 			t.Fatalf("the registered client's PATCH %s = %d", ref, resp.StatusCode)
 		}
 	}
+	// It marks the page as important, here or by registering it again, and only
+	// PATCH takes the mark off.
+	for _, c := range []struct {
+		method, body string
+		want         bool
+	}{
+		{"PATCH", `{"important":true}`, true},
+		{"PATCH", `{"enabled":true}`, true},
+		{"PATCH", `{"important":false}`, false},
+		{"POST", fmt.Sprintf(`{"page":%q,"important":true}`, page.Vanity), true},
+		{"POST", fmt.Sprintf(`{"page":%q}`, page.Vanity), true},
+	} {
+		path := "/v1/pages"
+		if c.method == "PATCH" {
+			path += "/" + page.Vanity
+		}
+		resp = s.Do(t, key, c.method, path, []byte(c.body))
+		_ = resp.Body.Close()
+		got := decodeBody[struct {
+			Schedule struct {
+				Important bool `json:"important"`
+			} `json:"schedule"`
+		}](t, s.Do(t, key, "GET", "/v1/pages/"+page.Vanity, nil), http.StatusOK)
+		if resp.StatusCode >= 300 || got.Schedule.Important != c.want {
+			t.Fatalf("%s %s = %d, important %v, want %v", c.method, c.body, resp.StatusCode, got.Schedule.Important, c.want)
+		}
+	}
 	// Once another client registers the page too, one of them may only make
 	// it crawl more: disabling it or slowing it down would cut the other off.
 	other := s.Key(t, api.ScopePagesWrite)
@@ -119,6 +146,7 @@ func TestAdaptiveScheduleAndPostRefresh(t *testing.T) {
 		`{"enabled":false}`:      http.StatusConflict,
 		`{"interval_hours":720}`: http.StatusConflict,
 		`{"adaptive":true}`:      http.StatusConflict,
+		`{"important":false}`:    http.StatusConflict,
 		`{"enabled":true}`:       http.StatusNoContent,
 	} {
 		resp = s.Do(t, key, "PATCH", "/v1/pages/"+page.Vanity, []byte(body))

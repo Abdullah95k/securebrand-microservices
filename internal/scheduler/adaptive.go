@@ -16,6 +16,7 @@ import (
 	"github.com/abdullah95k/securebrand-microservices/internal/dispatch"
 	"github.com/abdullah95k/securebrand-microservices/internal/fb/parse"
 	"github.com/abdullah95k/securebrand-microservices/internal/platform/metrics"
+	"github.com/abdullah95k/securebrand-microservices/internal/store"
 )
 
 // DormantTier is the tier of pages that have not posted for DormantAfter.
@@ -136,6 +137,21 @@ func (a *Adaptive) AfterJob(ctx context.Context, pageID int64) error {
 	if _, err := a.DB.Exec(ctx, `DELETE FROM post_refresh WHERE page_id = $1 AND post_created_at < $2`, pageID, oldest); err != nil {
 		return err
 	}
+	// On a less important page, posts that had their last look are done. An
+	// older post is registered only while its comments were never read.
+	read := oldest
+	if last, err := a.lastLook(ctx, pageID, false); err != nil {
+		return err
+	} else if last > 0 {
+		read = now.Add(-last)
+		if _, err := a.DB.Exec(ctx, `DELETE FROM post_refresh r USING posts p
+			WHERE r.page_id = $1 AND r.post_created_at <= $2 AND p.post_created_at = r.post_created_at AND p.post_id = r.post_id
+			  AND p.comments_synced_at IS NOT NULL
+			  AND greatest(r.last_refresh_at, p.comments_synced_at) >= r.post_created_at + make_interval(secs => $3)`,
+			pageID, read, last.Seconds()); err != nil {
+			return err
+		}
+	}
 	// Posts younger than the timeline overlap are re-read by every scan;
 	// their first refresh is due once they age out of it.
 	// A second row of a post, stored before each had one time
@@ -143,10 +159,23 @@ func (a *Adaptive) AfterJob(ctx context.Context, pageID int64) error {
 	_, err := a.DB.Exec(ctx, `INSERT INTO post_refresh (post_id, page_id, post_created_at, next_refresh_at, last_comment_count)
 		SELECT p.post_id, p.page_id, p.post_created_at, p.post_created_at + make_interval(secs => $3), p.comments_collected
 		FROM posts p LEFT JOIN post_index i ON i.post_id = p.post_id
-		WHERE p.page_id = $1 AND p.post_created_at > $2 AND p.status = 'visible'
+		WHERE p.page_id = $1 AND p.post_created_at > $2 AND (p.post_created_at > $4 OR p.comments_synced_at IS NULL) AND p.status = 'visible'
 		  AND p.post_created_at = coalesce(i.post_created_at, p.post_created_at)
-		ON CONFLICT (post_id) DO NOTHING`, pageID, oldest, sc.IncrementalOverlap.Seconds())
+		ON CONFLICT (post_id) DO NOTHING`, pageID, oldest, sc.IncrementalOverlap.Seconds(), read)
 	return err
+}
+
+// lastLook is the age at which the page's posts get their last refresh, 0
+// when they follow the windows and recrawl ages (hot: clients watch the page).
+func (a *Adaptive) lastLook(ctx context.Context, pageID int64, hot bool) (time.Duration, error) {
+	last := a.Cfg.Scheduler.PostRefresh.LastLook
+	if last <= 0 || hot {
+		return 0, nil
+	}
+	if less, err := store.LessImportant(ctx, a.DB, pageID); err != nil || !less {
+		return 0, err
+	}
+	return last, nil
 }
 
 type dueRefresh struct {
@@ -160,6 +189,7 @@ type dueRefresh struct {
 	newestComment               *time.Time
 	read                        bool       // its comments were read since the last refresh was sent
 	last                        *time.Time // when that was
+	synced                      *time.Time // when its comments were last read
 }
 
 // DueRefreshes plans up to PostRefresh.MaxPerJob due refreshes of pageID
@@ -176,9 +206,12 @@ func (a *Adaptive) DueRefreshes(ctx context.Context, pageID int64, tier string, 
 	if hot {
 		pr.MinInterval = 0
 	}
+	if pr.LastLook, err = a.lastLook(ctx, pageID, hot); err != nil {
+		return nil, noop, err
+	}
 	now := a.now()
 	rows, err := a.DB.Query(ctx, `SELECT r.post_id, r.post_created_at, r.refreshes, r.unchanged, r.recrawls, r.last_comment_count,
-			p.comments_collected, p.comment_count_total, p.feedback_id, p.permalink, coalesce(p.comments_synced_at > r.last_refresh_at, false), r.last_refresh_at,
+			p.comments_collected, p.comment_count_total, p.feedback_id, p.permalink, coalesce(p.comments_synced_at > r.last_refresh_at, false), r.last_refresh_at, p.comments_synced_at,
 			(SELECT max(c.created_at) FROM comments c WHERE c.post_created_at = r.post_created_at AND c.post_id = r.post_id)
 		FROM post_refresh r JOIN posts p ON p.post_created_at = r.post_created_at AND p.post_id = r.post_id
 		WHERE r.page_id = $1 AND r.next_refresh_at <= $2
@@ -189,7 +222,7 @@ func (a *Adaptive) DueRefreshes(ctx context.Context, pageID int64, tier string, 
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (dueRefresh, error) {
 		d := dueRefresh{pageID: pageID}
 		return d, r.Scan(&d.postID, &d.created, &d.refreshes, &d.unchanged, &d.recrawls, &d.lastCount,
-			&d.collected, &d.total, &d.feedbackID, &d.permalink, &d.read, &d.last, &d.newestComment)
+			&d.collected, &d.total, &d.feedbackID, &d.permalink, &d.read, &d.last, &d.synced, &d.newestComment)
 	})
 	if err != nil {
 		return nil, noop, err
@@ -209,8 +242,11 @@ func (a *Adaptive) DueRefreshes(ctx context.Context, pageID int64, tier string, 
 				d.postID, next, now, unchanged, recrawls, d.collected)
 			roots = append(roots, root)
 			kind := "refresh"
-			if root.Mode == fbv1.CrawlMode_CRAWL_MODE_RECRAWL {
+			switch {
+			case root.Mode == fbv1.CrawlMode_CRAWL_MODE_RECRAWL:
 				kind = "recrawl"
+			case pr.LastLook > 0 && now.Sub(d.created) >= pr.LastLook && d.synced != nil:
+				kind = "last"
 			}
 			kinds[kind]++
 		}
@@ -246,10 +282,23 @@ const (
 )
 
 // plan decides one due refresh: run it (and when the next is due),
-// postpone it to the next recrawl age, or drop the post.
+// postpone it to the next recrawl age, or drop the post. With pr.LastLook
+// (the page is less important) the post is read for the last time at that
+// age, and never recrawled.
 func plan(pr config.PostRefresh, tier string, d dueRefresh, now time.Time) (act action, root dispatch.PostRoot, next time.Time, unchanged, recrawls int) {
 	age := now.Sub(d.created)
 	collected := val(d.collected)
+	var lastLook time.Time // when it is due, if it is
+	if pr.LastLook > 0 {
+		pr.RecrawlAt = nil
+		if age < pr.LastLook || d.synced != nil { // one never read follows the windows until it is
+			lastLook = d.created.Add(pr.LastLook)
+		}
+	}
+	ending := !lastLook.IsZero() && !now.Before(lastLook)
+	if ending && (!d.synced.Before(lastLook) || d.last != nil && !d.last.Before(lastLook)) {
+		return actDrop, root, next, d.unchanged, d.recrawls
+	}
 	unchanged = d.unchanged
 	if d.refreshes > 0 && d.read { // one still waiting, or lost, tells nothing
 		if d.lastCount != nil && collected == *d.lastCount {
@@ -281,7 +330,7 @@ func plan(pr config.PostRefresh, tier string, d dueRefresh, now time.Time) (act 
 		next = now.Add(max(time.Duration(float64(win.Interval)*backoff), pr.MinInterval))
 	}
 	// Planned when its page was hot, or before min_interval was set.
-	early := !recrawl && win != nil && d.last != nil && d.last.Add(pr.MinInterval).After(now)
+	early := !recrawl && !ending && win != nil && d.last != nil && d.last.Add(pr.MinInterval).After(now)
 	if early {
 		next = d.last.Add(pr.MinInterval)
 	}
@@ -290,7 +339,13 @@ func plan(pr config.PostRefresh, tier string, d dueRefresh, now time.Time) (act 
 			next = at
 		}
 	}
-	if early || !recrawl && win == nil {
+	switch {
+	case ending:
+		next = time.Time{}
+	case !lastLook.IsZero() && (next.IsZero() || next.After(lastLook)):
+		next = lastLook
+	}
+	if early || !recrawl && !ending && win == nil {
 		if next.IsZero() {
 			return actDrop, root, next, unchanged, recrawls
 		}

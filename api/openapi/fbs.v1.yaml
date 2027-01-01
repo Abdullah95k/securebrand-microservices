@@ -155,6 +155,11 @@ paths:
                 adaptive:
                   type: boolean
                   description: true hands the interval back to the adaptive tiers (by posting rate)
+                important:
+                  type: boolean
+                  description: >-
+                    true marks the page important, so that nothing of it is left out
+                    (crawler.less_important); false takes the mark off
       responses:
         "204": {description: Updated}
     delete:
@@ -691,6 +696,7 @@ components:
                     Fixed re-scrape interval. Without it the page is scheduled adaptively: its tier
                     (T0 3h ... T4 7d) follows its posting rate after every job.
             backfill: {type: boolean, description: "Full crawl now. Default: only for a page that has had no job yet."}
+            important: {type: boolean, description: "true marks the page important, also one registered before: nothing of it is left out. Left out or false, an earlier mark stays; PATCH takes it off."}
     JobStatus:
       type: string
       enum: [running, cancelling, completed, partial, failed, cancelled]

@@ -482,7 +482,8 @@ type Crawler struct {
 	// SkipReadThreads leaves a reply thread out of a whole re-reading of its
 	// post too, not only of a reading of what is new, when Facebook counts no
 	// more replies in it than when it was last read.
-	SkipReadThreads bool `koanf:"skip_read_threads"`
+	SkipReadThreads bool          `koanf:"skip_read_threads"`
+	LessImportant   LessImportant `koanf:"less_important"`
 	// GonePosts asks after posts that are missing, and marks the ones that
 	// Facebook says aren't there as unavailable.
 	GonePosts bool `koanf:"gone_posts"`
@@ -499,6 +500,21 @@ type Crawler struct {
 	// SessionWeights (stage to weight, 1 when missing). It needs ResumeByNeed.
 	ShareSessions  bool           `koanf:"share_sessions"`
 	SessionWeights map[string]int `koanf:"session_weights"`
+}
+
+// LessImportant limits what scheduled and backfill readings take of the pages
+// that are less important: not marked important through the API, not watched by
+// clients, and not in the score tier hot (store.LessImportant). On-demand jobs
+// read everything.
+type LessImportant struct {
+	// OldPostComments is how many comments are read of a post that is older
+	// than OldPostAge when it is read for the first time: the top ones, in
+	// Facebook's order, and none of their reply threads. 0 = all of both.
+	OldPostComments int64         `koanf:"old_post_comments"`
+	OldPostAge      time.Duration `koanf:"old_post_age"`
+	// MinReplies is the least number of replies a reply thread must have to
+	// be read. 0 = every thread is.
+	MinReplies int64 `koanf:"min_replies"`
 }
 
 // NewPosts puts the comments and replies of new posts, and of all posts of
@@ -620,6 +636,10 @@ type PostRefresh struct {
 	// they reach each age in RecrawlAt, to pick up edits and deletions.
 	RecrawlAt          []time.Duration `koanf:"recrawl_at"`
 	RecrawlMinComments int64           `koanf:"recrawl_min_comments"`
+	// LastLook is the age at which a post gets its last refresh, and no
+	// recrawl, when its page is less important (see LessImportant). 0 = the
+	// windows and RecrawlAt hold for every page.
+	LastLook time.Duration `koanf:"last_look"`
 	// DetectDeletions marks a known top-level comment (and its replies)
 	// deleted when a full read of its post (a recrawl, or a full job on a
 	// post crawled before) no longer returns it. Only a complete read
@@ -757,6 +777,12 @@ func (c *Config) Validate() error {
 	}
 	if d := c.Crawler.FullLookEvery; d < 0 || d > 48*time.Hour {
 		errs = append(errs, errors.New("crawler.full_look_every must be 0 to 48h (a look goes back three days)"))
+	}
+	if l := c.Crawler.LessImportant; l.OldPostComments < 0 || l.MinReplies < 0 || l.OldPostComments > 0 && l.OldPostAge < 24*time.Hour {
+		errs = append(errs, errors.New("crawler.less_important: old_post_comments and min_replies must be 0 or more, and old_post_age at least 24h"))
+	}
+	if d := c.Scheduler.PostRefresh.LastLook; d != 0 && (d < 24*time.Hour || d > 30*24*time.Hour) {
+		errs = append(errs, errors.New("scheduler.post_refresh.last_look must be 0, or 24h to 720h"))
 	}
 	if d := c.Scheduler.ReaperMaxAgeBackfill; d < 0 || d > 7*24*time.Hour {
 		errs = append(errs, errors.New("scheduler.reaper_max_age_backfill must be 0 to 168h (a job's state is kept that long)"))

@@ -84,6 +84,9 @@ type registerReq struct {
 	// had no job yet, so registering a list again starts nothing twice,
 	// while a registration whose backfill failed to start gets it on retry.
 	Backfill *bool `json:"backfill,omitempty"`
+	// Important marks the page, also one registered before: nothing of it is
+	// left out (crawler.less_important). Left out, the mark stays as it is.
+	Important *bool `json:"important,omitempty"`
 	CrawlOptions
 }
 
@@ -130,7 +133,8 @@ func (s *Server) registerPage(w http.ResponseWriter, r *http.Request) {
 	err = pgx.BeginFunc(r.Context(), s.DB, func(tx pgx.Tx) error {
 		var err error
 		sch, err = dispatch.Register(r.Context(), tx, dispatch.ScheduleEntry{Ref: ref, Enabled: enabled, Interval: interval,
-			NextRun: next, Options: opts, MaxAgeDays: maxAge, MaxPosts: req.MaxPosts, Adaptive: adaptive, Source: "api"})
+			NextRun: next, Options: opts, MaxAgeDays: maxAge, MaxPosts: req.MaxPosts, Adaptive: adaptive, Source: "api",
+			Important: req.Important != nil && *req.Important})
 		if err != nil {
 			return err
 		}
@@ -142,7 +146,7 @@ func (s *Server) registerPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{"page_ref": ref, "created": sch.Created, "schedule": map[string]any{"enabled": sch.Enabled,
-		"interval_seconds": sch.IntervalSeconds, "next_run_at": sch.NextRun, "adaptive": sch.Adaptive}}
+		"interval_seconds": sch.IntervalSeconds, "next_run_at": sch.NextRun, "adaptive": sch.Adaptive, "important": sch.Important}}
 	if (req.Backfill == nil && sch.NeverRun) || (req.Backfill != nil && *req.Backfill) {
 		// The client's own backfill of the page still under way is returned
 		// (backfill_reused), not started again: each is a full read of up to
@@ -196,8 +200,11 @@ type scheduleView struct {
 	Options         json.RawMessage `json:"options,omitempty"`
 	Failures        int             `json:"consecutive_failures"`
 	Adaptive        bool            `json:"adaptive"`
-	PostsPerDay     *float64        `json:"posts_per_day,omitempty"`
-	LastPostAt      *time.Time      `json:"last_post_at,omitempty"`
+	// Important is the mark set through the API, nothing else: pages that
+	// count as important for another reason aren't told apart here.
+	Important   bool       `json:"important"`
+	PostsPerDay *float64   `json:"posts_per_day,omitempty"`
+	LastPostAt  *time.Time `json:"last_post_at,omitempty"`
 	// Source is "api" (registered by a client), "discovery" (added by a
 	// keyword search, DiscoveredByKeywordID) or "mention" (mentioned by our
 	// posts and comments, or proposed by another tool, and checked public:
@@ -210,13 +217,13 @@ type scheduleView struct {
 
 const scheduleColumns = `s.page_ref, s.page_id, s.enabled, s.tier, s.interval_seconds, s.next_run_at, s.last_run_at, s.options,
 	s.consecutive_failures, s.adaptive, s.posts_per_day, s.last_post_at, s.source, s.discovered_at, s.discovered_by_keyword_id,
-	s.discovered_via`
+	s.discovered_via, s.important`
 
 func scanSchedule(row pgx.Row) (scheduleView, error) {
 	var v scheduleView
 	err := row.Scan(&v.PageRef, &v.PageID, &v.Enabled, &v.Tier, &v.IntervalSeconds, &v.NextRunAt, &v.LastRunAt, &v.Options,
 		&v.Failures, &v.Adaptive, &v.PostsPerDay, &v.LastPostAt, &v.Source, &v.DiscoveredAt, &v.DiscoveredByKeywordID,
-		&v.DiscoveredVia)
+		&v.DiscoveredVia, &v.Important)
 	return v, err
 }
 
@@ -281,6 +288,8 @@ func (s *Server) updatePage(w http.ResponseWriter, r *http.Request) {
 		IntervalHours *int  `json:"interval_hours,omitempty"`
 		// Adaptive true hands the interval back to the adaptive tiers.
 		Adaptive *bool `json:"adaptive,omitempty"`
+		// Important marks the page (registerReq), false takes the mark off.
+		Important *bool `json:"important,omitempty"`
 	}
 	if err := decode(r, &req); err != nil {
 		problem(w, http.StatusBadRequest, "invalid body", err.Error())
@@ -318,10 +327,10 @@ func (s *Server) updatePage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		slower := (req.Enabled != nil && !*req.Enabled) || (interval != nil && *interval > current) ||
-			(req.Adaptive != nil && *req.Adaptive)
+			(req.Adaptive != nil && *req.Adaptive) || (req.Important != nil && !*req.Important)
 		if others > 0 && slower {
 			problem(w, http.StatusConflict, "shared schedule",
-				"other clients are registered to this page: only an admin may disable it or crawl it less often")
+				"other clients are registered to this page: only an admin may disable it, crawl it less often or take its mark off")
 			return
 		}
 	}
@@ -331,9 +340,10 @@ func (s *Server) updatePage(w http.ResponseWriter, r *http.Request) {
 		adaptive = &f // an explicit interval is kept
 	}
 	tag, err := s.DB.Exec(r.Context(), `UPDATE page_schedule SET enabled = COALESCE($2, enabled),
-		interval_seconds = COALESCE($3, interval_seconds), adaptive = COALESCE($5, adaptive)
+		interval_seconds = COALESCE($3, interval_seconds), adaptive = COALESCE($5, adaptive),
+		important = COALESCE($6, important)
 		WHERE page_ref = $1 OR page_id::text = $4`,
-		ref, req.Enabled, interval, strings.TrimPrefix(ref, "id:"), adaptive)
+		ref, req.Enabled, interval, strings.TrimPrefix(ref, "id:"), adaptive, req.Important)
 	if err != nil {
 		serverError(w, err)
 		return

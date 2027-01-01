@@ -247,8 +247,8 @@ type Completeness struct {
 	MinRatio          float64 `json:"min_ratio"`
 	CommentsReported  int64   `json:"comments_reported"`
 	CommentsCollected int64   `json:"comments_collected"`
-	// PostsCapped are the posts among PostsComplete read only as far as the
-	// job's max_comments_per_post.
+	// PostsCapped are the posts among PostsComplete of which part was left
+	// out on purpose (jobs.PostCapped).
 	PostsCapped int64 `json:"-"`
 }
 

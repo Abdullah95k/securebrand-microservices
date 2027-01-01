@@ -305,6 +305,19 @@ crawler:
   # edited, and one deleted while another was added. On-demand jobs still
   # read every thread.
   skip_read_threads: false
+  # Less is read of pages that are less important: not marked important
+  # (POST /v1/pages, PATCH /v1/pages/{page}: important), not watched by
+  # clients (scheduler.hot_pages) and not in the account-score tier hot. A
+  # page that was never scored counts as important. On-demand jobs read
+  # everything. fbs_left_out_total counts what is left out. Each of these is
+  # off at 0; scheduler.post_refresh.last_look belongs to them.
+  less_important:
+    # Of a post older than old_post_age when it is first read: this many
+    # comments, the top ones (e.g. 50), and none of their reply threads.
+    old_post_comments: 0
+    old_post_age: 168h
+    # A reply thread is read from this many replies on (e.g. 4).
+    min_replies: 0
   # A stored post that can't be read any more is marked unavailable, with the
   # time, and kept with all that was collected; one that can be read again is
   # marked visible. It takes two signs: the post is missing from a stretch of
@@ -418,6 +431,10 @@ scheduler:
       - {max_age: 720h, interval: 168h, tiers: [T0, T1]} # 14-30 days, active pages only
     recrawl_at: [168h, 720h]
     recrawl_min_comments: 20
+    # On less important pages (crawler.less_important) a post of this age
+    # (e.g. 168h) gets one last refresh, and no recrawl. 0: every page's posts
+    # follow windows and recrawl_at.
+    last_look: 0
     # Mark known top-level comments (and their replies) deleted when a full
     # read of their post no longer returns them. Only a complete read counts:
     # what it returned (comments plus their reply counts) must match the

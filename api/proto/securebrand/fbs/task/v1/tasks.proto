@@ -97,6 +97,12 @@ message PostScope {
   google.protobuf.Timestamp counted_at = 12;
   // Comments newer than counted_at found by the pass's earlier segments.
   int64 late_seen = 13;
+  // Read only this many more comments, and no reply threads (0: all). Set as
+  // the reading begins (crawler.less_important.old_post_comments).
+  int64 top_left = 14;
+  // The pass's earlier segments left reply threads out because of
+  // crawler.less_important.
+  bool left_out = 15;
 }
 
 message ThreadScope {

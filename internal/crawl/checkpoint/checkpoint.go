@@ -28,6 +28,13 @@ type State struct {
 	// LateSeen counts the comments that came after Facebook gave the count
 	// the pass was queued with.
 	LateSeen int64 `json:"late_seen,omitempty"`
+	// Top is the PostScope.top_left that the segment began with, for a
+	// redelivered copy of its task.
+	Top int64 `json:"top,omitempty"`
+	// TopSeen counts the comments read so far towards Top, without replies.
+	TopSeen int64 `json:"top_seen,omitempty"`
+	// LeftOut: reply threads were left out because of crawler.less_important.
+	LeftOut bool `json:"left_out,omitempty"`
 	// Walls counts login walls hit at WallCursor on distinct identities.
 	Walls      int    `json:"walls,omitempty"`
 	WallCursor string `json:"wall_cursor,omitempty"`
@@ -283,6 +290,11 @@ type PostCache struct {
 	// Late is how many of the comments read came after the count in Reported
 	// was given, while the task waited: the next count has them too.
 	Late int64 `json:"late,omitempty"`
+	// TopOnly: only the post's top comments were read, because it was old
+	// and its page less important. LeftOut: those and short reply threads
+	// left out for that reason, until a reading takes all of them.
+	TopOnly bool `json:"top_only,omitempty"`
+	LeftOut bool `json:"left_out,omitempty"`
 }
 
 // ReadToEnd reports whether a whole read of the post's comments ever ended.
@@ -353,6 +365,22 @@ return 0
 // the post began with: one set since (a thread of that read lost too) stays.
 func (s *Store) ClearIncomplete(ctx context.Context, postID int64, mark string) error {
 	return clearMarkScript.Run(ctx, s.r, []string{"pi:" + strconv.FormatInt(postID, 10)}, mark).Err()
+}
+
+// MarkLeftOut records that a reply thread of the post was left out while
+// another of its threads was read, or that waited in a queue: the post's own
+// reading doesn't know of it (PostCache.LeftOut).
+func (s *Store) MarkLeftOut(ctx context.Context, postID int64) error {
+	return s.r.Set(ctx, "po:"+strconv.FormatInt(postID, 10), 1, cacheTTL).Err()
+}
+
+func (s *Store) LeftOut(ctx context.Context, postID int64) bool {
+	n, _ := s.r.Exists(ctx, "po:"+strconv.FormatInt(postID, 10)).Result()
+	return n > 0
+}
+
+func (s *Store) ClearLeftOut(ctx context.Context, postID int64) error {
+	return s.r.Del(ctx, "po:"+strconv.FormatInt(postID, 10)).Err()
 }
 
 // lookTTL outlasts any interval between two checks of a page.

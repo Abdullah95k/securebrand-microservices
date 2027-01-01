@@ -537,6 +537,11 @@ func (w *World) AddShares(pageID, n int64) error {
 // AddReplies adds n new replies (without replies of their own) to a
 // comment, as when people answer an old comment.
 func (w *World) AddReplies(commentID int64, n int) error {
+	return w.AddRepliesAt(commentID, n, time.Now())
+}
+
+// AddRepliesAt is AddReplies with replies written from at on, a second apart.
+func (w *World) AddRepliesAt(commentID int64, n int, at time.Time) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	c := w.comments[commentID]
@@ -544,7 +549,7 @@ func (w *World) AddReplies(commentID int64, n int) error {
 		return fmt.Errorf("fakefb: no comment %d", commentID)
 	}
 	post := w.posts[c.PostID]
-	at := time.Now().UTC()
+	at = at.UTC()
 	for i := 0; i < n; i++ {
 		at = at.Add(time.Second)
 		r := w.newComment(post, c, at)

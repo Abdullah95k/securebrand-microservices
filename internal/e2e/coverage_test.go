@@ -279,7 +279,8 @@ func TestCoverageRecords(t *testing.T) {
 			first = c
 		}
 	}
-	if err := s.Fake.World.AddReplies(first.ID, 1); err != nil {
+	// Older than the newest comment: a newer one would count as found.
+	if err := s.Fake.World.AddRepliesAt(first.ID, 1, first.CreatedAt); err != nil {
 		t.Fatal(err)
 	}
 	refreshed(scheduled(), map[string]contentv1.CommentsState{answered: partial, quiet: complete})

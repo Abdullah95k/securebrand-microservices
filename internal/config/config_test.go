@@ -227,10 +227,30 @@ func TestReadingsLeaveNothingOut(t *testing.T) {
 	if c.Crawler.FullLookEvery != 0 || c.Crawler.SkipReadThreads {
 		t.Errorf("on in the image: full_look_every %s, skip_read_threads %v", c.Crawler.FullLookEvery, c.Crawler.SkipReadThreads)
 	}
+	if l := c.Crawler.LessImportant; l.OldPostComments != 0 || l.MinReplies != 0 || c.Scheduler.PostRefresh.LastLook != 0 {
+		t.Errorf("on in the image: less_important %+v, last_look %s", l, c.Scheduler.PostRefresh.LastLook)
+	}
 	for every, ok := range map[time.Duration]bool{-time.Hour: false, 12 * time.Hour: true, 48 * time.Hour: true, 72 * time.Hour: false} {
 		c.Crawler.FullLookEvery = every
 		if err := c.Validate(); (err == nil) != ok {
 			t.Errorf("full_look_every %s: %v", every, err)
+		}
+	}
+	c.Crawler.FullLookEvery = 0
+	for _, x := range []struct {
+		less LessImportant
+		last time.Duration
+		ok   bool
+	}{
+		{LessImportant{OldPostComments: 50, OldPostAge: 168 * time.Hour, MinReplies: 4}, 168 * time.Hour, true},
+		{LessImportant{OldPostComments: 50}, 0, false},
+		{LessImportant{MinReplies: -1}, 0, false},
+		{LessImportant{}, time.Hour, false},
+		{LessImportant{}, 1000 * time.Hour, false},
+	} {
+		c.Crawler.LessImportant, c.Scheduler.PostRefresh.LastLook = x.less, x.last
+		if err := c.Validate(); (err == nil) != x.ok {
+			t.Errorf("less_important %+v, last_look %s: %v", x.less, x.last, err)
 		}
 	}
 }
