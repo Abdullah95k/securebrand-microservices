@@ -49,11 +49,12 @@ func (d *Deps) beingRead(ctx context.Context, t *taskv1.Task, st checkpoint.Stat
 
 // startReading notes t's reading as the one under way, or returns the one
 // that t leaves the post to after all. The note says that all comments, or all
-// new ones, will be read, so a task that stops at its job's cap has none, nor
-// an on-demand one for what is new, which may leave out more.
+// new ones, will be read, so a task that stops at its job's cap, or after an old
+// post's top comments, has none, nor an on-demand one for what is new, which
+// may leave out more.
 func (d *Deps) startReading(ctx context.Context, t *taskv1.Task, st checkpoint.State) *jobs.Reading {
 	onDemand := t.Lane == taskv1.Lane_LANE_P0
-	if !d.oneReading(t) || t.Limits.GetMaxCommentsPerPost() > 0 || onDemand && t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
+	if !d.oneReading(t) || t.Limits.GetMaxCommentsPerPost() > 0 || t.GetPost().TopLeft > 0 || onDemand && t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
 		return d.beingRead(ctx, t, st)
 	}
 	cur, leave, err := d.Jobs.StartReading(ctx, t.GetPost().PostId, d.readingOf(t, st))

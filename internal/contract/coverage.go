@@ -40,8 +40,8 @@ type Job struct {
 	Counters map[string]int64
 	// Completeness is nil when the job was closed without one.
 	Completeness *coveragev1.Completeness
-	// PostsCapped counts the posts whose comments were read only as far as
-	// the job's max_comments_per_post.
+	// PostsCapped counts the posts of which part was left out on purpose
+	// (jobs.PostCapped).
 	PostsCapped int64
 	// Stalled says why a job that stopped moving was closed; else empty.
 	Stalled string
@@ -104,7 +104,7 @@ func Coverage(j Job, m Meta) *coveragev1.JobCoverage {
 	}
 	if j.PostsCapped > 0 {
 		c.Reasons = append(c.Reasons, &coveragev1.Reason{Class: "limit", Count: j.PostsCapped,
-			Detail: "posts whose comments were read only as far as the job's comment cap"})
+			Detail: "posts of which part was left out on purpose: comments past a limit, or reply threads"})
 	}
 	for _, r := range missedCounters {
 		if n := j.Counters[r.counter]; n > 0 {

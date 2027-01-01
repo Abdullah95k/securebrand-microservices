@@ -36,9 +36,10 @@ const (
 	PostPending   = "pending"
 	PostComplete  = "complete"
 	PostTruncated = "truncated"
-	// PostCapped: read as far as the job's max_comments_per_post. It is
-	// stored as complete (the job got what it asked for); only the coverage
-	// record tells it apart (contract.coverage; off, it is PostComplete).
+	// PostCapped: read as far as the job's max_comments_per_post, or without
+	// what crawler.less_important leaves out. It is stored as complete (the
+	// job got what it asked for); only the coverage record tells it apart
+	// (contract.coverage; off, it is PostComplete).
 	PostCapped  = "capped"
 	PostSkipped = "skipped" // unchanged since the last scrape, or no comments
 	PostFailed  = "failed"
@@ -179,6 +180,19 @@ func (t *Tracker) UpdatePostState(ctx context.Context, job string, postID int64,
 	}
 	parts[2] = state
 	return t.r.HSet(ctx, k, f, strings.Join(parts, "|")).Err()
+}
+
+var capPostScript = redis.NewScript(`
+local v = redis.call('HGET', KEYS[1], ARGV[1])
+local head = v and string.match(v, '^(.*|)' .. ARGV[2] .. '$')
+if head then redis.call('HSET', KEYS[1], ARGV[1], head .. ARGV[3]) end
+return 0
+`)
+
+// CapPost turns a post that was read whole into one of which part was left
+// out on purpose; any other state stays.
+func (t *Tracker) CapPost(ctx context.Context, job string, postID int64) error {
+	return capPostScript.Run(ctx, t.r, []string{key(job, "posts")}, strconv.FormatInt(postID, 10), PostComplete, PostCapped).Err()
 }
 
 // PostState is one entry of Posts.

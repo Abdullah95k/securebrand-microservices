@@ -94,6 +94,12 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 	if err != nil {
 		return retry(t, "", "30s", "checkpoint: "+err.Error(), c)
 	}
+	if t.Seq == 0 && st.Pages == 0 && st.Cursor == "" && t.Cursor == "" {
+		st.Top = d.topComments(ctx, t, sc) // before readWhole: only a first reading has a limit
+		sc.TopLeft = st.Top
+	} else if st.Top > 0 {
+		sc.TopLeft = st.Top
+	}
 	d.readWhole(ctx, t, sc, &st, c)
 	st.Resume(c)
 	if st.Cursor == "" {
@@ -215,7 +221,8 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 				olderRun = older
 			}
 		}
-		threads := s.threads(ctx, t, res.Threads)
+		threads, left := s.threads(ctx, t, res.Threads)
+		st.LeftOut = st.LeftOut || left
 		if err := b.Wait(ctx); err != nil {
 			return retry(t, st.Cursor, "30s", "produce: "+err.Error(), c)
 		}
@@ -225,11 +232,13 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 		if res.TotalCount > 0 {
 			reported = res.TotalCount
 		}
+		top := topLevelSeen(res)
 		if pass {
-			if err := d.Jobs.AddSeen(ctx, t.JobId, sc.PostId, topLevelSeen(res)); err != nil {
+			if err := d.Jobs.AddSeen(ctx, t.JobId, sc.PostId, top); err != nil {
 				return retry(t, st.Cursor, "30s", "seen: "+err.Error(), c)
 			}
 		}
+		st.TopSeen += int64(len(top))
 		c["threads_spawned"] += int64(len(threads))
 		if first {
 			d.readBegan(ctx, t, asked, sc.PostId)
@@ -245,7 +254,7 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 			finished, exhausted = true, true
 		case !watermark.IsZero() && olderRun >= incrementalOlderStop:
 			finished = true
-		case max > 0 && st.ItemsSeen >= max:
+		case max > 0 && st.ItemsSeen >= max, sc.TopLeft > 0 && st.TopSeen >= sc.TopLeft:
 			finished, capped = true, true
 		default:
 			st.Cursor = res.PageInfo.EndCursor
@@ -266,11 +275,19 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 				return retry(t, st.Cursor, "30s", "full pass: "+err.Error(), c)
 			}
 		}
+		prev, known := d.Ckpt.GetPost(ctx, sc.PostId)
+		topOnly := sc.TopLeft > 0 && (!exhausted || truncated || sc.LeftOut || st.LeftOut)
+		// A reading of what is new doesn't bring what an earlier one left out.
+		leavesOut := topOnly || sc.LeftOut || st.LeftOut || prev.LeftOut && t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL ||
+			d.leftByThreads(ctx, t, exhausted && !truncated && t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL)
+		if topOnly && !truncated {
+			leftOut("posts_top_only", 1)
+		}
 		state := jobs.PostComplete
 		if truncated {
 			state = jobs.PostTruncated
 			c["posts_truncated"]++
-		} else if capped && d.Cfg.Contract.PublishesCoverage() {
+		} else if (capped || leavesOut) && d.Cfg.Contract.PublishesCoverage() {
 			state = jobs.PostCapped
 		}
 		_ = d.Jobs.UpdatePostState(ctx, t.JobId, sc.PostId, state)
@@ -279,14 +296,14 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 				slog.Warn("post: the reading was not recorded; its comments are counted when the job ends", "job", t.JobId, "err", err)
 			}
 		}
-		prev, known := d.Ckpt.GetPost(ctx, sc.PostId)
 		newest := prev.NewestComment
 		if st.NewestSeenUnix > newest {
 			newest = st.NewestSeenUnix
 		}
 		pc := checkpoint.PostCache{Reported: sc.ReportedCommentCount, NewestComment: newest, ThreadsComplete: !truncated,
 			ReadAt: d.now().Unix(), FullAt: prev.FullAt, Left: truncated || capped, Answered: reported,
-			Late: sc.LateSeen + st.LateSeen}
+			Late: sc.LateSeen + st.LateSeen, LeftOut: leavesOut,
+			TopOnly: topOnly || prev.TopOnly && t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL}
 		if t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL && (!capped || t.Lane != taskv1.Lane_LANE_P0) {
 			pc.FullAt = pc.ReadAt
 		}
@@ -334,6 +351,10 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 	next := task.Continuation(t, st.Cursor)
 	next.GetPost().NewSeen = sc.NewSeen + st.NewSeen // after its id is set, which must not depend on it
 	next.GetPost().LateSeen = sc.LateSeen + st.LateSeen
+	next.GetPost().LeftOut = sc.LeftOut || st.LeftOut
+	if sc.TopLeft > 0 {
+		next.GetPost().TopLeft = max(sc.TopLeft-st.TopSeen, 1)
+	}
 	if b := began(sc, st); b > 0 {
 		next.GetPost().ReadBegan = timestamppb.New(time.UnixMilli(b))
 	}
@@ -371,8 +392,18 @@ func (d *Deps) readSince(ctx context.Context, t *taskv1.Task, sc *taskv1.PostSco
 		return false
 	}
 	pc, ok := d.Ckpt.GetPost(ctx, sc.PostId)
-	if !ok || !pc.ThreadsComplete || pc.Left {
+	if !ok || !pc.ThreadsComplete || pc.Left && !pc.TopOnly {
 		return false
+	}
+	// What was left out on purpose is nothing left to bring as long as t
+	// would leave it out too.
+	if pc.TopOnly && t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL && d.topComments(ctx, t, sc) == 0 {
+		return false
+	}
+	if pc.LeftOut || d.Ckpt.LeftOut(ctx, sc.PostId) {
+		if less, _ := d.lessImportant(ctx, t, sc.PageId); !less {
+			return false
+		}
 	}
 	asked, reported := t.EnqueuedAt.AsTime(), sc.ReportedCommentCount
 	if w, ok := d.waiting(ctx, t); ok { // asked for again since
@@ -463,7 +494,7 @@ func (d *Deps) saveCkpt(ctx context.Context, t *taskv1.Task, st checkpoint.State
 // retries follow that decision.
 func (d *Deps) fullPass(ctx context.Context, t *taskv1.Task, st *checkpoint.State) (bool, error) {
 	sc := t.GetPost()
-	if !d.Cfg.Scheduler.PostRefresh.DetectDeletions || t.JobId == "" ||
+	if !d.Cfg.Scheduler.PostRefresh.DetectDeletions || t.JobId == "" || sc.TopLeft > 0 ||
 		(t.Mode != fbv1.CrawlMode_CRAWL_MODE_RECRAWL && t.Mode != fbv1.CrawlMode_CRAWL_MODE_FULL) {
 		return false, nil
 	}
@@ -491,7 +522,7 @@ func topLevelSeen(res parse.CommentsResult) []jobs.SeenComment {
 
 func cloneScope(sc *taskv1.PostScope) *taskv1.PostScope {
 	cp := proto.Clone(sc).(*taskv1.PostScope)
-	cp.CommentsWatermark, cp.LateSeen = nil, 0
+	cp.CommentsWatermark, cp.LateSeen, cp.LeftOut = nil, 0, false
 	return cp
 }
 
@@ -554,39 +585,58 @@ func emitComments(ctx context.Context, d *Deps, b *kafka.Batch, t *taskv1.Task, 
 	return len(res.Comments), older, nil
 }
 
-// threads returns the reply-thread tasks to spawn.
-func (s *PostStage) threads(ctx context.Context, t *taskv1.Task, refs []parse.ThreadRef) []*taskv1.Task {
+// threads returns the reply-thread tasks to spawn, and whether some of the
+// threads are left out because of crawler.less_important.
+func (s *PostStage) threads(ctx context.Context, t *taskv1.Task, refs []parse.ThreadRef) (tasks []*taskv1.Task, left bool) {
 	sc := t.GetPost()
-	return threadTasks(ctx, s.D, t, refs, sc.PostId, sc.PageId, sc.PostCreatedAt)
+	tasks, small := threadTasks(ctx, s.D, t, refs, sc.PostId, sc.PageId, sc.PostCreatedAt)
+	if sc.TopLeft > 0 {
+		leftOut("threads_old_posts", len(tasks)+small)
+		return nil, len(tasks)+small > 0
+	}
+	leftOut("threads_small", small)
+	return tasks, small > 0
 }
 
 // threadTasks turns reply-thread references into thread tasks, skipping
-// threads beyond max depth and, in incremental mode, unchanged threads.
-func threadTasks(ctx context.Context, d *Deps, t *taskv1.Task, refs []parse.ThreadRef, postID, pageID int64, created *timestamppb.Timestamp) []*taskv1.Task {
+// threads beyond max depth and, in incremental mode, unchanged threads. small
+// is how many it leaves out for having few replies (smallThread).
+func threadTasks(ctx context.Context, d *Deps, t *taskv1.Task, refs []parse.ThreadRef, postID, pageID int64, created *timestamppb.Timestamp) (out []*taskv1.Task, small int) {
 	lim := t.Limits
 	if !lim.GetIncludeReplies() {
-		return nil
+		return nil, 0
 	}
 	maxDepth := lim.GetMaxDepth()
 	if maxDepth <= 0 {
 		maxDepth = 3
 	}
-	var out []*taskv1.Task
+	skipRead := d.Cfg.Crawler.SkipReadThreads && t.Lane != taskv1.Lane_LANE_P0
+	if skipRead && len(refs) > 0 && t.Kind == taskv1.Kind_KIND_POST && d.Ckpt.LeftOut(ctx, postID) {
+		// Below a thread that was read, short ones weren't; now they are due.
+		if less, known := d.lessImportant(ctx, t, pageID); known && !less {
+			skipRead = false
+		}
+	}
 	for _, th := range refs {
 		if th.Depth+1 >= maxDepth || th.FeedbackID == "" {
 			continue
 		}
-		if all := d.Cfg.Crawler.SkipReadThreads && t.Lane != taskv1.Lane_LANE_P0; all || t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
+		few := d.smallThread(ctx, t, pageID, th.ReplyCount)
+		if skipRead || few || t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
 			if prev, ok := d.Ckpt.GetThread(ctx, th.CommentID); ok && th.ReplyCount <= prev {
-				if all && th.ReplyCount < prev {
+				if skipRead && th.ReplyCount < prev {
 					// Some were deleted: the next one added is growth again.
 					_ = d.Ckpt.SetThread(ctx, th.CommentID, th.ReplyCount)
 				}
-				if all && t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
+				if skipRead && t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
 					metrics.LeftOut.WithLabelValues("threads_unchanged").Inc()
 				}
 				continue
 			}
+		}
+		if few {
+			small++
+			continue
 		}
 		out = append(out, task.NewThread(t, fbv1.CrawlMode_CRAWL_MODE_FULL, &taskv1.ThreadScope{
 			PostId: postID, PageId: pageID, PostCreatedAt: created, CommentId: th.CommentID,
@@ -594,7 +644,7 @@ func threadTasks(ctx context.Context, d *Deps, t *taskv1.Task, refs []parse.Thre
 			ExpansionToken: th.ExpansionToken, ReportedReplyCount: th.ReplyCount,
 		}))
 	}
-	return out
+	return out, small
 }
 
 // readWhole makes a pass that would take only what is new read the post
@@ -606,6 +656,8 @@ func threadTasks(ctx context.Context, d *Deps, t *taskv1.Task, refs []parse.Thre
 //     clears it once it has read the post whole.
 //   - No whole read of the post ever ended: the rest of it was lost in a
 //     queue, with some comments stored. An on-demand pass stays as asked.
+//   - Some of it was left out while its page was less important, and the page
+//     no longer is (crawler.less_important).
 //
 // A retry of a pass already under way (st, its checkpoint, has progress)
 // takes neither: its saved cursor belongs to its own read, and the threads it
@@ -633,10 +685,15 @@ func (d *Deps) readWhole(ctx context.Context, t *taskv1.Task, sc *taskv1.PostSco
 	if t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL || t.Lane == taskv1.Lane_LANE_P0 {
 		return
 	}
-	if pc, _ := d.Ckpt.GetPost(ctx, sc.PostId); !pc.ReadToEnd() {
+	pc, _ := d.Ckpt.GetPost(ctx, sc.PostId)
+	if !pc.ReadToEnd() {
 		whole()
 		c["posts_unfinished"]++
 		metrics.PostsUnfinished.WithLabelValues(topics.LaneName(t.Lane)).Inc()
+	} else if pc.LeftOut || d.Ckpt.LeftOut(ctx, sc.PostId) {
+		if less, known := d.lessImportant(ctx, t, sc.PageId); known && !less {
+			whole()
+		}
 	}
 }
 
@@ -649,6 +706,10 @@ func (s *ThreadStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 	c := map[string]int64{}
 	if sc == nil {
 		return Outcome{Result: Fail, Reason: "thread task without thread scope"}
+	}
+	if t.Seq == 0 && t.Cursor == "" && d.smallThread(ctx, t, sc.PageId, sc.ReportedReplyCount) {
+		d.threadsLeftOut(ctx, t, 1) // queued before its page's short threads were left out
+		return done(c)
 	}
 	id, err := d.identity(ctx, "replies", t)
 	if err != nil {
@@ -729,7 +790,8 @@ func (s *ThreadStage) Run(ctx context.Context, t *taskv1.Task) Outcome {
 		if _, _, err := emitComments(ctx, d, b, t, src, res, time.Time{}, time.Time{}, &st, c); err != nil {
 			return retry(t, st.Cursor, "30s", err.Error(), c)
 		}
-		nested := threadTasks(ctx, d, t, res.Threads, sc.PostId, sc.PageId, sc.PostCreatedAt)
+		nested, small := threadTasks(ctx, d, t, res.Threads, sc.PostId, sc.PageId, sc.PostCreatedAt)
+		d.threadsLeftOut(ctx, t, small)
 		if err := b.Wait(ctx); err != nil {
 			return retry(t, st.Cursor, "30s", "produce: "+err.Error(), c)
 		}

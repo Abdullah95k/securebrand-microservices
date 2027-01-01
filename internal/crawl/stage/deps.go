@@ -48,6 +48,8 @@ type Deps struct {
 	// Shadow runs candidate parsers on a sample of responses; nil = none.
 	Shadow *shadow.Set
 	Now    func() time.Time
+
+	less lessCache
 }
 
 // profileFresh reports a page whose profile was read within

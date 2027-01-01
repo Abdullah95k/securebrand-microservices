@@ -716,6 +716,28 @@ More pages on the same addresses at the same pace means fewer requests for each 
 - *Figures:* `fbs_left_out_total{what="threads_unchanged"}`.
 - *Way back:* `skip_read_threads: false`. To read a post's threads again in any case, use an on-demand job.
 
+**Less important pages** (the owner, 2 Jan; the platform's D-221). Three more parts leave something out, but never of an important page. A page is important
+
+- while it is **marked**: `"important": true` in `PATCH /v1/pages/{page}`, or in `POST /v1/pages`, also for a page registered before. `PATCH` with `false` takes the mark off; it changes nothing else of the page;
+- while clients watch it ([hot pages](#hot-pages));
+- while its account-score tier is hot;
+- until it is scored for the first time, and when it isn't on the schedule.
+
+On-demand jobs read everything of every page. Nothing stored is deleted.
+
+| Setting (off at 0) | On less important pages | What is lost |
+|---|---|---|
+| `crawler.less_important.old_post_comments: 50` | a post older than 7 days (`old_post_age`) when it is first read: its top 50 comments in Facebook's order, no reply threads | the rest of its comments |
+| `crawler.less_important.min_replies: 4` | a reply thread is read from 4 replies on | replies in shorter threads; their number is still known |
+| `scheduler.post_refresh.last_look: 168h` | a post is refreshed for the last time at day 7, and never recrawled | comments, edits, and deleted comments or posts after day 7 |
+
+- The crawlers decide when a task begins, not when it is queued, so tasks that already wait follow the setting too. They ask the database about a page at most every 10 minutes. When it doesn't answer, everything is read.
+- A post read before, in whole, stays so: the top 50 are only for a first reading.
+- A post with something left out has coverage `PARTIAL` with reason `limit` (`contract.coverage`), and its job counts it under the reason `limit`, which makes the job `PARTIAL` there. In the database it is `complete`; compare `completeness`.
+- **When a page becomes important** (or both crawler settings go back to 0), the next scheduled reading of such a post takes it whole. Posts up to 30 days old come back to the refreshes at the page's next job, as far as the windows reach for its tier. An older one comes only with an on-demand job in mode `full`, or a new backfill.
+- *Figures:* `fbs_left_out_total{what}`: `posts_top_only`, `threads_old_posts`, `threads_small`; `fbs_post_refreshes_total{kind="last"}`. Logs name no page here: which ones clients watch is confidential.
+- *Way back:* each setting to `0`.
+
 ## Hot pages
 
 The pages clients watch (D-088) are checked every 45 minutes instead of every 3 hours. The platform names them on `registry.account_request.v1`; fbs reads it with group `fbs-account-requests`. **Switch:** `scheduler.hot_pages.enabled`, off until the platform turns it on. Off again, every page is back on its usual schedule at once, and the marks are kept for the next time.
@@ -790,7 +812,8 @@ The timeline scan re-reads posts younger than `scheduler.incremental_overlap` (2
 - **Recrawls:** posts with at least `recrawl_min_comments` (20) comments get a full recrawl at 7 and 30 days, to pick up edits and deletions (next section).
 - **Missed replies:** an incremental read takes a post's newest comments and stops at older ones, so it can't see replies added to an old comment. When the post's count grew more than the new comments it found, it spawns a recrawl (`recrawls_spawned`). A post one of whose reply threads was cut short by walls or dead-lettered is read whole on its next pass.
 - **Half-read posts:** when the rest of a post's first read is lost in a queue (its tasks outlived the topic's retention), some of its comments are stored and the older ones are missing. Refreshes that take only what is new would never bring those, so a post no whole read of which ever ended is read whole at its next scheduled or backfill read, also when its count hasn't changed. `fbs_posts_unfinished_total{lane}` counts the refreshes this turned into whole reads (`posts_unfinished` on the job). A whole read counts as ended at the last comment, at a login wall, or at a scheduled job's own cap, but not at the cap of an on-demand job.
-- **Signal:** `fbs_post_refreshes_total{kind="refresh"|"recrawl"}`.
+- **Less important pages** with `post_refresh.last_look`: one last refresh at day 7 and no recrawls ([Reading less often](#reading-less-often)).
+- **Signal:** `fbs_post_refreshes_total{kind="refresh"|"recrawl"|"last"}`.
 - **Cleanup:** rows of posts past every window, and of pages no longer scheduled, are deleted hourly.
 
 ## Comment edits and deletions
@@ -839,7 +862,7 @@ The answer counts only from a session that Facebook gave comments within the las
 
 **Mass deletions:** once a post is found gone, the stored posts before and after it are asked for too, on each side until three in a row are still there, however old they are. A return is followed the same way.
 
-**How old a post may be:** up to 3 days, every check that looks back sees it (3 hours, or [`crawler.full_look_every`](#reading-less-often); hot pages 45 minutes). Up to 30 days, the re-readings of its comments do ([Comment refresh of older posts](#comment-refresh-of-older-posts)), and on hot pages the daily late-counts scan. An older post is noticed only as a neighbour of another. A post without stored comments is marked only when its page's timeline doesn't have it either.
+**How old a post may be:** up to 3 days, every check that looks back sees it (3 hours, or [`crawler.full_look_every`](#reading-less-often); hot pages 45 minutes). Up to 30 days (on [less important pages](#reading-less-often) with `last_look`, up to day 7), the re-readings of its comments do ([Comment refresh of older posts](#comment-refresh-of-older-posts)), and on hot pages the daily late-counts scan. An older post is noticed only as a neighbour of another. A post without stored comments is marked only when its page's timeline doesn't have it either.
 
 **When it is back** (in the timeline, or its comments are readable again), it is `visible` again.
 
