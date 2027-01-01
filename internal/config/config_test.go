@@ -216,3 +216,21 @@ func TestStaticExitsAndShare(t *testing.T) {
 		t.Errorf("no caps with a share: %v", err)
 	}
 }
+
+// What a reading may leave out is the owner's choice: the image leaves out
+// nothing, and a look back can't come so seldom that posts pass it by.
+func TestReadingsLeaveNothingOut(t *testing.T) {
+	c, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Crawler.FullLookEvery != 0 || c.Crawler.SkipReadThreads {
+		t.Errorf("on in the image: full_look_every %s, skip_read_threads %v", c.Crawler.FullLookEvery, c.Crawler.SkipReadThreads)
+	}
+	for every, ok := range map[time.Duration]bool{-time.Hour: false, 12 * time.Hour: true, 48 * time.Hour: true, 72 * time.Hour: false} {
+		c.Crawler.FullLookEvery = every
+		if err := c.Validate(); (err == nil) != ok {
+			t.Errorf("full_look_every %s: %v", every, err)
+		}
+	}
+}

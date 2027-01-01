@@ -92,6 +92,11 @@ message PostScope {
   // When the pass sent its first request, for its later segments (unset:
   // not known).
   google.protobuf.Timestamp read_began = 11;
+  // When Facebook gave reported_comment_count (unset: as the task was
+  // queued).
+  google.protobuf.Timestamp counted_at = 12;
+  // Comments newer than counted_at found by the pass's earlier segments.
+  int64 late_seen = 13;
 }
 
 message ThreadScope {

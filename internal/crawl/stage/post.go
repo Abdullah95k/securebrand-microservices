@@ -104,6 +104,16 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 		return done(d.leaveTo(ctx, t, cur, st, c)) // it began while this one waited
 	}
 	d.stopWaiting(ctx, t, sc, st)
+	if sc.CountedAt == nil && t.Seq == 0 {
+		sc.CountedAt = t.EnqueuedAt
+	}
+	if d.looksApart(t) {
+		// A refresh takes the stored count for read. Checks that didn't look
+		// back may have raised it since the last reading.
+		if pc, ok := d.Ckpt.GetPost(ctx, sc.PostId); ok {
+			sc.CommentsSeen = min(sc.CommentsSeen, d.accounted(t, pc))
+		}
+	}
 
 	query := "comments"
 	// The read stops after comments older than watermark (a minute of
@@ -191,6 +201,13 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 		if err != nil {
 			return retry(t, st.Cursor, "30s", err.Error(), c)
 		}
+		if sc.CountedAt != nil {
+			for _, cb := range res.Comments {
+				if at := cb.Comment.CreatedAt; at != nil && at.AsTime().After(sc.CountedAt.AsTime()) {
+					st.LateSeen++
+				}
+			}
+		}
 		if !watermark.IsZero() {
 			if n > 0 && older == n {
 				olderRun += older
@@ -268,7 +285,8 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 			newest = st.NewestSeenUnix
 		}
 		pc := checkpoint.PostCache{Reported: sc.ReportedCommentCount, NewestComment: newest, ThreadsComplete: !truncated,
-			ReadAt: d.now().Unix(), FullAt: prev.FullAt, Left: truncated || capped, Answered: reported}
+			ReadAt: d.now().Unix(), FullAt: prev.FullAt, Left: truncated || capped, Answered: reported,
+			Late: sc.LateSeen + st.LateSeen}
 		if t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL && (!capped || t.Lane != taskv1.Lane_LANE_P0) {
 			pc.FullAt = pc.ReadAt
 		}
@@ -286,7 +304,11 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 		if t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL && !truncated {
 			grew := sc.ReportedCommentCount - sc.CommentsSeen
 			found := sc.NewSeen + st.NewSeen
-			pc.Left = pc.Left || !known || mayHaveMissed(sc, prev, found, reported)
+			counted := found // those the count has
+			if d.looksApart(t) {
+				counted = max(found-pc.Late, 0)
+			}
+			pc.Left = pc.Left || !known || mayHaveMissed(sc, prev, d.accounted(t, prev), counted, found, reported)
 			if pc.Left && d.Cfg.Contract.PublishesCoverage() {
 				// Forgotten again when the pass below begins.
 				if err := d.Jobs.ReadBehind(ctx, t.JobId, sc.PostId); err != nil {
@@ -294,14 +316,15 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 				}
 			}
 			switch {
-			case grew > 0 && found < grew && !d.hotRest(t, prev.FullAt):
+			case grew > 0 && counted < grew && !d.hotRest(t, prev.FullAt):
 				whole := task.NewPost(t, fbv1.CrawlMode_CRAWL_MODE_RECRAWL, cloneScope(sc))
 				if d.joinWaiting(ctx, whole, "recrawl") == "" {
 					out.FollowUps = append(out.FollowUps, whole)
 					c["recrawls_spawned"]++
+					metrics.GrowthRecrawls.Inc()
 				}
 			case t.Hot && known:
-				pc.Reported = min(pc.Reported, prev.Reported+found)
+				pc.Reported, pc.Late = min(pc.Reported, prev.Reported+found), 0
 			}
 		}
 		noteRead(&pc, prev, t, began(sc, st), sc.CommentsSeen+sc.NewSeen+st.NewSeen)
@@ -310,6 +333,7 @@ func (s *PostStage) read(ctx context.Context, t *taskv1.Task) Outcome {
 	}
 	next := task.Continuation(t, st.Cursor)
 	next.GetPost().NewSeen = sc.NewSeen + st.NewSeen // after its id is set, which must not depend on it
+	next.GetPost().LateSeen = sc.LateSeen + st.LateSeen
 	if b := began(sc, st); b > 0 {
 		next.GetPost().ReadBegan = timestamppb.New(time.UnixMilli(b))
 	}
@@ -372,6 +396,7 @@ func (d *Deps) readSince(ctx context.Context, t *taskv1.Task, sc *taskv1.PostSco
 	}
 	if reported > pc.Reported {
 		// Accounted for too: the page's next run must not take it for growth.
+		pc.Late = max(pc.Late-(reported-pc.Reported), 0)
 		pc.Reported = reported
 		_ = d.Ckpt.SetPost(ctx, sc.PostId, pc)
 	}
@@ -398,13 +423,14 @@ func noteRead(pc *checkpoint.PostCache, prev checkpoint.PostCache, t *taskv1.Tas
 // mayHaveMissed reports whether an incremental read, which stops at the
 // comments already stored, may have left some unread: replies to older
 // comments (a page's answers often are), or what an earlier reading left.
-// found is how many new comments it brought, answered Facebook's count in its
-// last answer.
-func mayHaveMissed(sc *taskv1.PostScope, prev checkpoint.PostCache, found, answered int64) bool {
-	if prev.Left || sc.ReportedCommentCount > prev.Reported+found {
+// seen is what the reading before accounts for (accounted), found how many new
+// comments this one brought, counted those of them that were there when its
+// task's count was given, answered Facebook's count in its last answer.
+func mayHaveMissed(sc *taskv1.PostScope, prev checkpoint.PostCache, seen, counted, found, answered int64) bool {
+	if prev.Left || sc.ReportedCommentCount > seen+counted {
 		return true
 	}
-	if sc.ReportedCommentCount > sc.CommentsSeen {
+	if sc.ReportedCommentCount > sc.CommentsSeen || seen > prev.Reported && sc.ReportedCommentCount > prev.Reported {
 		return false // the timeline's new count is accounted for
 	}
 	// A refresh: the count it was given is the stored one, which tells
@@ -465,7 +491,7 @@ func topLevelSeen(res parse.CommentsResult) []jobs.SeenComment {
 
 func cloneScope(sc *taskv1.PostScope) *taskv1.PostScope {
 	cp := proto.Clone(sc).(*taskv1.PostScope)
-	cp.CommentsWatermark = nil
+	cp.CommentsWatermark, cp.LateSeen = nil, 0
 	return cp
 }
 
@@ -550,8 +576,15 @@ func threadTasks(ctx context.Context, d *Deps, t *taskv1.Task, refs []parse.Thre
 		if th.Depth+1 >= maxDepth || th.FeedbackID == "" {
 			continue
 		}
-		if t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
+		if all := d.Cfg.Crawler.SkipReadThreads && t.Lane != taskv1.Lane_LANE_P0; all || t.Mode == fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
 			if prev, ok := d.Ckpt.GetThread(ctx, th.CommentID); ok && th.ReplyCount <= prev {
+				if all && th.ReplyCount < prev {
+					// Some were deleted: the next one added is growth again.
+					_ = d.Ckpt.SetThread(ctx, th.CommentID, th.ReplyCount)
+				}
+				if all && t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL {
+					metrics.LeftOut.WithLabelValues("threads_unchanged").Inc()
+				}
 				continue
 			}
 		}

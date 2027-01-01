@@ -49,6 +49,16 @@ func (d *Deps) joinWaiting(ctx context.Context, child *taskv1.Task, by string) s
 	return job
 }
 
+// waits reports whether a task is noted as waiting to read the post: a check
+// leaves its count with it.
+func (d *Deps) waits(ctx context.Context, post int64) bool {
+	if !d.Cfg.Crawler.JoinQueuedPosts {
+		return false
+	}
+	_, ok, err := d.Jobs.WaitingFor(ctx, post)
+	return err == nil && ok
+}
+
 // waiting returns the note of t, if it has one.
 func (d *Deps) waiting(ctx context.Context, t *taskv1.Task) (jobs.Waiting, bool) {
 	if !d.noted(t) {
@@ -69,12 +79,14 @@ func (d *Deps) stopWaiting(ctx context.Context, t *taskv1.Task, sc *taskv1.PostS
 	if err != nil || !ok {
 		return
 	}
-	sc.ReportedCommentCount = max(sc.ReportedCommentCount, w.Count)
+	if w.Count > sc.ReportedCommentCount {
+		sc.ReportedCommentCount, sc.CountedAt = w.Count, timestamppb.New(w.At)
+	}
 	if t.Mode != fbv1.CrawlMode_CRAWL_MODE_INCREMENTAL || !w.At.After(t.EnqueuedAt.AsTime()) {
 		return
 	}
 	if pc, ok := d.Ckpt.GetPost(ctx, sc.PostId); ok && pc.ReadAt >= t.EnqueuedAt.GetSeconds() {
-		sc.CommentsSeen = pc.Reported
+		sc.CommentsSeen = d.accounted(t, pc)
 		if pc.NewestComment > 0 {
 			sc.CommentsWatermark = timestamppb.New(time.Unix(pc.NewestComment, 0))
 		}

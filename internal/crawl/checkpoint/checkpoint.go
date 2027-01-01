@@ -25,6 +25,9 @@ type State struct {
 	// NewSeen counts the items newer than the newest one stored before the
 	// pass (all of them without one).
 	NewSeen int64 `json:"new_seen,omitempty"`
+	// LateSeen counts the comments that came after Facebook gave the count
+	// the pass was queued with.
+	LateSeen int64 `json:"late_seen,omitempty"`
 	// Walls counts login walls hit at WallCursor on distinct identities.
 	Walls      int    `json:"walls,omitempty"`
 	WallCursor string `json:"wall_cursor,omitempty"`
@@ -277,6 +280,9 @@ type PostCache struct {
 	Began     int64 `json:"began,omitempty"`
 	FullBegan int64 `json:"full_began,omitempty"`
 	Covers    int64 `json:"covers,omitempty"`
+	// Late is how many of the comments read came after the count in Reported
+	// was given, while the task waited: the next count has them too.
+	Late int64 `json:"late,omitempty"`
 }
 
 // ReadToEnd reports whether a whole read of the post's comments ever ended.
@@ -347,6 +353,23 @@ return 0
 // the post began with: one set since (a thread of that read lost too) stays.
 func (s *Store) ClearIncomplete(ctx context.Context, postID int64, mark string) error {
 	return clearMarkScript.Run(ctx, s.r, []string{"pi:" + strconv.FormatInt(postID, 10)}, mark).Err()
+}
+
+// lookTTL outlasts any interval between two checks of a page.
+const lookTTL = 7 * 24 * time.Hour
+
+// LookedBack is when a check of the page last read its timeline back through
+// the last days to the end (zero: not known).
+func (s *Store) LookedBack(ctx context.Context, pageID int64) time.Time {
+	v, err := s.r.Get(ctx, "pl:"+strconv.FormatInt(pageID, 10)).Int64()
+	if err != nil {
+		return time.Time{}
+	}
+	return time.Unix(v, 0)
+}
+
+func (s *Store) SetLookedBack(ctx context.Context, pageID int64, at time.Time) error {
+	return s.r.Set(ctx, "pl:"+strconv.FormatInt(pageID, 10), at.Unix(), lookTTL).Err()
 }
 
 // GetThread returns the reply count collected last time for a comment.
