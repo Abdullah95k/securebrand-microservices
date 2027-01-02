@@ -87,11 +87,19 @@ var (
 	// on the session or on its exit, and whether waiting it out helps.
 	IdentityRequests  = histVec("identity_requests", "Requests an identity had made when it was retired, by reason.", []float64{1, 3, 10, 30, 100, 200, 400, 800, 1600, 3200}, "reason")
 	IdentityAfterRest = counterVec("identity_after_rest_total", "Answers to an identity's first request after a rest, by the rate limits in a row before it.", "limits", "class")
+	// ExitsResting and ExitRests are the exits that refused a kind of task and
+	// get no more of it for now (crawler.exit_rest).
+	ExitsResting = gaugeVec("exits_resting", "Exits this crawler sends none of a kind of task now, because they refused it.", "kind")
+	ExitRests    = counterVec("exit_rests_total", "Rests of an exit from a kind of task: begun after refusals in a row, longer after a refused try, over with an answer.", "kind", "event")
 	// ExitAnswers has one series per static exit, query and outcome: whether
 	// more addresses would answer more, or be refused as often.
 	ExitAnswers = counterVec("exit_answers_total", "Facebook's answers to GraphQL requests by static exit and query (ok, limited, other).", "exit", "query", "outcome")
+	// ExitPageLoads is ExitAnswers for page loads: whether the exits that load
+	// most are the ones that Facebook limits.
+	ExitPageLoads = counterVec("exit_page_loads_total", "Page loads by static exit and outcome (ok, walled, failed: no answer, other).", "exit", "outcome")
 	// PageLoadsDeferred counts page loads an exit put off: "paced" (the
-	// minimum interval) or "backoff" (after a walled or failed page load).
+	// minimum interval) or "backoff" (after a walled or failed page load), and
+	// those put off for all exits, "new_sessions" (crawler.new_sessions_per_hour).
 	PageLoadsDeferred = counterVec("proxy_page_loads_deferred_total", "Page loads put off by an exit's page-load gate, by reason.", "tier", "reason")
 	Bootstraps        = counterVec("bootstrap_total", "Identity bootstraps.", "method", "outcome")
 	// PageKinds counts page profiles read, by where ("check": a mention
@@ -224,20 +232,23 @@ var (
 	PageScoreTier    = gaugeVec("scheduled_pages_by_score", "Scheduled pages per account-score tier.", "score_tier")
 	ScoreScheduleLag = gaugeVec("schedule_lag_by_score_seconds", "Age of the oldest due page per account-score tier.", "score_tier")
 	// The pages clients watch (scheduler.hot_pages): counts only, never which.
-	HotPages             = gauge("hot_pages", "Hot pages, disabled ones included.")
-	HotPagesMax          = gauge("hot_pages_max", "Most pages that may be hot (scheduler.hot_pages.max; 0 = no cap).")
-	HotPagesScheduled    = gauge("hot_pages_scheduled", "Hot pages that are being checked: enabled and not resting.")
-	HotPagesLate         = gauge("hot_pages_late", "Of those, the ones whose check is over an hour overdue, counted from the last timeline read (or word that the page is gone).")
-	AccountRequests      = counterVec("account_requests_total", "registry.account_request.v1 records by outcome (hot, normal, unchanged, unknown_page, full, other_action, other_platform, invalid).", "outcome")
-	LateCounts           = counterVec("late_counts_total", "Counts of hot pages' posts at 7 and 30 days (scheduler.hot_pages.late_counts), by outcome: due (put on a check), read, missed (the scan ended without them; two tries for each age).", "outcome")
-	GonePosts            = counterVec("gone_posts_total", "Posts that disappear (crawler.gone_posts), by event: missing (a check read the timeline to the end without them), noted (Facebook says one isn't there; asked again later), unproven (it says so to a session that read no comments lately, which counts for nothing), there (asked, and it is), gone (marked unavailable), back (marked visible again).", "event")
-	PostRefreshes        = counterVec("post_refreshes_total", "Post comment refreshes dispatched, by kind (refresh, recrawl).", "kind")
-	PostsAlreadyRead     = counterVec("posts_already_read_total", "Comments tasks ended without a request because the post was read after they were queued (crawler.skip_read_posts), by lane.", "lane")
-	PostsUnfinished      = counterVec("posts_unfinished_total", "Comments tasks for what is new that read the post whole instead, because no whole read of it had ever ended, by lane.", "lane")
-	PostsJoined          = counterVec("posts_joined_total", "Posts not queued because a task that will read their comments already waits (crawler.join_queued_posts), by what asked: check (a page's run), refresh (a due refresh), recrawl (a whole read after one of what is new).", "by")
-	PostsBeingRead       = counterVec("posts_being_read_total", "Posts left to the reading of their comments that is under way (crawler.one_reading_per_post), by what asked: check, refresh, recrawl (as posts_joined_total), task (one queued before).", "by")
-	TimelineLooks        = counterVec("timeline_looks_total", "Scheduled checks of a page's timeline that ended, by how far they look: full (back through the last three days), short (to the posts already known: crawler.full_look_every).", "look")
-	LeftOut              = counterVec("left_out_total", "What a scheduled reading left out on purpose, by what: posts_until_look (a post's new comments, until its page's next look back: crawler.full_look_every), threads_unchanged (reply threads, in a whole re-reading: crawler.skip_read_threads); on less important pages (crawler.less_important) posts_top_only (old posts with more than their top comments), threads_old_posts (reply threads on those posts) and threads_small (reply threads with few replies).", "what")
+	HotPages          = gauge("hot_pages", "Hot pages, disabled ones included.")
+	HotPagesMax       = gauge("hot_pages_max", "Most pages that may be hot (scheduler.hot_pages.max; 0 = no cap).")
+	HotPagesScheduled = gauge("hot_pages_scheduled", "Hot pages that are being checked: enabled and not resting.")
+	HotPagesLate      = gauge("hot_pages_late", "Of those, the ones whose check is over an hour overdue, counted from the last timeline read (or word that the page is gone).")
+	AccountRequests   = counterVec("account_requests_total", "registry.account_request.v1 records by outcome (hot, normal, unchanged, unknown_page, full, other_action, other_platform, invalid).", "outcome")
+	LateCounts        = counterVec("late_counts_total", "Counts of hot pages' posts at 7 and 30 days (scheduler.hot_pages.late_counts), by outcome: due (put on a check), read, missed (the scan ended without them; two tries for each age).", "outcome")
+	GonePosts         = counterVec("gone_posts_total", "Posts that disappear (crawler.gone_posts), by event: missing (a check read the timeline to the end without them), noted (Facebook says one isn't there; asked again later), unproven (it says so to a session that read no comments lately, which counts for nothing), there (asked, and it is), gone (marked unavailable), back (marked visible again).", "event")
+	PostRefreshes     = counterVec("post_refreshes_total", "Post comment refreshes dispatched, by kind (refresh, recrawl).", "kind")
+	PostsAlreadyRead  = counterVec("posts_already_read_total", "Comments tasks ended without a request because the post was read after they were queued (crawler.skip_read_posts), by lane.", "lane")
+	PostsUnfinished   = counterVec("posts_unfinished_total", "Comments tasks for what is new that read the post whole instead, because no whole read of it had ever ended, by lane.", "lane")
+	PostsJoined       = counterVec("posts_joined_total", "Posts not queued because a task that will read their comments already waits (crawler.join_queued_posts), by what asked: check (a page's run), refresh (a due refresh), recrawl (a whole read after one of what is new).", "by")
+	PostsBeingRead    = counterVec("posts_being_read_total", "Posts left to the reading of their comments that is under way (crawler.one_reading_per_post), by what asked: check, refresh, recrawl (as posts_joined_total), task (one queued before).", "by")
+	TimelineLooks     = counterVec("timeline_looks_total", "Scheduled checks of a page's timeline that ended, by how far they look: full (back through the last three days), short (to the posts already known: crawler.full_look_every).", "look")
+	// PostFiles tells whether the parser finds the files of the posts that have
+	// one: until 2 January 2027 it missed 99 of 100, and nothing showed it.
+	PostFiles            = counterVec("post_files_total", "Posts read from timelines that have a photo or video, by type and whether the answer gave a file's address (yes, no).", "type", "file")
+	LeftOut              = counterVec("left_out_total", "What a scheduled reading left out on purpose, by what: files_old_posts (posts whose files weren't queued, older than crawler.files_max_post_age); posts_until_look (a post's new comments, until its page's next look back: crawler.full_look_every), threads_unchanged (reply threads, in a whole re-reading: crawler.skip_read_threads); on less important pages (crawler.less_important) posts_top_only (old posts with more than their top comments), threads_old_posts (reply threads on those posts) and threads_small (reply threads with few replies).", "what")
 	GrowthRecrawls       = counter("growth_recrawls_total", "Whole readings of a post asked for because its comment count had grown by more than the new comments a reading found.")
 	SessionWait          = histVec("session_wait_seconds", "How long tasks waited for a session, by stage, line (p0, new, p1, p2) and whether they got one (crawler.session_wait).", prometheus.ExponentialBuckets(1, 2, 13), "stage", "line", "got")
 	BreakerState         = gaugeVec("breaker_state", "Circuit breaker state (0 closed, 1 half-open, 2 open).", "name")

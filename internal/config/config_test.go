@@ -230,6 +230,31 @@ func TestReadingsLeaveNothingOut(t *testing.T) {
 	if l := c.Crawler.LessImportant; l.OldPostComments != 0 || l.MinReplies != 0 || c.Scheduler.PostRefresh.LastLook != 0 {
 		t.Errorf("on in the image: less_important %+v, last_look %s", l, c.Scheduler.PostRefresh.LastLook)
 	}
+	if c.Crawler.ExitRest.After != 0 || c.Crawler.NewSessionsPerHour != 0 || c.Crawler.FilesMaxPostAge != 0 {
+		t.Errorf("on in the image: exit_rest %+v, new_sessions_per_hour %d, files_max_post_age %s", c.Crawler.ExitRest, c.Crawler.NewSessionsPerHour, c.Crawler.FilesMaxPostAge)
+	}
+	for _, x := range []struct {
+		rest ExitRest
+		ok   bool
+	}{
+		{ExitRest{After: 5, Pause: 5 * time.Minute, MaxPause: 30 * time.Minute}, true},
+		{ExitRest{After: 5}, false},
+		{ExitRest{After: -1}, false},
+		{ExitRest{After: 5, Pause: 30 * time.Minute, MaxPause: 5 * time.Minute}, false},
+	} {
+		c.Crawler.ExitRest = x.rest
+		if err := c.Validate(); (err == nil) != x.ok {
+			t.Errorf("exit_rest %+v: %v", x.rest, err)
+		}
+	}
+	c.Crawler.ExitRest = ExitRest{}
+	for age, ok := range map[time.Duration]bool{-time.Hour: false, time.Hour: false, 168 * time.Hour: true, 0: true} {
+		c.Crawler.FilesMaxPostAge = age
+		if err := c.Validate(); (err == nil) != ok {
+			t.Errorf("files_max_post_age %s: %v", age, err)
+		}
+	}
+	c.Crawler.FilesMaxPostAge = 0
 	for every, ok := range map[time.Duration]bool{-time.Hour: false, 12 * time.Hour: true, 48 * time.Hour: true, 72 * time.Hour: false} {
 		c.Crawler.FullLookEvery = every
 		if err := c.Validate(); (err == nil) != ok {

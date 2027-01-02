@@ -23,7 +23,8 @@ import (
 // video itself does (analysis then uses them instead of its own
 // speech-to-text). Each file is one request to Facebook's file servers, not
 // a GraphQL request, counted as query "video_captions" in
-// fbs_fb_requests_total. A file that is missing, empty or refused records
+// fbs_fb_requests_total and sent at the exit's pace (fb.exit_rps) like one. A
+// file that is missing, empty or refused records
 // "none" and is not tried again; a transport failure leaves the post
 // untried, for the next read. Once read, the stored captions ride on every
 // later read of the post, however old it is by then, so its content stays as
@@ -133,6 +134,10 @@ func (d *Deps) readCaptions(ctx context.Context, id *session.Identity, refs []pa
 	tier := id.Endpoint.Tier
 	for i, r := range refs {
 		if i >= captionMaxTracks {
+			break
+		}
+		if d.GQL != nil && d.GQL.PaceExit(ctx, id.Endpoint.Exit) != nil {
+			failed = true // the crawler stops
 			break
 		}
 		resp, err := id.Doer.Do(ctx, &transport.Request{Method: "GET", URL: r.URL, Header: [][2]string{{"accept", "*/*"}}})

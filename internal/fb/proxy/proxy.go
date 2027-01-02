@@ -172,14 +172,19 @@ func (p *Pool) TiersFor(class string) []string {
 // bucket the endpoint is the probe. When an exit is only waiting out its
 // page-load interval the error is ErrExitsPaced (a short wait); when every
 // exit is open or backing off after walls, ErrTierOpen.
-func (p *Pool) Next(tier string) (Endpoint, error) {
+func (p *Pool) Next(tier string) (Endpoint, error) { return p.NextOf(tier, nil, nil) }
+
+// NextOf is Next among the exits that allow accepts (nil: all of them). may
+// (nil: always) is asked once, when one of them can load a page: false gives
+// the page load back and is ErrExitsPaced.
+func (p *Pool) NextOf(tier string, allow func(exit string) bool, may func() bool) (Endpoint, error) {
 	t, ok := p.tiers[tier]
 	if !ok {
 		return Endpoint{}, fmt.Errorf("proxy: unknown tier %s", tier)
 	}
-	paced, backoff := false, false
+	paced, backoff, asked, left := false, false, false, false
 	ep, err := t.Next(func(e Endpoint) bool {
-		if p.breakers.IsOpen(e.Bucket) {
+		if left || p.breakers.IsOpen(e.Bucket) || allow != nil && !allow(e.Exit) {
 			return false
 		}
 		ok, why, restore := p.pages.take(e.Exit)
@@ -188,7 +193,10 @@ func (p *Pool) Next(tier string) (Endpoint, error) {
 			paced, backoff = paced || why == "paced" || why == "claimed", backoff || why == "backoff"
 			return false
 		}
-		if !p.breakers.Allow(e.Bucket) {
+		if may != nil && !asked {
+			asked, left = true, !may()
+		}
+		if left || !p.breakers.Allow(e.Bucket) {
 			restore()
 			return false
 		}
@@ -196,6 +204,9 @@ func (p *Pool) Next(tier string) (Endpoint, error) {
 	})
 	if errors.Is(err, ErrTierOpen) {
 		switch {
+		case left:
+			deferred(tier, "new_sessions")
+			return Endpoint{}, ErrExitsPaced
 		case paced:
 			// An exit loads a page again within the interval.
 			deferred(tier, "paced")
@@ -309,6 +320,18 @@ func (p *Pool) Observe(ep Endpoint, c detect.Class) {
 // counts against both. Only a page that loads resets the pause; other
 // outcomes (no tokens, a missing page) leave it as it is.
 func (p *Pool) ObservePageLoad(ep Endpoint, c detect.Class) {
+	if ep.Exit != "" {
+		outcome := "other"
+		switch {
+		case c == detect.OK:
+			outcome = "ok"
+		case c.Blocking():
+			outcome = "walled"
+		case c == detect.Transport:
+			outcome = "failed"
+		}
+		metrics.ExitPageLoads.WithLabelValues(ep.Exit, outcome).Inc()
+	}
 	switch {
 	case c.Blocking() || c == detect.Transport:
 		p.pages.observe(ep.Exit, pageFailed)

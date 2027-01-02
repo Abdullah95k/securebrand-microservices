@@ -66,7 +66,7 @@ func Page(html []byte, pageID, requested int64) (*fbv1.Page, Report) {
 	ids := map[string]bool{idStr: true}
 	for _, n := range nodes {
 		if n.V.Get("id").String() == idStr {
-			if d := n.V.Get("delegate_page.id").String(); d != "" {
+			if d := firstOf(n.All(), "delegate_page.id").String(); d != "" {
 				ids[d] = true
 			}
 		}
@@ -74,12 +74,12 @@ func Page(html []byte, pageID, requested int64) (*fbv1.Page, Report) {
 	var mine []gjson.Result
 	for _, n := range nodes {
 		if n.V.Get("id").String() == idStr {
-			mine = append(mine, n.V)
+			mine = append(mine, n.All()...)
 		}
 	}
 	for _, n := range nodes {
 		if id := n.V.Get("id").String(); id != idStr && ids[id] {
-			mine = append(mine, n.V)
+			mine = append(mine, n.All()...)
 		}
 	}
 	str := func(paths ...string) string {
@@ -128,8 +128,10 @@ func Page(html []byte, pageID, requested int64) (*fbv1.Page, Report) {
 		// a page's "Page · Category" intro line.
 		// A line's "text" may be an object with the line inside and the
 		// places it is formatted at ("length":4 for a bold "1.4M"): only the
-		// line itself, which is among them too, is read.
-		for _, t := range FindAll(m, "text") {
+		// line itself, which is among them too, is read. Lines of another
+		// account shown inside (its own nodes are in mine), and what people
+		// wrote, aren't this page's.
+		for _, t := range FindAll(m, "text", "User", "Page", "Story", "Comment") {
 			if t.Type != gjson.String {
 				continue
 			}

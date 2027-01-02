@@ -22,6 +22,30 @@ type PostBundle struct {
 	Captions []CaptionRef
 }
 
+// FileKind is the post's type when it is one of those that have a photo or
+// video, or "".
+func (b PostBundle) FileKind() string {
+	switch b.Post.GetType() {
+	case fbv1.PostType_POST_TYPE_PHOTO:
+		return "photo"
+	case fbv1.PostType_POST_TYPE_ALBUM:
+		return "album"
+	case fbv1.PostType_POST_TYPE_VIDEO:
+		return "video"
+	case fbv1.PostType_POST_TYPE_REEL:
+		return "reel"
+	}
+	return ""
+}
+
+// HasFile reports whether the answer gave the address of a photo or video of
+// the post: a video's thumbnail alone is none.
+func (b PostBundle) HasFile() bool {
+	return slices.ContainsFunc(b.Media, func(m *fbv1.Media) bool {
+		return m.Variant == "original" || m.Variant == "sd" || m.Variant == "hd"
+	})
+}
+
 // TimelineResult is one parsed timeline page.
 type TimelineResult struct {
 	Posts    []PostBundle
@@ -46,6 +70,10 @@ func Timeline(parts []gjson.Result, pageID int64, baseURL string) (TimelineResul
 			continue
 		}
 		b, r := story(n, nodes, pageID, baseURL)
+		for i := 0; b.Post == nil && i < len(n.Copies); i++ { // the first copy may only name it
+			n.V, n.Copies[i] = n.Copies[i], n.V
+			b, r = story(n, nodes, pageID, baseURL)
+		}
 		rep.Merge(r)
 		if b.Post != nil {
 			res.Posts = append(res.Posts, b)
@@ -201,9 +229,9 @@ func story(n *Node, all []*Node, pageID int64, baseURL string) (PostBundle, Repo
 			if sid := ownPostID(x.V, storyAccounts(x.V, pageID)); sid != 0 {
 				p.SharedPostId = &sid
 			}
-			p.SharedPostUrl = First(x.V, "permalink_url", "url").String()
+			p.SharedPostUrl = firstOf(x.All(), "permalink_url", "url").String()
 			// Its owner: the page or profile that posted it.
-			if a := First(x.V, "actors.0", "comet_sections.context_layout.story.comet_sections.actor_photo.story.actors.0"); a.IsObject() {
+			if a := firstOf(x.All(), "actors.0", "comet_sections.context_layout.story.comet_sections.actor_photo.story.actors.0"); a.IsObject() {
 				p.SharedOwnerId = a.Get("id").String()
 				p.SharedOwnerUrl = First(a, "url", "profile_url").String()
 				p.SharedOwnerType = a.Get("__typename").String()
@@ -230,25 +258,22 @@ func story(n *Node, all []*Node, pageID int64, baseURL string) (PostBundle, Repo
 	var media []*fbv1.Media
 	var captions []CaptionRef
 	photos, videos := 0, 0
-	seenMedia := map[string]bool{} // a copy of the story repeats its media
-	for _, x := range all {
-		if !isMedia(x.Typename) || !ownedBy(x, n) {
-			continue
-		}
-		if mid := x.V.Get("id").String(); mid != "" {
-			if seenMedia[x.Typename+mid] {
-				continue
-			}
-			seenMedia[x.Typename+mid] = true
-		}
-		switch x.Typename {
+	seenFile := map[string]bool{} // media without an id, in a copy of their story
+	for _, x := range ownMedia(all, func(x *Node) bool { return ownedBy(x, n) }) {
+		switch x.typename {
 		case "Photo":
 			photos++
 		case "Video":
 			videos++
-			captions = append(captions, CaptionRefs(x.V)...)
+			for _, c := range x.copies {
+				captions = append(captions, CaptionRefs(c)...)
+			}
 		}
-		for _, m := range MediaFromNode(x.V, x.Typename, owner) {
+		for _, m := range x.files(owner) {
+			if seenFile[m.MediaId] {
+				continue
+			}
+			seenFile[m.MediaId] = true
 			media = append(media, m)
 			if m.Variant == "original" || m.Variant == "sd" || m.Variant == "link_preview" {
 				p.MediaIds = append(p.MediaIds, m.MediaId)
@@ -256,10 +281,10 @@ func story(n *Node, all []*Node, pageID int64, baseURL string) (PostBundle, Repo
 		}
 	}
 	// Links: under the story and under its nested copies, once each.
-	roots := []gjson.Result{v}
+	roots := n.All()
 	for _, x := range all {
 		if x != n && copyOf(x, n) && ownedBy(x, n) {
-			roots = append(roots, x.V)
+			roots = append(roots, x.All()...)
 		}
 	}
 	seenLink := map[string]bool{}
@@ -313,7 +338,7 @@ func storyFeedback(n *Node, all []*Node, skip []string) []gjson.Result {
 	var fbs []gjson.Result
 	for _, x := range all {
 		if x.Typename == "Feedback" && ownedBy(x, n) {
-			fbs = append(fbs, x.V)
+			fbs = append(fbs, x.All()...)
 		}
 	}
 	for _, path := range ufiFeedbackPaths {

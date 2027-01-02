@@ -60,6 +60,11 @@ type Identity struct {
 	// observe reports outcomes to the exit's breaker or, for page loads, its
 	// page-load gate (set by the pool).
 	observe func(c detect.Class, pageLoad bool)
+	// kind is what the task that has it reads, and tries whether its next
+	// request is the exit's one try after a rest. The pool sets them as it lends
+	// it; in between only that task uses them.
+	kind  string
+	tries bool
 	// reserved is the page load the pool reserved on the exit's gate when it
 	// created the identity; the first page load uses it.
 	reserved bool
@@ -128,7 +133,7 @@ func pickDPR(id string, ratios []float64) float64 {
 		return 0
 	}
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(id)) // never fails
+	_, _ = h.Write([]byte(id))                   // never fails
 	return ratios[h.Sum32()%uint32(len(ratios))] //nolint:gosec // len is small
 }
 
@@ -305,12 +310,13 @@ func (id *Identity) coolingDown() bool {
 	return time.Now().Before(id.cooldown)
 }
 
-// AfterRest reports whether id's next answer is its first after a rest: it
-// says whether the limit is over, not how Facebook takes the pace.
+// AfterRest reports whether id's next answer is its first after a rest, or its
+// exit's (ExitRest): it says whether the limit is over, not how Facebook takes
+// the pace.
 func (id *Identity) AfterRest() bool {
 	id.mu.Lock()
 	defer id.mu.Unlock()
-	return id.consecBlocks > 0
+	return id.consecBlocks > 0 || id.tries
 }
 
 // works reports whether id can send a request now: it has tokens and isn't

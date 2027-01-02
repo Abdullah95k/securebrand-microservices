@@ -160,7 +160,10 @@ func (r *renderer) story(w *World, p *Page, post *Post, alt bool) obj {
 	var atts []any
 	switch post.Type {
 	case "photo", "video", "reel":
-		atts = append(atts, obj{"styles": obj{"attachment": obj{"media": r.mediaNode(post.Media[0])}}})
+		// As Facebook answers: its id alone first ("media" before "styles"),
+		// then the whole of it.
+		m := r.mediaNode(post.Media[0])
+		atts = append(atts, obj{"media": obj{"__typename": m["__typename"], "id": m["id"]}, "styles": obj{"attachment": obj{"media": m}}})
 	case "album":
 		var nodes []any
 		for _, m := range post.Media {

@@ -42,6 +42,17 @@ func (r *Redis) WaitRate(ctx context.Context, key string, perSecond float64) err
 	return r.wait(ctx, key, redis_rate.Limit{Rate: 1, Burst: 1, Period: time.Duration(float64(time.Second) / perSecond)})
 }
 
+// AllowHourly reports whether one more under key fits in perHour, a sixth of
+// which may come at once. Like the others it allows it when Redis can't tell.
+func (r *Redis) AllowHourly(ctx context.Context, key string, perHour int) bool {
+	res, err := r.l.Allow(ctx, "rl:"+key, redis_rate.Limit{Rate: perHour, Burst: max(1, perHour/6), Period: time.Hour})
+	if err != nil {
+		slog.Warn("ratelimit: redis unavailable, failing open", "key", key, "err", err)
+		return true
+	}
+	return res.Allowed > 0
+}
+
 func (r *Redis) wait(ctx context.Context, key string, limit redis_rate.Limit) error {
 	for {
 		res, err := r.l.Allow(ctx, "rl:"+key, limit)

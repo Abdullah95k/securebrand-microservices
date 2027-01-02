@@ -14,8 +14,14 @@ type Node struct {
 	Typename string
 	V        gjson.Result
 	Parent   *Node
-	key      string // typename|id under the parent's key
+	// Copies are the later copies of the object at the same place (see
+	// Collect), which may say more than the first.
+	Copies []gjson.Result
+	key    string // typename|id under the parent's key
 }
+
+// All returns the object in each copy the answer has of it, V first.
+func (n *Node) All() []gjson.Result { return append([]gjson.Result{n.V}, n.Copies...) }
 
 // Ancestor returns the nearest ancestor with one of the typenames, or nil.
 func (n *Node) Ancestor(typenames ...string) *Node {
@@ -32,17 +38,20 @@ func (n *Node) Ancestor(typenames ...string) *Node {
 // Collect walks every part once and returns the objects whose __typename is
 // in want, in document order. An object repeated with the same typename and
 // id at the same place (under the same collected ancestors, as when parts
-// repeat it) is returned once. The same object quoted elsewhere, such as a
-// shared post inside the story that shares it, is returned again: the first
-// copy must not hide the one in its own place. Objects without an id are
-// never merged, but they are placed by typename alone, so two id-less
+// repeat it) is returned once, with the others in its Copies: Facebook often
+// names an object by its id alone first, and describes it further on. What a
+// later copy holds is collected too, under that one node. The same object
+// quoted elsewhere, such as a shared post inside the story that shares it, is
+// returned again: the first copy must not hide the one in its own place.
+// Objects without an id are never merged, so a copy that repeats one brings
+// it a second time, but they are placed by typename alone, so two id-less
 // siblings of one typename share the place of their children.
 func Collect(parts []gjson.Result, want ...string) []*Node {
 	w := make(map[string]bool, len(want))
 	for _, t := range want {
 		w[t] = true
 	}
-	c := &collector{want: w, seen: map[string]bool{}}
+	c := &collector{want: w, seen: map[string]*Node{}}
 	for _, p := range parts {
 		c.walk(p, nil, 0)
 	}
@@ -51,7 +60,7 @@ func Collect(parts []gjson.Result, want ...string) []*Node {
 
 type collector struct {
 	want map[string]bool
-	seen map[string]bool
+	seen map[string]*Node
 	out  []*Node
 }
 
@@ -74,15 +83,17 @@ func (c *collector) walk(v gjson.Result, parent *Node, depth int) {
 			if parent != nil {
 				key = parent.key + "/" + key
 			}
-			if v.Get("id").Exists() {
-				if c.seen[key] {
-					return
+			id := v.Get("id").Exists()
+			if first := c.seen[key]; id && first != nil {
+				first.Copies = append(first.Copies, v)
+				cur = first
+			} else {
+				cur = &Node{Typename: tn.Str, V: v, Parent: parent, key: key}
+				c.out = append(c.out, cur)
+				if id {
+					c.seen[key] = cur
 				}
-				c.seen[key] = true
 			}
-			n := &Node{Typename: tn.Str, V: v, Parent: parent, key: key}
-			c.out = append(c.out, n)
-			cur = n
 		}
 		v.ForEach(func(k, x gjson.Result) bool {
 			if x.IsObject() || x.IsArray() {
@@ -98,6 +109,17 @@ func First(v gjson.Result, paths ...string) gjson.Result {
 	for _, p := range paths {
 		r := v.Get(p)
 		if r.Exists() && r.Type != gjson.Null {
+			return r
+		}
+	}
+	return gjson.Result{}
+}
+
+// firstOf is First over the copies of one object: what the first copy that
+// has any of the paths gives.
+func firstOf(copies []gjson.Result, paths ...string) gjson.Result {
+	for _, v := range copies {
+		if r := First(v, paths...); r.Exists() {
 			return r
 		}
 	}

@@ -78,6 +78,11 @@ The fleet reacts on its own, at three levels:
   - The weights decide what is read: sessions on the same exit share its pace (`fb.exit_rps`), so more for one crawler is less for the others. With equal parts (28 Dec) timeline requests tripled and comments halved. `fbs.task.page.p1` or `fbs_schedule_lag_seconds` grows: raise `page`. Comments or replies fall behind: raise `post` or `thread`. A change needs a restart of the crawlers.
   - Figures: `fbs_session_share{tier,what}` (`have`, `need`, `part`, for each pod) and `fbs_sessions_moved_total{tier,direction}` (`given`, `taken`; counted neither in `fbs_identity_retired_total` nor in `fbs_bootstrap_total`). `fbs_identity_active` also counts the resting ones. With several pods for a stage, each pod gets that stage's weight. Checks and searches don't take part.
   - `false`: a crawler keeps what it got (28 Dec: after a restart posts held 146 sessions and replies 4, for hours).
+- **Exits that refuse one kind of task** (`crawler.exit_rest`, off unless `after` is above 0): on 2 January half of the exits refused 91% of their timelines for hours and 2% of their replies. With `after: 5`, five refusals in a row from any sessions of an exit end its timelines (or comments, or replies) for `pause` (5m); then one session tries, and each refused try doubles the pause, up to `max_pause` (30m). Any answer opens the exit. Meanwhile no session is lent, and no page loaded for a new one, there for that kind; a task of another kind in the same crawler passes those that wait for it. Nothing is sent for it: it only leaves requests out, and the exits that answer get them, never above `fb.exit_rps`.
+  - Figures: `fbs_exits_resting{kind}` and `fbs_exit_rests_total{kind,event}` (`begun`, `longer`, `over`). Few `over` beside many `longer` means that Facebook keeps refusing. `fbs_exit_page_loads_total{exit,outcome}` beside `fbs_exit_answers_total{exit,query,outcome}` tells whether the exits that load most pages are the ones it limits.
+  - The fleet's brake leaves the one try out (`fbs_aimd_block_rate`), as it does a session's first answer after a rest.
+  - Each crawler keeps its own in memory: after a restart it finds them out again, at five requests an exit. When all exits rest, tasks wait as for any session (`crawler.session_wait`).
+- **New sessions in an hour** (`crawler.new_sessions_per_hour`, 0 = no limit but the exits' gates): after a restart the saved sessions that still rest aren't back yet, and the tasks would load pages for new ones: 951 in the first hour of 2 January, three times the usual. The limit is one for all crawlers of pages, posts and replies (Valkey), a sixth of it may go at once, and a task beyond it waits for a session at work. Put off: `fbs_proxy_page_loads_deferred_total{reason="new_sessions"}`. Checks of mentioned accounts and registry-sync have limits of their own.
 - **How much can be read at all** follows the exits that have a session that works, not the number of sessions: each answers at most `fb.exit_rps`. Count them with `count(sum by (exit) (increase(fbs_exit_answers_total[30m])) > 5)`, and those at their pace with `>= 1600 * <exit_rps>`. An exit without a session gets one only from a page load of its own. On 28 Dec 23 exits ran at their pace in the morning and 8 in the afternoon, and answers halved.
 
 What to check:
@@ -351,6 +356,14 @@ Sends what is already stored: pages, posts, comments and their count history (`d
   * `fbs_author_pictures_total{outcome}`: `queued` or `known` (already downloaded). Downloads show in `fbs_media_download_total{kind="profile_pic"}`.
   * Switch: `privacy.download_author_avatars` (on by default). Without it, only page pictures are downloaded.
   * The size is the one the comment data carries (the comments query asks for `scale: 1`, about 32 px).
+
+## Posts without their photo or video
+
+`fbs_post_files_total{type,file}` counts the posts of type `photo`, `album`, `video` and `reel` that timelines give, by whether the answer gave a file's address (`yes`, `no`; a video's thumbnail alone is `no`). `FbsPostFilesMissing` fires when more than 30% of a type come without one for an hour.
+
+* **Why it can happen unnoticed:** optional fields never fail a parse. From November until 2 January 99 of 100 single photos, videos and reels had no address, because Facebook names them by their id alone first and gives the addresses in a later copy; the parser now reads every copy (`parse.Node.Copies`), also of counts, comments and page details.
+* **When it fires:** take a sample of timeline answers (`fb.raw_sample`, or `fb.capture_raw: all` for a while) and look where `uri`, `browser_native_sd_url` or `progressive_url` stand under `attachments`. `internal/fb/parse/media.go` lists the places it reads.
+* **Old posts:** a timeline reading queues the files of every post it passes, each file once. With `crawler.files_max_post_age` (0 = off; at least 24h) those of older posts aren't queued, also in readings on demand; their addresses are stored all the same. Counted in `fbs_left_out_total{what="files_old_posts"}`. Pictures in comments follow the job's `include_comment_media`, whatever the post's age.
 
 ## Media backlog / TTL expiries
 

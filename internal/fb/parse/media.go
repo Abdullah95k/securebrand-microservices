@@ -33,11 +33,78 @@ type Owner struct {
 	Reel      bool
 }
 
-// MediaFromNode converts a media node into one Media per downloadable
-// variant (original photo; sd/hd/thumbnail for video).
-func MediaFromNode(n gjson.Result, typename string, o Owner) []*fbv1.Media {
+// mediaItem is one photo, video or other media, in each copy an answer has of
+// it.
+type mediaItem struct {
+	typename string
+	copies   []gjson.Result
+}
+
+// ownMedia returns the media nodes that are owns, each once: Facebook names a
+// post's photo or video by its id alone first (attachments[].media), gives it
+// with its addresses under attachments[].styles.attachment.media, and repeats
+// both in the story's nested copies.
+func ownMedia(all []*Node, owns func(*Node) bool) []*mediaItem {
+	var out []*mediaItem
+	byID := map[string]*mediaItem{}
+	for _, x := range all {
+		if !isMedia(x.Typename) || !owns(x) {
+			continue
+		}
+		id := x.V.Get("id").String()
+		it := byID[x.Typename+id]
+		if it == nil {
+			it = &mediaItem{typename: x.Typename}
+			out = append(out, it)
+			if id != "" {
+				byID[x.Typename+id] = it
+			}
+		}
+		it.copies = append(it.copies, x.All()...)
+	}
+	return out
+}
+
+// files converts a media into one Media per downloadable variant (original
+// photo; sd/hd/thumbnail for video), each from the first copy that has its
+// address, a photo from the one where it is largest. None of them may.
+func (it *mediaItem) files(o Owner) []*fbv1.Media {
+	if it.typename == "Video" && !o.Comment {
+		probeCaptions(it.copies...)
+	}
+	var out []*fbv1.Media
+	at := map[string]int{}
+	for _, c := range it.copies {
+		for _, m := range mediaVariants(c, it.typename, o) {
+			if i, ok := at[m.Variant]; !ok {
+				at[m.Variant] = len(out)
+				out = append(out, m)
+			} else if it.typename == "Photo" && m.Width > out[i].Width {
+				out[i] = m
+			}
+		}
+		if len(out) > 0 && (it.typename == "GenericAttachmentMedia" || it.typename == "Gif") {
+			break // moving or still: one file, not both
+		}
+	}
+	if alt := firstOf(it.copies, altKeys...).String(); alt != "" {
+		for _, m := range out {
+			m.AltText = alt
+		}
+	}
+	return out
+}
+
+var altKeys = []string{"accessibility_caption", "alt_text", "accessibility_label"}
+
+// delivery is where Facebook's newer player finds a video's addresses. The
+// older fields, videoDeliveryLegacyFields among them, go first while an
+// answer has them.
+const delivery = "videoDeliveryResponseFragment.videoDeliveryResponseResult."
+
+// mediaVariants is files for one copy of a media node.
+func mediaVariants(n gjson.Result, typename string, o Owner) []*fbv1.Media {
 	fbID := n.Get("id").String()
-	alt := First(n, "accessibility_caption", "alt_text", "accessibility_label").String()
 	mk := func(variant, url string, kind fbv1.MediaKind, w, h int64) *fbv1.Media {
 		if url == "" {
 			return nil
@@ -49,7 +116,7 @@ func MediaFromNode(n gjson.Result, typename string, o Owner) []*fbv1.Media {
 		m := &fbv1.Media{
 			MediaId: MediaID(id, variant), FbMediaId: id, Kind: kind, Variant: variant,
 			OwnerType: o.Type, OwnerId: o.ID, PostId: o.PostID, PageId: o.PageID,
-			SourceUrl: url, SourceExpiresAt: URLExpiry(url), Width: int32(w), Height: int32(h), AltText: alt,
+			SourceUrl: url, SourceExpiresAt: URLExpiry(url), Width: int32(w), Height: int32(h),
 		}
 		if o.CommentID != 0 {
 			cid := o.CommentID
@@ -72,9 +139,6 @@ func MediaFromNode(n gjson.Result, typename string, o Owner) []*fbv1.Media {
 		}
 		add(mk("original", img.Get("uri").String(), kind, img.Get("width").Int(), img.Get("height").Int()))
 	case "Video":
-		if !o.Comment {
-			probeCaptions(n)
-		}
 		kind := fbv1.MediaKind_MEDIA_KIND_VIDEO
 		if o.Reel || n.Get("is_reel").Bool() {
 			kind = fbv1.MediaKind_MEDIA_KIND_REEL
@@ -87,14 +151,16 @@ func MediaFromNode(n gjson.Result, typename string, o Owner) []*fbv1.Media {
 		if durMS == 0 {
 			durMS = int64(First(n, "length_in_second", "playable_duration").Float() * 1000)
 		}
-		dash := First(n, "dash_manifest_url", "dash_manifest_urls.0.manifest_url").String()
+		dash := First(n, "dash_manifest_url", "dash_manifest_urls.0.manifest_url", delivery+"dash_manifest_urls.0.manifest_url").String()
 		thumb := First(n, "preferred_thumbnail.image.uri", "thumbnailImage.uri", "thumbnail_image.uri", "image.uri").String()
 		for _, v := range []struct {
 			variant string
 			url     string
 		}{
-			{"sd", First(n, "browser_native_sd_url", "playable_url", "videoDeliveryLegacyFields.browser_native_sd_url").String()},
-			{"hd", First(n, "browser_native_hd_url", "playable_url_quality_hd", "videoDeliveryLegacyFields.browser_native_hd_url").String()},
+			{"sd", First(n, "browser_native_sd_url", "playable_url", "videoDeliveryLegacyFields.browser_native_sd_url",
+				delivery+`progressive_urls.#(metadata.quality=="SD").progressive_url`).String()},
+			{"hd", First(n, "browser_native_hd_url", "playable_url_quality_hd", "videoDeliveryLegacyFields.browser_native_hd_url",
+				delivery+`progressive_urls.#(metadata.quality=="HD").progressive_url`).String()},
 		} {
 			if m := mk(v.variant, v.url, kind, w, h); m != nil {
 				m.DurationMs = durMS
