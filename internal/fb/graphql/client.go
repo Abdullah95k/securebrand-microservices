@@ -35,9 +35,9 @@ func rawResponse(q registry.Query, cls detect.Class, body []byte, vars map[strin
 		Class: cls, Sample: sample, Body: body, Vars: vars}
 }
 
-// paceExit holds the exit (one static IP) to ExitRPS across every identity
+// PaceExit holds the exit (one static IP) to ExitRPS across every identity
 // and pod on it. Gateways and direct egress name no exit: not capped here.
-func (c *Client) paceExit(ctx context.Context, exit string) error {
+func (c *Client) PaceExit(ctx context.Context, exit string) error {
 	rl, ok := c.Limiter.(interface {
 		WaitRate(ctx context.Context, key string, perSecond float64) error
 	})
@@ -273,7 +273,7 @@ func (c *Client) pace(ctx context.Context, id *session.Identity, req Request) er
 	if c.Limiter == nil {
 		return nil
 	}
-	if err := c.paceExit(ctx, id.Endpoint.Exit); err != nil {
+	if err := c.PaceExit(ctx, id.Endpoint.Exit); err != nil {
 		return err
 	}
 	if req.PageID != 0 {

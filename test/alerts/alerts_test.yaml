@@ -216,3 +216,27 @@ tests:
       - eval_time: 2h
         alertname: FbsHotPagesLate
         exp_alerts: []
+  # Most single photos come without an address (November to 2 January): only
+  # that type fires, and not at an hour with few posts.
+  - interval: 5m
+    input_series:
+      - series: 'fbs_post_files_total{instance="crawler-a",type="photo",file="no"}'
+        values: '0+9x100'
+      - series: 'fbs_post_files_total{instance="crawler-a",type="photo",file="yes"}'
+        values: '0+1x100'
+      - series: 'fbs_post_files_total{instance="crawler-a",type="album",file="no"}'
+        values: '0+1x100'
+      - series: 'fbs_post_files_total{instance="crawler-a",type="album",file="yes"}'
+        values: '0+9x100'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: FbsPostFilesMissing
+        exp_alerts: []
+      - eval_time: 7h
+        alertname: FbsPostFilesMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, type: photo}
+            exp_annotations:
+              summary: "90% of the posts of type photo come without a file's address"
+              description: "Facebook shows a photo or video in these posts, but the parser finds no address to download it from, so the analysis service sees only the text. Facebook has probably moved the address in its answer."
+              runbook_url: "https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#posts-without-their-photo-or-video"

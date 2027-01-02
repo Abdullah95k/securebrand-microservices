@@ -32,11 +32,14 @@ var (
 	captionPaths = map[string]bool{}
 )
 
-// probeCaptions counts the caption-like keys of a post's video node.
-func probeCaptions(n gjson.Result) {
+// probeCaptions counts the caption-like keys of a post's video, over every
+// copy an answer has of it.
+func probeCaptions(copies ...gjson.Result) {
 	metrics.VideoNodes.Inc()
 	seen := map[string]bool{}
-	walkCaptions(n, "", 0, seen)
+	for _, n := range copies {
+		walkCaptions(n, "", 0, seen)
+	}
 	for p := range seen {
 		metrics.CaptionFields.WithLabelValues(captionLabel(p)).Inc()
 	}

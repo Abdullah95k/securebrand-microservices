@@ -67,6 +67,24 @@ func TestNewIdentitiesArePacedPerExit(t *testing.T) {
 	}
 }
 
+// A page load that may not be spent on a new identity is given back, and no
+// other exit is asked for it.
+func TestPageLoadNotAllowedIsGivenBack(t *testing.T) {
+	p, _ := gatedPool(t, pilotGate)
+	asked := 0
+	if _, err := p.NextOf("isp", nil, func() bool { asked++; return false }); !errors.Is(err, ErrExitsPaced) || asked != 1 {
+		t.Fatalf("not allowed: %v, asked %d times", err, asked)
+	}
+	only := ""
+	for range 2 {
+		ep, err := p.NextOf("isp", func(exit string) bool { return exit != only }, func() bool { return true })
+		if err != nil {
+			t.Fatalf("both exits can still load a page: %v", err)
+		}
+		only = ep.Exit
+	}
+}
+
 // A walled page load pauses the exit's page loads, doubling up to the cap,
 // and a page that loads resets the pause. Walls never open the exit's
 // breaker, so its identities keep serving GraphQL; a transport failure does

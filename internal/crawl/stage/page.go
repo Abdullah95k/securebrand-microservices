@@ -320,7 +320,7 @@ timeline:
 			if err := d.Emit.Post(ctx, b, src, p); err != nil {
 				return retry(t, st.Cursor, "30s", err.Error(), c)
 			}
-			n, err := d.media(ctx, b, t, src, pb.Media, false)
+			n, err := d.postFiles(ctx, b, t, src, pb)
 			if err != nil {
 				return retry(t, st.Cursor, "30s", err.Error(), c)
 			}

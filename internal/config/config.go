@@ -500,6 +500,27 @@ type Crawler struct {
 	// SessionWeights (stage to weight, 1 when missing). It needs ResumeByNeed.
 	ShareSessions  bool           `koanf:"share_sessions"`
 	SessionWeights map[string]int `koanf:"session_weights"`
+	// ExitRest keeps a kind of task (timelines, comments, replies) away from an
+	// exit that refuses it.
+	ExitRest ExitRest `koanf:"exit_rest"`
+	// NewSessionsPerHour is how many page loads the crawlers that share their
+	// sessions spend on new ones in an hour, all together, a sixth of them at
+	// once at most (0: as many as fb.proxy.page_loads allows).
+	NewSessionsPerHour int `koanf:"new_sessions_per_hour"`
+	// FilesMaxPostAge is the age of the oldest post whose photos and videos a
+	// timeline reading queues for download (0: every post's).
+	FilesMaxPostAge time.Duration `koanf:"files_max_post_age"`
+}
+
+// ExitRest closes an exit for one kind of task after some refusals in a row
+// (session.ExitRest).
+type ExitRest struct {
+	// After is how many refusals in a row, from any of the exit's sessions (0:
+	// never).
+	After int `koanf:"after"`
+	// Pause is how long then; each refused try doubles it, up to MaxPause.
+	Pause    time.Duration `koanf:"pause"`
+	MaxPause time.Duration `koanf:"max_pause"`
 }
 
 // LessImportant limits what scheduled and backfill readings take of the pages
@@ -769,6 +790,15 @@ func (c *Config) Validate() error {
 	}
 	if d := c.Crawler.SessionWait; d < 0 || d > 2*time.Hour {
 		errs = append(errs, errors.New("crawler.session_wait must be 0 to 2h"))
+	}
+	if r := c.Crawler.ExitRest; r.After < 0 || r.After > 0 && (r.Pause < time.Minute || r.MaxPause < r.Pause || r.MaxPause > 6*time.Hour) {
+		errs = append(errs, errors.New("crawler.exit_rest: after must be >= 0, and above 0 pause at least 1m and max_pause between pause and 6h"))
+	}
+	if c.Crawler.NewSessionsPerHour < 0 {
+		errs = append(errs, errors.New("crawler.new_sessions_per_hour must be >= 0"))
+	}
+	if d := c.Crawler.FilesMaxPostAge; d < 0 || d > 0 && d < 24*time.Hour {
+		errs = append(errs, errors.New("crawler.files_max_post_age must be 0 or at least 24h"))
 	}
 	for stage, w := range c.Crawler.SessionWeights {
 		if (stage != "page" && stage != "post" && stage != "thread") || w < 1 || w > 100 {

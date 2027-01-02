@@ -112,6 +112,12 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 	} else if uses == 0 {
 		resume = false
 	}
+	// New sessions have an hourly limit for all crawlers that share them.
+	var mayStart func() bool
+	if n := cfg.Crawler.NewSessionsPerHour; n > 0 && sharesSessions(cfg, stages) {
+		limit, key := ratelimit.NewRedis(rdb), cfg.Kafka.TopicPrefix+"new_sessions"
+		mayStart = func() bool { return limit.AllowHourly(ctx, key, n) }
+	}
 	pool, err := session.NewPool(session.PoolConfig{
 		BaseURL: cfg.FB.BaseURL, Profile: cfg.FB.FingerprintProfile, Timeout: cfg.FB.RequestTimeout,
 		IdentityRPS: cfg.FB.IdentityRPS, IdentityBurst: cfg.FB.IdentityBurst,
@@ -120,6 +126,7 @@ func NewCrawler(ctx context.Context, cfg *config.Config, db *pgxpool.Pool, rdb *
 		Store:      &session.RedisStore{R: rdb, NS: cfg.Kafka.TopicPrefix},
 		Uses:       uses, ResumeByNeed: cfg.Crawler.ResumeByNeed, SessionWait: cfg.Crawler.SessionWait,
 		Share: sharesSessions(cfg, stages), Weight: sessionWeight(cfg, stages),
+		ExitRest: session.ExitRest(cfg.Crawler.ExitRest), MayStart: mayStart,
 	}, proxies, fps, o.DoerFactory)
 	if err != nil {
 		return nil, err

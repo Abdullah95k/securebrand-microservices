@@ -179,12 +179,13 @@ type Stage interface {
 // lease, unless the crawler stops.
 func (d *Deps) identity(ctx context.Context, class string, t *taskv1.Task) (*session.Identity, error) {
 	tier := d.tierFor(class, t.Stalls)
-	acquire, line := d.Pool.Acquire, topics.LaneName(t.Lane)
+	pool := d.Pool.For(class)
+	acquire, line := pool.Acquire, topics.LaneName(t.Lane)
 	switch {
 	case t.Lane == taskv1.Lane_LANE_P0:
-		acquire = d.Pool.AcquireOnDemand
+		acquire = pool.AcquireOnDemand
 	case task.GoesFirst(t, d.Cfg.Crawler.NewPosts, d.now()):
-		acquire, line = d.Pool.AcquireFirst, "new"
+		acquire, line = pool.AcquireFirst, "new"
 	}
 	lease := holdOf(ctx)
 	lease.drop(ctx)
@@ -348,13 +349,34 @@ func (d *Deps) spawn(ctx context.Context, children ...*taskv1.Task) error {
 	return d.Producer.ProduceSync(ctx, recs...)
 }
 
+// postFiles is media for a post of a timeline: the files of one older than
+// crawler.files_max_post_age are published without a download task.
+func (d *Deps) postFiles(ctx context.Context, b *kafka.Batch, t *taskv1.Task, src emit.Source, pb parse.PostBundle) (int64, error) {
+	if kind := pb.FileKind(); kind != "" {
+		file := "no"
+		if pb.HasFile() {
+			file = "yes"
+		}
+		metrics.PostFiles.WithLabelValues(kind, file).Inc()
+	}
+	include := t.Limits.GetIncludeMedia()
+	if most := d.Cfg.Crawler.FilesMaxPostAge; include && most > 0 && pb.HasFile() && d.now().Sub(pb.Post.CreatedAt.AsTime()) > most {
+		include = false
+		metrics.LeftOut.WithLabelValues("files_old_posts").Inc()
+	}
+	return d.queueMedia(ctx, b, t, src, pb.Media, include)
+}
+
 // media publishes media metadata and download tasks per the job's policy.
 func (d *Deps) media(ctx context.Context, b *kafka.Batch, t *taskv1.Task, src emit.Source, ms []*fbv1.Media, comment bool) (int64, error) {
-	lim := t.Limits
-	include := lim.GetIncludeMedia()
+	include := t.Limits.GetIncludeMedia()
 	if comment {
-		include = lim.GetIncludeCommentMedia()
+		include = t.Limits.GetIncludeCommentMedia()
 	}
+	return d.queueMedia(ctx, b, t, src, ms, include)
+}
+
+func (d *Deps) queueMedia(ctx context.Context, b *kafka.Batch, t *taskv1.Task, src emit.Source, ms []*fbv1.Media, include bool) (int64, error) {
 	var queued int64
 	// Group video variants so the policy can pick one.
 	hasHD := map[string]bool{}
@@ -367,7 +389,7 @@ func (d *Deps) media(ctx context.Context, b *kafka.Batch, t *taskv1.Task, src em
 		if err := d.Emit.Media(ctx, b, src, m); err != nil {
 			return queued, err
 		}
-		if !include || !wanted(m, lim.GetVideoPolicy(), hasHD[m.FbMediaId]) {
+		if !include || !wanted(m, t.Limits.GetVideoPolicy(), hasHD[m.FbMediaId]) {
 			continue
 		}
 		mt := task.NewMedia(t.JobId, m)

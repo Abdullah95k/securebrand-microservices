@@ -60,3 +60,17 @@ func TestWaitRateBelowOneASecond(t *testing.T) {
 		t.Fatalf("the second request at 0.5/s came after %s, want about 2s", d)
 	}
 }
+
+// An hour's allowance is one for all processes; a sixth of it may come at once.
+func TestAllowHourly(t *testing.T) {
+	rdb := testenv.Redis(t)
+	pods, key, n := []*Redis{NewRedis(rdb), NewRedis(rdb)}, testenv.TopicPrefix()+"new", 0
+	for i := range 30 {
+		if pods[i%2].AllowHourly(context.Background(), key, 60) {
+			n++
+		}
+	}
+	if n != 10 {
+		t.Fatalf("%d of 30 at once with 60 an hour, want 10", n)
+	}
+}

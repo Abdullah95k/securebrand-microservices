@@ -452,6 +452,20 @@ groups:
           summary: The budget has held backfill back for 12 hours
           description: Backfills of new pages make no progress. Raise the budget or reduce scheduled work.
           runbook_url: https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#daily-budget
+      - alert: FbsPostFilesMissing
+        expr: |
+          sum by (type) (increase(fbs_post_files_total{file="no"}[6h]))
+            / clamp_min(sum by (type) (increase(fbs_post_files_total[6h])), 1e-9) > 0.3
+          and sum by (type) (increase(fbs_post_files_total[6h])) > 50
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of the posts of type {{ $labels.type }} come without a file's address"
+          description: >-
+            Facebook shows a photo or video in these posts, but the parser finds
+            no address to download it from, so the analysis service sees only
+            the text. Facebook has probably moved the address in its answer.
+          runbook_url: https://github.com/abdullah95k/securebrand-microservices/blob/main/docs/runbooks/operations.md#posts-without-their-photo-or-video
       - alert: FbsMediaTTLExpiries
         expr: sum(increase(fbs_media_deleted_total{reason="ttl_expired"}[1h])) > 0
         for: 1h

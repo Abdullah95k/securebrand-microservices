@@ -1,6 +1,7 @@
 package parse
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/tidwall/gjson"
@@ -81,8 +82,15 @@ func Comments(parts []gjson.Result, cc CommentContext) (CommentsResult, Report) 
 	first := map[int64]*Node{}
 	canon := map[*Node]*Node{}
 	for _, n := range nodes {
-		if n.Typename != "Comment" || isReference(n.V) {
+		if n.Typename != "Comment" {
 			continue
+		}
+		if isReference(n.V) { // a later copy may be the comment itself
+			i := slices.IndexFunc(n.Copies, func(v gjson.Result) bool { return !isReference(v) })
+			if i < 0 {
+				continue
+			}
+			n.V, n.Copies[i] = n.Copies[i], n.V
 		}
 		parent := n.Ancestor("Comment")
 		if f, ok := canon[parent]; ok {
@@ -106,15 +114,18 @@ func Comments(parts []gjson.Result, cc CommentContext) (CommentsResult, Report) 
 		byNode[n] = c
 		b := CommentBundle{Comment: c}
 		owner := Owner{Type: "comment", ID: c.CommentId, PostID: cc.PostID, PageID: cc.PageID, CommentID: c.CommentId, Comment: true}
-		for _, x := range nodes {
-			if isMedia(x.Typename) && x.Ancestor("Comment") == n {
-				for _, m := range MediaFromNode(x.V, x.Typename, owner) {
-					b.Media = append(b.Media, m)
-					c.Attachments = append(c.Attachments, &fbv1.Attachment{
-						Type: attachmentType(m.Kind), MediaId: m.MediaId, Url: m.SourceUrl,
-						Width: m.Width, Height: m.Height,
-					})
+		seenFile := map[string]bool{} // media without an id, in a copy of the comment
+		for _, x := range ownMedia(nodes, func(x *Node) bool { return x.Ancestor("Comment") == n }) {
+			for _, m := range x.files(owner) {
+				if seenFile[m.MediaId] {
+					continue
 				}
+				seenFile[m.MediaId] = true
+				b.Media = append(b.Media, m)
+				c.Attachments = append(c.Attachments, &fbv1.Attachment{
+					Type: attachmentType(m.Kind), MediaId: m.MediaId, Url: m.SourceUrl,
+					Width: m.Width, Height: m.Height,
+				})
 			}
 		}
 		res.Comments = append(res.Comments, b)

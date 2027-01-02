@@ -353,6 +353,23 @@ crawler:
   # requests tripled and comments halved. Raise page when fbs.task.page.p1
   # grows. Each pod has its stages' weight.
   session_weights: {page: 1, post: 8, thread: 3}
+  # An exit whose sessions are refused one kind of task (a page's timeline, a
+  # post's comments, a thread's replies) `after` times in a row gets none of it
+  # for `pause`; its other kinds go on. Then one session tries: an answer opens
+  # the exit again, a refusal doubles the pause, up to `max_pause`. Nothing is
+  # sent for it: it only leaves requests out, and the exits that answer get them,
+  # never above fb.exit_rps. Each crawler keeps its own, until it stops.
+  # after: 0 switches it off; 5 is a good start (fbs_exits_resting).
+  exit_rest: {after: 0, pause: 5m, max_pause: 30m}
+  # Page loads the crawlers of pages, posts and replies may spend on new
+  # sessions in an hour, all together (Valkey), a sixth of them at once at most.
+  # After a restart the saved sessions that still rest aren't back yet, and
+  # their tasks would load pages for new ones: 951 in the first hour of
+  # 2 January, three times the usual. 0 = no limit but fb.proxy.page_loads.
+  new_sessions_per_hour: 0
+  # Photos and videos of posts older than this aren't queued for download by a
+  # timeline reading; their addresses are stored as ever. 0 = of every post.
+  files_max_post_age: 0s
 
 limits:            # defaults applied to jobs that do not override them
   max_age_days: 365
